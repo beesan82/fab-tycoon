@@ -332,7 +332,7 @@ struct FloorEditOverlay {
     var placementFlashPhase: Double = 0
 }
 
-/// フロア外の飾りに使う値（施設帯のライブ表示・売地看板の値段）。state の更新ごとに作る
+/// フロア外の飾りに使う値（施設帯のライブ表示・売地看板の値段・出荷口と投入口の表示）。state の更新ごとに作る
 struct MapDecor {
     var subsidyAvailable = false
     var researchActive = false
@@ -340,6 +340,17 @@ struct MapDecor {
     var unreadGlossary = 0
     var parcelCostYen: Double = 0
     var cashYen: Double = 0
+    /// 出荷口の在庫比（0〜1）。在庫バーの色は HUD と同じ（90% 以上は橙、100% は赤。ui-redesign §3.11）
+    var inventoryRatio: Double = 0
+    /// 出荷口の吹き出し（クイックチップ 4「売却」の条件）
+    var sellAvailable = false
+    /// 研究棟の吹き出し（クイックチップ 6「研究」の条件）
+    var researchAvailable = false
+    /// 事務所屋上の旗の進捗（GameStore.goal。目標ストリップと同じ値）
+    var goalProgress: Double = 0
+    var goalAllDone = false
+    /// 投入口のプレートに出すノード名（「28nm」）
+    var nodeName = ""
 }
 
 struct MapScene: View {
@@ -365,6 +376,13 @@ struct MapScene: View {
     var onOpenStockerCard: () -> Void
     /// 追跡中の FOUP が画面外にある間はその方向の矢印（↑↗→↘↓↙←↖）、画面内・追跡なしは nil（§4.5）。値が変わったときだけ呼ぶ
     var onTrackedLotDirection: (String?) -> Void
+    /// ドックの枠（グローバル座標。ContentView が測る）。配置バー・レールバーはここに出す（ui-redesign §3.10）。
+    /// .zero なら画面下端から dockHeight の位置に出す
+    var bottomBarFrame: CGRect
+
+    /// レールモードの初回案内（「なぞって敷く・2本指で移動」）を出したか（UserDefaults。セーブには入れない）
+    @AppStorage("railCoachShown") private var railCoachShown = false
+    @State private var railCoachVisible = false
 
     @State private var zoom: CGFloat = 1
     @State private var zoomAtGestureStart: CGFloat?
@@ -409,9 +427,19 @@ struct MapScene: View {
     /// 施設帯の行数（区画の北端から y = −3〜−1）
     static let facilityBandRows = 3
     static let facilityOrder: [FacilityKind] = [.office, .research, .library]
-    /// 上端 HUD と下端ドックの高さ（§1.1）。初期表示の収め方とモードバー・ツールバーの位置に使う
-    static let hudHeight: CGFloat = 56
+    /// 上端 HUD と下端ドックの高さ（ui-redesign §1.2・§3.1）。初期表示の収め方とモードバー・ツールバーの位置に使う
+    static let hudHeight: CGFloat = 64
     static let dockHeight: CGFloat = 64
+    /// HUD 直下の目標ストリップの高さ（ui-redesign §3.2。GoalStrip.height と揃える）
+    static let goalStripHeight: CGFloat = 40
+    /// 上端の常時表示（HUD＋目標ストリップ）の高さ
+    static var topChromeHeight: CGFloat { hudHeight + goalStripHeight }
+
+    /// いまの操作状態（GameStore.mapMode へ書き出す。ContentView がクイックチップを隠す判定に使う）
+    private var currentMapMode: MapMode {
+        if store.railMode { return .rail }
+        return ghostActive ? .placing : .normal
+    }
 
     /// レールモードの道具（パンは2本指に寄せたので「移動」は無い）
     enum RailTool: Hashable {
@@ -458,7 +486,8 @@ struct MapScene: View {
          onTrackLot: @escaping (UUID) -> Void = { _ in },
          onOpenRailCard: @escaping (GridPoint) -> Void = { _ in },
          onOpenStockerCard: @escaping () -> Void = {},
-         onTrackedLotDirection: @escaping (String?) -> Void = { _ in }) {
+         onTrackedLotDirection: @escaping (String?) -> Void = { _ in },
+         bottomBarFrame: CGRect = .zero) {
         _selectedToolId = selectedToolId
         _placement = placement
         _focusRequest = focusRequest
@@ -471,6 +500,7 @@ struct MapScene: View {
         self.onOpenRailCard = onOpenRailCard
         self.onOpenStockerCard = onOpenStockerCard
         self.onTrackedLotDirection = onTrackedLotDirection
+        self.bottomBarFrame = bottomBarFrame
     }
 
     var body: some View {
@@ -506,6 +536,9 @@ struct MapScene: View {
         .onChange(of: store.railMode) { _, isOn in
             railModeChanged(isOn)
         }
+        .onChange(of: currentMapMode, initial: true) { _, mode in
+            if store.mapMode != mode { store.mapMode = mode }
+        }
         .onChange(of: trackedDirection, initial: true) { _, direction in
             // body は tick・パン・ズームごとに再評価されるが、通知は矢印が変わったときだけ
             onTrackedLotDirection(direction)
@@ -521,26 +554,38 @@ struct MapScene: View {
             }
         }
         .alert(
-            "区画を購入しますか？",
+            "区画を購入",
             isPresented: Binding(
                 get: { pendingParcel != nil },
                 set: { if !$0 { pendingParcel = nil } }
             ),
             presenting: pendingParcel
         ) { coord in
-            Button("購入する（\(MoneyFormat.yen(Engine.expansionCostYen(state: store.state)))）") {
+            Button("購入 \(MoneyFormat.yen(Engine.expansionCostYen(state: store.state)))") {
+                // 配置中・レールモード以外の失敗はバナーへ（ui-redesign §3.12）
                 if !store.buyParcel(coord: coord) {
-                    message = "区画を購入できませんでした（資金不足）"
+                    store.enqueue(.info(Copy.noCash, isError: true))
                 }
                 pendingParcel = nil
             }
-            Button("キャンセル", role: .cancel) {
+            Button(Copy.cancel, role: .cancel) {
                 pendingParcel = nil
             }
-        } message: { _ in
-            Text("\(FloorLayout.parcelSize)×\(FloorLayout.parcelSize)セルの区画を \(MoneyFormat.yen(Engine.expansionCostYen(state: store.state))) で購入します。")
         }
     }
+
+    /// 画面に出す短い文言（ui-redesign §3.12）。同じ語を複数の場所で使い回す
+    private enum Copy {
+        static let noCash = "資金不足"
+        static let stockerFull = "ストッカー満杯"
+        static let cannotPlace = "置けない"
+        static let cannotBuy = "購入できない"
+        static let cancel = "キャンセル"
+        static let forSale = "売地"
+    }
+
+    /// レールモードの初回案内を出す秒数
+    static let railCoachSeconds: Double = 4
 
     // MARK: キャンバス
 
@@ -554,7 +599,9 @@ struct MapScene: View {
         // R2 の点滅・脈動（未接続プラグ・ストッカー満杯・ビネット・配置フラッシュ）も止めない
         let animatingR2 = data.isDeadlocked || data.stockerLots >= data.stockerCapacity
             || data.tools.contains { $0.isUnconnected } || overlay.placementFlashToolId != nil
+        // 出荷口の吹き出しの上下（ui-redesign §3.11）も止めない
         let paused = data.railLots.isEmpty && data.bottleneckToolId == nil && !decor.researchActive && !animatingR2
+            && !decor.sellAvailable
         return GeometryReader { geo in
             TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: paused)) { timeline in
                 Canvas { context, size in
@@ -576,7 +623,7 @@ struct MapScene: View {
                 handleDoubleTap(at: location)
             }
             .onTapGesture { location in
-                handleTap(geometry.cell(at: location), layout: layout)
+                handleTap(at: location, geometry: geometry, layout: layout)
             }
             .simultaneousGesture(touchGesture(geometry: geometry, layout: layout))
             .simultaneousGesture(magnifyGesture)
@@ -586,24 +633,9 @@ struct MapScene: View {
                                     onEnded: { twoFingerPanEnded() })
             )
             .overlay(alignment: .top) {
-                if store.railMode {
-                    railModeBar(layout: layout)
-                        .padding(.top, Self.hudHeight + 8)
-                        .padding(.horizontal, 10)
-                }
-            }
-            .overlay {
-                ghostToolbarLayer(layout: layout, geometry: geometry, size: geo.size)
-            }
-            .overlay(alignment: .bottom) {
-                if let message, !store.railMode, !ghostActive {
-                    Label(message, systemImage: "exclamationmark.circle")
-                        .font(.caption)
-                        .foregroundStyle(.red)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .padding(.bottom, Self.dockHeight + 12)
+                // 配置バー・レールバーはドックの位置（画面下端、高さ 64pt）に出す（ui-redesign §3.10）
+                if store.railMode || ghostActive {
+                    bottomBarLayer(layout: layout, canvasFrame: geo.frame(in: .global), size: geo.size)
                 }
             }
             .onAppear {
@@ -629,6 +661,24 @@ struct MapScene: View {
         decor.unreadGlossary = Engine.glossaryEntries(state: state).filter { $0.unlocked && !$0.isRead }.count
         decor.parcelCostYen = Engine.expansionCostYen(state: state)
         decor.cashYen = state.cashYen
+        // ui-redesign §3.11：出荷口の在庫バーと吹き出し、研究棟の吹き出し、事務所の旗、投入口のノード名。
+        // 吹き出しの条件はクイックチップ 4・6 と同じ（GameStore.quickActions と揃えること）
+        let fab = state.fab
+        decor.inventoryRatio = Engine.inventoryCap > 0 ? min(max(fab.inventoryChips / Engine.inventoryCap, 0), 1) : 0
+        decor.sellAvailable = !fab.autoSellEnabled && fab.inventoryChips >= 1
+        decor.researchAvailable = state.research.hasUnseenCompletion
+            || (state.research.inProgressId == nil
+                && Catalog.research.contains { Engine.canStartResearch(state: state, researchId: $0.id) })
+        switch store.goal {
+        case .mission(let step):
+            decor.goalProgress = Double(step) / Double(MissionText.steps.count)
+        case .milestone(_, _, let progress):
+            decor.goalProgress = progress
+        case .allDone:
+            decor.goalProgress = 1
+            decor.goalAllDone = true
+        }
+        decor.nodeName = Engine.currentNode(state: state).displayName
         return decor
     }
 
@@ -801,8 +851,20 @@ struct MapScene: View {
 
     // MARK: タップ
 
-    /// タップのヒットテスト（§2.1）：施設帯 → 投入口／出荷口 → 売地 → 装置 → それ以外は選択解除
-    private func handleTap(_ cell: GridPoint, layout: FloorLayout) {
+    /// 投入口・出荷口・ストッカーのタップ判定の最小の一辺（画面座標、ui-redesign §3.11）
+    static let minHitSide: CGFloat = 44
+
+    /// 矩形を中心から最低 minHitSide 四方に広げる
+    static func expandedHitRect(_ rect: CGRect) -> CGRect {
+        let width = max(rect.width, minHitSide)
+        let height = max(rect.height, minHitSide)
+        return CGRect(x: rect.midX - width / 2, y: rect.midY - height / 2, width: width, height: height)
+    }
+
+    /// タップのヒットテスト（§2.1）：施設帯 → 投入口／出荷口 → 売地 → 装置 → FOUP →
+    /// 投入口・出荷口・ストッカー（44pt に広げた判定、ui-redesign §3.11）→ 混雑レール → それ以外は選択解除
+    private func handleTap(at location: CGPoint, geometry: FloorGridGeometry, layout: FloorLayout) {
+        let cell = geometry.cell(at: location)
         if suppressNextTap {
             suppressNextTap = false
             return
@@ -851,8 +913,23 @@ struct MapScene: View {
             onTrackLot(lot.id)
             return
         }
-        // ストッカー → StockerCard
-        if layout.stockerCells().contains(cell) {
+        // 投入口・出荷口・ストッカー：小さく見えるズームでも押せるよう、中心から最低 44pt 四方で判定する
+        // （装置・FOUP の後、レールの前。ui-redesign §3.11）
+        let entryRect = geometry.rect(origin: layout.entry.origin, width: FloorLayout.entrySize.width,
+                                      depth: FloorLayout.entrySize.depth)
+        if Self.expandedHitRect(entryRect).contains(location) {
+            onOpenEntry()
+            return
+        }
+        let shippingRect = geometry.rect(origin: layout.shipping.origin, width: FloorLayout.shippingSize.width,
+                                         depth: FloorLayout.shippingSize.depth)
+        if Self.expandedHitRect(shippingRect).contains(location) {
+            onOpenShipping()
+            return
+        }
+        let stockerRect = geometry.rect(origin: layout.stocker.origin, width: FloorLayout.stockerSize.width,
+                                        depth: FloorLayout.stockerSize.depth)
+        if layout.stockerCells().contains(cell) || Self.expandedHitRect(stockerRect).contains(location) {
             selectedToolId = nil
             onOpenStockerCard()
             return
@@ -865,6 +942,15 @@ struct MapScene: View {
         }
         // 空き床・それ以外のレール
         selectedToolId = nil
+        // MapCardContainer のカードはマップの空いた場所のタップで閉じる（ui-redesign §3 冒頭）。
+        // 建設ドロワーは表示中もマップを触れる（ゴースト配置の前段）ので閉じない
+        switch store.activeCard {
+        case .manage?, .goal?, .entry?, .nodeSwitch?, .shipping?, .research?, .subsidy?, .defect?,
+             .problems?, .rail?, .stocker?:
+            store.activeCard = nil
+        default:
+            break
+        }
     }
 
     /// レールモードの1セルタップ（敷設は空きセルのみ。既存レールの向きは変えない）
@@ -872,7 +958,7 @@ struct MapScene: View {
         switch railTool {
         case .erase:
             if layout.railIndex[cell] != nil && !store.removeRail(at: cell) {
-                message = "撤去できません（ストッカーが満杯です）"
+                message = Copy.stockerFull
             }
         case .draw:
             // 既存レールは何もしない（誤タップで無言・無償・取り消し不能の向き変更が起きていたため）。空きなら東向きで敷く
@@ -882,7 +968,7 @@ struct MapScene: View {
                 if store.setRail(cell: RailCell(point: cell, direction: .east, kind: .straight)) {
                     lastStrokeNewCells = [cell]
                 } else {
-                    message = "資金が不足しています"
+                    message = Copy.noCash
                 }
             }
         }
@@ -995,7 +1081,7 @@ struct MapScene: View {
                 }
             }
             if failed > 0 {
-                message = "\(failed)セルは撤去できませんでした（ストッカーが満杯です）"
+                message = "×\(failed) \(Copy.stockerFull)"
             }
             return
         }
@@ -1014,9 +1100,9 @@ struct MapScene: View {
         }
         lastStrokeNewCells = added
         if failed > 0 {
-            message = "資金不足で\(failed)セル敷けませんでした"
+            message = "\(Copy.noCash) ×\(failed)"
         } else if !preview.blocked.isEmpty {
-            message = "装置・固定設備・未購入区画の\(preview.blocked.count)セルには敷けません"
+            message = "敷けない ×\(preview.blocked.count)"
         }
     }
 
@@ -1030,7 +1116,7 @@ struct MapScene: View {
             }
         }
         lastStrokeNewCells = []
-        message = failed > 0 ? "\(failed)セルは戻せませんでした（ストッカーが満杯です）" : nil
+        message = failed > 0 ? "×\(failed) \(Copy.stockerFull)" : nil
     }
 
     private func railModeChanged(_ isOn: Bool) {
@@ -1039,6 +1125,16 @@ struct MapScene: View {
         lastStrokeNewCells = []
         railTool = .draw
         message = nil
+        // 初めてレールモードに入った時だけ、バーの上に操作の案内を 4 秒出す（ui-redesign §3.10）
+        if isOn && !railCoachShown {
+            railCoachShown = true
+            withAnimation { railCoachVisible = true }
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.railCoachSeconds) {
+                withAnimation { railCoachVisible = false }
+            }
+        } else if !isOn {
+            railCoachVisible = false
+        }
         if isOn && ghostActive {
             cancelGhost()
         }
@@ -1100,13 +1196,14 @@ struct MapScene: View {
     }
 
     static func buyBlockText(_ reason: BuyBlockReason) -> String {
+        // ロック理由と置けない理由は Models の文をそのまま使う（§1.3-3）。View 側の 2 種は §3.12 の語で短く
         switch reason {
         case .unknownModel:
-            return "不明な装置です"
+            return Copy.cannotBuy
         case .locked(let reasons):
             return reasons.joined(separator: "／")
-        case .insufficientCash(let shortfall):
-            return "資金不足（あと\(MoneyFormat.yen(shortfall))）"
+        case .insufficientCash:
+            return Copy.noCash
         case .cannotPlace(let message):
             return message
         }
@@ -1152,7 +1249,7 @@ struct MapScene: View {
     /// 確定ボタン（購入して置く／倉庫から置く／移動）
     private func confirmPlacement(layout: FloorLayout) {
         guard let ghost = ghostStatus(layout: layout), ghost.error == nil else {
-            message = "ここには置けません"
+            message = Copy.cannotPlace
             return
         }
         switch placement {
@@ -1163,7 +1260,7 @@ struct MapScene: View {
                 placement = nil
                 selectedToolId = placedTool?.id
             } else {
-                message = "購入できませんでした（資金と置き場所を確認してください）"
+                message = Copy.cannotBuy
             }
         case .stored(let toolId):
             if store.placeStoredTool(toolId: toolId, origin: ghost.origin, rotation: ghostRotation) {
@@ -1171,14 +1268,14 @@ struct MapScene: View {
                 placement = nil
                 selectedToolId = toolId
             } else {
-                message = "ここには置けません"
+                message = Copy.cannotPlace
             }
         case nil:
             guard let toolId = movingToolId else { return }
             if store.movePlacedTool(toolId: toolId, origin: ghost.origin, rotation: ghostRotation) {
                 finishGhost()
             } else {
-                message = "移動できません（置けない場所か、ストッカーが満杯です）"
+                message = "移動できない"
             }
         }
     }
@@ -1298,7 +1395,7 @@ struct MapScene: View {
         let rows = CGFloat(maxY - minY)
         let margin = FloorGridGeometry.margin
         let availableWidth = canvasSize.width - margin * 2
-        let availableHeight = max(canvasSize.height - Self.hudHeight - Self.dockHeight - margin * 2, 1)
+        let availableHeight = max(canvasSize.height - Self.topChromeHeight - Self.dockHeight - margin * 2, 1)
         let base = FloorGridGeometry.baseCellSize
         let fit = min(availableWidth / (columns * base), availableHeight / (rows * base))
         let fitted = min(max(fit, Self.zoomRange.lowerBound), Self.zoomRange.upperBound)
@@ -1307,7 +1404,7 @@ struct MapScene: View {
         let cs = base * zoom
         panOffset = CGSize(
             width: (canvasSize.width - columns * cs) / 2 - margin - CGFloat(minX) * cs,
-            height: Self.hudHeight + (availableHeight + margin * 2 - rows * cs) / 2 - margin - CGFloat(minY) * cs
+            height: Self.topChromeHeight + (availableHeight + margin * 2 - rows * cs) / 2 - margin - CGFloat(minY) * cs
         )
     }
 
@@ -1397,145 +1494,168 @@ struct MapScene: View {
         moveRequest = nil
     }
 
-    // MARK: 浮動ツールバー・レールモードバー
+    // MARK: 配置バー・レールバー（ドックの位置、ui-redesign §3.10）
 
-    /// ゴーストの近く（基本は直下、入らなければ直上）に浮動ツールバーを出す
+    /// ドックの位置（画面下端、高さ 64pt）に配置バーかレールバーを出し、その上に 1 行の通知（エラー・案内）を積む
     @ViewBuilder
-    private func ghostToolbarLayer(layout: FloorLayout, geometry g: FloorGridGeometry, size: CGSize) -> some View {
-        if let ghost = ghostStatus(layout: layout) {
-            let footprint = FloorLayout.footprintSize(modelId: ghost.tool.modelId, rotation: ghostRotation)
-            let rect = g.rect(origin: ghost.origin, width: footprint.width, depth: footprint.depth)
-            let height: CGFloat = (ghost.error == nil && message == nil) ? 52 : 80
-            let halfWidth = min(175, size.width / 2)
-            let fitsBelow = rect.maxY + 10 + height <= size.height - Self.dockHeight - 8
-            let rawY = fitsBelow ? rect.maxY + 10 + height / 2 : rect.minY - 10 - height / 2
-            let y = min(max(rawY, Self.hudHeight + height / 2), size.height - height / 2)
-            let x = min(max(rect.midX, halfWidth), size.width - halfWidth)
-            ghostToolbar(layout: layout, ghost: ghost)
-                .frame(maxWidth: halfWidth * 2)
-                .position(x: x, y: y)
-        }
-    }
-
-    private func ghostToolbar(layout: FloorLayout, ghost: GhostStatus) -> some View {
+    private func bottomBarLayer(layout: FloorLayout, canvasFrame: CGRect, size: CGSize) -> some View {
+        // ContentView が測ったドックの枠をキャンバスの座標へ。未計測なら画面下端
+        let barBottom = bottomBarFrame == .zero
+            ? size.height
+            : min(max(bottomBarFrame.maxY - canvasFrame.minY, Self.dockHeight), size.height)
         VStack(spacing: 6) {
-            if let error = ghost.error {
-                Text(error)
-                    .font(.caption.bold())
-                    .foregroundStyle(.red)
-                    .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
-            } else if let message {
-                Text(message)
-                    .font(.caption)
-                    .foregroundStyle(.red)
-                    .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+            if store.railMode {
+                if railCoachVisible {
+                    barNotice("なぞって敷く・2本指で移動", isError: false)
+                }
+                if let message {
+                    barNotice(message, isError: true)
+                }
+                railBar(layout: layout)
+            } else if let ghost = ghostStatus(layout: layout) {
+                if let error = ghost.error {
+                    barNotice(error, isError: true)
+                } else if let message {
+                    barNotice(message, isError: true)
+                }
+                placementBar(layout: layout, ghost: ghost)
             }
-            HStack(spacing: 8) {
-                Button {
-                    ghostRotation = (ghostRotation + 90) % 360
-                } label: {
-                    Label("回転", systemImage: "rotate.right")
-                }
-                .buttonStyle(.bordered)
-                // 確定はこのボタンだけ（β1 実機FB対応）
-                Button {
-                    confirmPlacement(layout: layout)
-                } label: {
-                    Label(confirmTitle, systemImage: "checkmark.circle.fill")
-                        .lineLimit(1)
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(ghost.error != nil)
-                Button("キャンセル") {
-                    cancelGhost()
-                }
-                .buttonStyle(.bordered)
-            }
-            .controlSize(.small)
         }
-        .padding(8)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
+        .frame(width: size.width, height: barBottom)
     }
 
+    /// バーの上の 1 行（置けない理由・失敗・初回案内）
+    private func barNotice(_ text: String, isError: Bool) -> some View {
+        Label(text, systemImage: isError ? "exclamationmark.circle" : "hand.draw")
+            .font(.caption.bold())
+            .foregroundStyle(isError ? Color.red : Color.primary)
+            .lineLimit(1)
+            .minimumScaleFactor(0.8)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(.ultraThinMaterial, in: Capsule())
+            .padding(.horizontal, 12)
+            .transition(.opacity)
+    }
+
+    /// 配置バー：キャンセル（56×52）、回転（56×52）、間隔 16、確定（残り全幅、高さ 52、prominent）
+    private func placementBar(layout: FloorLayout, ghost: GhostStatus) -> some View {
+        let canConfirm = ghost.error == nil
+        return HStack(spacing: 8) {
+            barIconButton("xmark", label: Copy.cancel, width: 56, height: 52) {
+                cancelGhost()
+            }
+            barIconButton("rotate.right", label: "回転", width: 56, height: 52) {
+                ghostRotation = (ghostRotation + 90) % 360
+            }
+            // 確定はこのボタンだけ（β1 実機FB対応）。キャンセルとは 16pt 離す
+            Button {
+                confirmPlacement(layout: layout)
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark")
+                    Text(confirmTitle)
+                        .monospacedDigit()
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                }
+                .font(.headline)
+                .foregroundStyle(.white)
+                .frame(maxWidth: .infinity, minHeight: 52)
+                .background(RoundedRectangle(cornerRadius: 12)
+                    .fill(canConfirm ? Color.accentColor : Color.gray.opacity(0.5)))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!canConfirm)
+            .padding(.leading, 8)
+        }
+        .padding(.horizontal, 12)
+        .frame(maxWidth: .infinity)
+        .frame(height: Self.dockHeight)
+        .background(.ultraThinMaterial)
+    }
+
+    /// 確定ボタンの文字：購入は価格、倉庫からは「置く」、移動は「移動」（ui-redesign §3.12）
     private var confirmTitle: String {
         switch placement {
         case .purchase(let modelId):
             let price = Catalog.model(id: modelId).map { Engine.purchasePriceYen(state: store.state, model: $0) } ?? 0
-            return "ここに置く（\(MoneyFormat.yen(price))）"
+            return MoneyFormat.yen(price)
         case .stored:
-            return "ここに置く"
+            return "置く"
         case nil:
-            return "ここへ移動"
+            return "移動"
         }
     }
 
-    private func railModeBar(layout: FloorLayout) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                Picker("道具", selection: $railTool) {
-                    Text("敷設").tag(RailTool.draw)
-                    Text("消しゴム").tag(RailTool.erase)
-                }
-                .pickerStyle(.segmented)
-                .frame(maxWidth: 170)
-                Spacer(minLength: 0)
-                Button {
-                    undoLastStroke()
-                } label: {
-                    Label("元に戻す", systemImage: "arrow.uturn.backward")
-                }
-                .buttonStyle(.bordered)
-                .disabled(lastStrokeNewCells.isEmpty)
-                Button("完了") {
-                    store.railMode = false
-                }
-                .buttonStyle(.borderedProminent)
-            }
-            .controlSize(.small)
-            railStatus(layout: layout)
-            if let message {
-                Label(message, systemImage: "exclamationmark.circle")
-                    .font(.caption)
-                    .foregroundStyle(.red)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+    /// バーのアイコンボタン（角丸の地つき。小さい controlSize は使わず、寸法を直接指定する）
+    private func barIconButton(_ systemImage: String, label: String, width: CGFloat, height: CGFloat,
+                               isSelected: Bool = false, isProminent: Bool = false,
+                               action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.title3.weight(.semibold))
+                .foregroundStyle(isProminent || isSelected ? Color.white : Color.primary)
+                .frame(width: width, height: height)
+                .background(RoundedRectangle(cornerRadius: 12).fill(
+                    isProminent || isSelected ? Color.accentColor : Color(.tertiarySystemFill)))
+                .contentShape(Rectangle())
         }
-        .padding(10)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
+        .buttonStyle(.plain)
+        .accessibilityLabel(Text(label))
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
+    /// レールバー：敷く／消す の 2 択（各 56×44）、中央にプレビュー数値、戻す（44）、完了（prominent、56×44）。説明文は出さない
+    private func railBar(layout: FloorLayout) -> some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 4) {
+                barIconButton("pencil", label: "敷く", width: 56, height: 44, isSelected: railTool == .draw) {
+                    railTool = .draw
+                }
+                barIconButton("eraser", label: "消す", width: 56, height: 44, isSelected: railTool == .erase) {
+                    railTool = .erase
+                }
+            }
+            railPreviewText(layout: layout)
+                .frame(maxWidth: .infinity)
+            barIconButton("arrow.uturn.backward", label: "戻す", width: 44, height: 44) {
+                undoLastStroke()
+            }
+            .disabled(lastStrokeNewCells.isEmpty)
+            .opacity(lastStrokeNewCells.isEmpty ? 0.4 : 1)
+            barIconButton("checkmark", label: "完了", width: 56, height: 44, isProminent: true) {
+                store.railMode = false
+            }
+        }
+        .padding(.horizontal, 12)
+        .frame(maxWidth: .infinity)
+        .frame(height: Self.dockHeight)
+        .background(.ultraThinMaterial)
+    }
+
+    /// なぞり中のプレビュー：敷設中「+3 600万円」（資金不足は赤）、消去中「−2 +400万円」。なぞっていない間は出さない
     @ViewBuilder
-    private func railStatus(layout: FloorLayout) -> some View {
-        switch railTool {
-        case .draw:
-            if railStroke.isEmpty {
-                // 既存レールのタップ回転は廃止したので、その旨を案内する
-                Text("1本指でなぞって敷設（向きはなぞった方向）。既存レールの向きはタップでは変わりません。2本指でフロアを動かせます。新規 1セル \(MoneyFormat.yen(Engine.railCellCostYen))")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            } else {
+    private func railPreviewText(layout: FloorLayout) -> some View {
+        if !railStroke.isEmpty {
+            switch railTool {
+            case .draw:
                 let preview = railPreview(layout: layout)
                 let cost = Double(preview.newCount) * Engine.railCellCostYen
-                Text("新規 \(preview.newCount)セル × \(MoneyFormat.yen(Engine.railCellCostYen)) = \(MoneyFormat.yen(cost))")
-                    .font(.caption.bold())
-                    .monospacedDigit()
+                Text("+\(preview.newCount) \(MoneyFormat.yen(cost))")
+                    .font(.subheadline.bold().monospacedDigit())
                     .foregroundStyle(cost > store.state.cashYen ? Color.red : Color.primary)
-            }
-        case .erase:
-            if railStroke.isEmpty {
-                Text("なぞったレールを撤去します（購入したレールは全額返金、最初からあるレールは返金なし）。2本指でフロアを動かせます")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            } else {
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+            case .erase:
                 let targets = eraseTargets(layout: layout)
                 let refund = Engine.railRefundYen(state: store.state, points: targets)
-                Text("撤去 \(targets.count)セル（+\(MoneyFormat.yen(refund))）")
-                    .font(.caption.bold())
-                    .monospacedDigit()
+                Text("−\(targets.count) +\(MoneyFormat.yen(refund))")
+                    .font(.subheadline.bold().monospacedDigit())
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
             }
         }
     }
@@ -1760,7 +1880,8 @@ struct MapScene: View {
                                depth: FloorLayout.entrySize.depth).insetBy(dx: cs * 0.06, dy: cs * 0.06)
         // ストッカー満杯の間は投入が止まるので灰色に落とす（§3.1）
         drawPortPlate(context, entryRect, fill: stockerFull ? Color(white: 0.55) : Color.green.opacity(0.75), cellSize: cs)
-        context.draw(Text("IN").font(.system(size: labelSize, weight: .heavy)).foregroundColor(.white),
+        // 投入口のプレートにはノード名（「28nm」。ui-redesign §3.11）
+        context.draw(Text(decor.nodeName).font(.system(size: labelSize * 0.8, weight: .heavy)).foregroundColor(.white),
                      at: CGPoint(x: entryRect.midX, y: entryRect.midY))
         if data.entryLots > 0 {
             drawBadge(context, text: "×\(data.entryLots)", at: CGPoint(x: entryRect.maxX, y: entryRect.minY),
@@ -1780,21 +1901,43 @@ struct MapScene: View {
         context.stroke(Path(roundedRect: shippingRect.insetBy(dx: -cs * 0.10, dy: -cs * 0.10), cornerRadius: cs * 0.22),
                        with: .color(Color.blue.opacity(portPulse)), lineWidth: 2.5)
         let portLabelSize = max(cs * 0.52, 10)
-        drawPortLabel(context, text: "投入口 IN", above: entryRect,
+        drawPortLabel(context, text: "IN", above: entryRect,
                       color: Color.green.opacity(0.92), fontSize: portLabelSize)
-        drawPortLabel(context, text: "出荷口 OUT", above: shippingRect,
+        drawPortLabel(context, text: "OUT", above: shippingRect,
                       color: Color.blue.opacity(0.92), fontSize: portLabelSize)
-        // 投入口の小プレート（§3.1）：満杯なら「投入停止」、ノード切替中は排出の進み具合＋砂時計。
+        // 出荷口の在庫バー（常時、幅 2 セル。HUD と同じ色規則）と、売れる時の吹き出し（ui-redesign §3.11）。
+        // ラベルプレート（drawPortLabel と同じ位置計算）のさらに上に置く
+        let shippingLabelTop = max(shippingRect.minY - portLabelSize * 1.5 - 3, 2)
+        let inventoryBarHeight = max(cs * 0.16, 3)
+        let inventoryTrack = CGRect(x: shippingRect.midX - cs, y: shippingLabelTop - inventoryBarHeight - cs * 0.12,
+                                    width: cs * 2, height: inventoryBarHeight)
+        context.fill(Path(inventoryTrack), with: .color(Color.black.opacity(0.45)))
+        if decor.inventoryRatio > 0 {
+            let ratio = CGFloat(decor.inventoryRatio)
+            let color: Color = ratio >= 1 ? .red : (ratio >= 0.9 ? .orange : Color(red: 0.35, green: 0.65, blue: 1.0))
+            context.fill(Path(CGRect(x: inventoryTrack.minX, y: inventoryTrack.minY,
+                                     width: inventoryTrack.width * ratio, height: inventoryTrack.height)),
+                         with: .color(color))
+        }
+        context.stroke(Path(inventoryTrack), with: .color(Self.pixelOutline), lineWidth: 1)
+        if decor.sellAvailable {
+            // 軽く上下させる（周期 1.6 秒）
+            let bob = CGFloat(sin(now * 2 * Double.pi / 1.6)) * cs * 0.08
+            drawSymbolBubble(context, systemName: "shippingbox.fill",
+                             tip: CGPoint(x: inventoryTrack.midX, y: inventoryTrack.minY - cs * 0.08 + bob),
+                             size: max(cs * 0.5, 10), color: decor.inventoryRatio >= 0.9 ? .orange : .blue)
+        }
+        // 投入口の小プレート（§3.1）：満杯なら「停止」、ノード切替中は「→14nm n」＋砂時計（ui-redesign §3.12）。
         // 投入口ラベルプレート（上）と重ならないよう、投入口の下辺に掛けて下へ積む
         var entryNoteY = entryRect.maxY - cs * 0.2
         let noteSize = max(cs * 0.36, 8)
         if stockerFull {
-            let plate = drawSmallPlate(context, text: "投入停止", topCenter: CGPoint(x: entryRect.midX, y: entryNoteY),
+            let plate = drawSmallPlate(context, text: "停止", topCenter: CGPoint(x: entryRect.midX, y: entryNoteY),
                                        color: Color(white: 0.35), fontSize: noteSize)
             entryNoteY = plate.maxY + cs * 0.06
         }
         if let target = data.nodeSwitchTargetName {
-            let plate = drawSmallPlate(context, text: "排出中 → \(target)（残り \(data.nodeSwitchRemainingWIP)）",
+            let plate = drawSmallPlate(context, text: "→\(target) \(data.nodeSwitchRemainingWIP)",
                                        topCenter: CGPoint(x: entryRect.midX, y: entryNoteY),
                                        color: Color(red: 0.55, green: 0.35, blue: 0.75), fontSize: noteSize,
                                        leadingInset: noteSize * 1.3)
@@ -2268,12 +2411,12 @@ struct MapScene: View {
                        lineWidth: 1)
         let ink = affordable ? Color(red: 0.35, green: 0.2, blue: 0.0) : Color(white: 0.22)
         if affordable {
-            context.draw(Text("売地").font(.system(size: h * 0.34, weight: .heavy)).foregroundColor(ink),
+            context.draw(Text(Copy.forSale).font(.system(size: h * 0.34, weight: .heavy)).foregroundColor(ink),
                          at: CGPoint(x: board.midX, y: board.minY + h * 0.36))
             context.draw(Text(MoneyFormat.yen(cost)).font(.system(size: h * 0.22, weight: .bold)).foregroundColor(ink),
                          at: CGPoint(x: board.midX, y: board.minY + h * 0.74))
         } else {
-            context.draw(Text("売地").font(.system(size: h * 0.27, weight: .heavy)).foregroundColor(ink),
+            context.draw(Text(Copy.forSale).font(.system(size: h * 0.27, weight: .heavy)).foregroundColor(ink),
                          at: CGPoint(x: board.midX, y: board.minY + h * 0.26))
             context.draw(Text(MoneyFormat.yen(cost)).font(.system(size: h * 0.17, weight: .bold)).foregroundColor(ink),
                          at: CGPoint(x: board.midX, y: board.minY + h * 0.55))
@@ -2370,6 +2513,7 @@ struct MapScene: View {
             context.fill(windows, with: .color(glass))
             context.fill(Path(CGRect(x: body.midX - u * 1.5, y: inner.maxY - u * 3, width: u * 3, height: u * 3)),
                          with: .color(door))
+            drawGoalFlag(context, roof: body, decor: decor, cellSize: cs)
         case .research:
             // 横長の棟＋煙突＋屋上のガラスドーム（段々の半球）
             let body = building(0.12, 0.48, 0.88)
@@ -2451,13 +2595,22 @@ struct MapScene: View {
 
         let corner = CGPoint(x: plate.maxX - cs * 0.1, y: plate.minY + cs * 0.1)
         let badgeSize = max(cs * 0.4, 8)
+        let bubbleSize = max(cs * 0.5, 10)
         switch kind {
         case .office:
+            // 補助金申請可：クイックチップ 5 と同じ絵柄（yensign.circle.fill）に統一（ui-redesign §3.11）
             if decor.subsidyAvailable {
-                drawBubble(context, text: "￥", tip: CGPoint(x: plate.maxX - cs * 0.5, y: plate.minY + cs * 0.1),
-                           fontSize: max(cs * 0.5, 9))
+                drawSymbolBubble(context, systemName: "yensign.circle.fill",
+                                 tip: CGPoint(x: plate.maxX - cs * 0.5, y: plate.minY + cs * 0.1),
+                                 size: bubbleSize, color: .green)
             }
         case .research:
+            // 研究を始められる／完了未読：クイックチップ 6 と同じ flask.fill
+            if decor.researchAvailable {
+                drawSymbolBubble(context, systemName: "flask.fill",
+                                 tip: CGPoint(x: plate.minX + cs * 0.6, y: plate.minY + cs * 0.1),
+                                 size: bubbleSize, color: decor.researchUnseen ? .green : .purple)
+            }
             if decor.researchActive {
                 // 上へ流れて薄れる矩形の煙（周期 2.4 秒。ドット格子に揃えた角欠けの塊）
                 for k in 0..<3 {
@@ -2483,21 +2636,50 @@ struct MapScene: View {
         }
     }
 
-    /// 吹き出し（tip が尾の先）
-    private func drawBubble(_ context: GraphicsContext, text: String, tip: CGPoint, fontSize: CGFloat) {
-        let w = fontSize * 1.8
-        let h = fontSize * 1.5
-        let tail = fontSize * 0.45
+    /// SF Symbol の吹き出し（tip が尾の先）。クイックチップと同じアイコンでマップの対象を示す（ui-redesign §3.11）
+    private func drawSymbolBubble(_ context: GraphicsContext, systemName: String, tip: CGPoint, size: CGFloat,
+                                  color: Color) {
+        let w = size * 1.8
+        let h = size * 1.5
+        let tail = size * 0.45
         let rect = CGRect(x: tip.x - w / 2, y: tip.y - tail - h, width: w, height: h)
         var bubble = Path(roundedRect: rect, cornerRadius: h * 0.35)
-        bubble.move(to: CGPoint(x: tip.x - fontSize * 0.25, y: rect.maxY - 0.5))
+        bubble.move(to: CGPoint(x: tip.x - size * 0.25, y: rect.maxY - 0.5))
         bubble.addLine(to: tip)
-        bubble.addLine(to: CGPoint(x: tip.x + fontSize * 0.2, y: rect.maxY - 0.5))
+        bubble.addLine(to: CGPoint(x: tip.x + size * 0.2, y: rect.maxY - 0.5))
         bubble.closeSubpath()
         context.fill(bubble, with: .color(Color.white))
-        context.stroke(Path(roundedRect: rect, cornerRadius: h * 0.35), with: .color(Color.green), lineWidth: 1.5)
-        context.draw(Text(text).font(.system(size: fontSize, weight: .heavy)).foregroundColor(Color(red: 0.1, green: 0.55, blue: 0.2)),
-                     at: CGPoint(x: rect.midX, y: rect.midY))
+        context.stroke(Path(roundedRect: rect, cornerRadius: h * 0.35), with: .color(color), lineWidth: 1.5)
+        var symbol = context.resolve(Image(systemName: systemName))
+        symbol.shading = .color(color)
+        // 記号の縦横比を保ったまま、吹き出しの内側（高さ size）に収める
+        let natural = symbol.size
+        let scale = natural.height > 0 ? size / natural.height : 1
+        let drawSize = CGSize(width: natural.width * scale, height: natural.height * scale)
+        context.draw(symbol, in: CGRect(x: rect.midX - drawSize.width / 2, y: rect.midY - drawSize.height / 2,
+                                        width: drawSize.width, height: drawSize.height))
+    }
+
+    /// 事務所屋上の旗：旗の下に次の目標の進捗バー（GameStore.goal、目標ストリップと同じ値。ui-redesign §3.11）。
+    /// ミッション中・目標中は橙の旗、全達成は緑
+    private func drawGoalFlag(_ context: GraphicsContext, roof: CGRect, decor: MapDecor, cellSize cs: CGFloat) {
+        let barWidth = max(roof.width * 0.7, cs)
+        let barHeight = max(cs * 0.14, 2.5)
+        let bar = CGRect(x: roof.midX - barWidth / 2, y: roof.minY - barHeight - cs * 0.18,
+                         width: barWidth, height: barHeight)
+        let poleHeight = cs * 0.75
+        let pole = CGRect(x: bar.minX, y: bar.minY - poleHeight, width: max(cs * 0.06, 1), height: poleHeight)
+        let flag = CGRect(x: pole.maxX, y: pole.minY, width: cs * 0.5, height: cs * 0.3)
+        let flagColor: Color = decor.goalAllDone ? .green : .orange
+        context.fill(Path(pole), with: .color(Self.pixelOutline))
+        drawPixelBox(context, flag, fill: flagColor, edge: 1)
+        context.fill(Path(bar), with: .color(Color.black.opacity(0.45)))
+        let progress = CGFloat(min(max(decor.goalProgress, 0), 1))
+        if progress > 0 {
+            context.fill(Path(CGRect(x: bar.minX, y: bar.minY, width: bar.width * progress, height: bar.height)),
+                         with: .color(Color(red: 0.35, green: 0.8, blue: 0.45)))
+        }
+        context.stroke(Path(bar), with: .color(Self.pixelOutline), lineWidth: 1)
     }
 }
 

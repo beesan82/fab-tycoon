@@ -1,11 +1,11 @@
 import Foundation
 import SwiftUI
 
+/// 建設ドロワーの区分（ui-redesign §3.9）。rail は選んだ時点でレールモードへ入るので、ドロワーの面としては shop と同じに扱う
 enum BuildDrawerTab: Hashable {
     case shop
     case storage
     case rail
-    case remove
 }
 
 /// 装置を置いた直後のフィードバック（§3.2）。接続状況とライン WPH の前後を View に渡す
@@ -17,14 +17,6 @@ struct PlacementFeedback: Equatable {
     let at: Date
 }
 
-/// 市場イベントの開始・終了の通知（MarketEventToast に渡す）
-struct MarketEventNotice: Identifiable, Equatable {
-    let id = UUID()
-    let specId: String
-    /// true = 開始、false = 終了
-    let isStart: Bool
-}
-
 /// ゲーム状態の保持・時間進行・セーブを担う。メインスレッドからのみ使う。
 final class GameStore: ObservableObject {
     @Published var state: GameState
@@ -32,21 +24,33 @@ final class GameStore: ObservableObject {
     @Published var offlineReport: OfflineReport?
     /// ショップの工程フィルタ（nil = 全て）
     @Published var shopProcessFilter: ProcessType?
-    /// マップ上で選択中の装置
-    @Published var selectedToolId: UUID?
+    /// マップ上で選択中の装置。装置を選んだら下部カードは閉じる（同時に 1 枚、ui-redesign §5.1）
+    @Published var selectedToolId: UUID? {
+        didSet {
+            if selectedToolId != nil, activeCard != nil { activeCard = nil }
+        }
+    }
+    /// 下部カード（ui-redesign §5.1）。開いたら装置選択と FOUP 追跡を外す
+    @Published var activeCard: MapCard? {
+        didSet {
+            guard activeCard != nil else { return }
+            if selectedToolId != nil { selectedToolId = nil }
+            if trackedLotId != nil { trackedLotId = nil }
+        }
+    }
+    /// マップの操作状態。MapScene がゴーストの出入りと railMode の変化で書く
+    @Published var mapMode: MapMode = .normal
     @Published var buildDrawerTab: BuildDrawerTab = .shop
     @Published var railMode: Bool = false
     // 以下 R2 の実行時状態（セーブには入れない）
     /// FOUP 追跡の対象ロット（§4.5）
     @Published var trackedLotId: UUID?
-    /// トースト表示中の現場ノート id（§4.3）
-    @Published var activeFieldNote: String?
-    /// 市場イベントの開始・終了通知（トースト表示用）
-    @Published var marketEventNotice: MarketEventNotice?
-    /// 配置直後のフィードバック（§3.2）
+    /// 配置直後のフィードバック（§3.2）。MapScene の配置フラッシュが使う
     @Published var placementFeedback: PlacementFeedback?
-    /// ライン寸断が解消されるたびに +1。View が「ライン成立」トーストに使う（§3.2）
-    @Published var lineEstablishedSignal: Int = 0
+    /// 表示中のバナー（ui-redesign §3.14）。表示時間は BannerView が管理する
+    @Published private(set) var banner: Banner?
+    /// このセッションでバナーに出た現場ノートの数（ドック「資料」のバッジ用）。資料室を開いたら 0
+    @Published private(set) var sessionFieldNoteCount: Int = 0
 
     static let tickInterval: TimeInterval = 0.25
     static let maxTickDelta: TimeInterval = 2
@@ -62,6 +66,13 @@ final class GameStore: ObservableObject {
     private var lastSave: Date
     /// 直前の評価時点でライン寸断があったか（「ライン成立」の遷移検出用）
     private var hadLineBreak: Bool
+    /// 表示待ちのバナー（最大 bannerQueueLimit 件）
+    private var bannerQueue: [Banner] = []
+    /// 直前の評価時点の達成済みマイルストーンと完了研究（バナー用の差分検出）
+    private var knownMilestoneIds: Set<String>
+    private var knownResearchIds: Set<String>
+
+    static let bannerQueueLimit = 4
 
     init(saveManager: SaveManager = SaveManager()) {
         var manager = saveManager
@@ -89,6 +100,8 @@ final class GameStore: ObservableObject {
         lastTick = now
         lastSave = now
         hadLineBreak = Self.containsLineBreak(Engine.layoutProblems(state: loaded))
+        knownMilestoneIds = Set(loaded.stats.achievedMilestones.keys)
+        knownResearchIds = loaded.research.completedIds
         start()
     }
 
@@ -175,16 +188,18 @@ final class GameStore: ObservableObject {
 
     // MARK: R2 の tick 後評価
 
-    /// tick（または復帰時の追いつき）の refresh() 後に呼ぶ。現場ノート・ミッション・ライン成立を判定する
+    /// tick（または復帰時の追いつき）の refresh() 後に呼ぶ。現場ノート・ミッション・ライン成立・目標達成・研究完了を判定する
     private func evaluateR2AfterTick() {
         // (a)「初めて」判定の補助メモを更新
         Engine.updateFieldNoteMemo(state: &state, derived: derived)
 
-        // (b) 現場ノートの配信：表示中なら待つ。1 回の評価で最大 1 件、出した時点で既読扱い（§4.3）
-        if activeFieldNote == nil {
+        // (b) 現場ノートの配信：バナーに出ている・待っている間は次を出さない。
+        // 1 回の評価で最大 1 件、出した時点で既読扱い（§4.3。積んだ時点＝出した時点とみなす）
+        if !bannerPending(where: Self.isFieldNote) {
             if let noteId = nextFieldNoteToShow() {
-                activeFieldNote = noteId
+                enqueue(.fieldNote(id: noteId))
                 markFieldNoteSeen(noteId)
+                sessionFieldNoteCount += 1
             }
         }
 
@@ -194,12 +209,24 @@ final class GameStore: ObservableObject {
             state.stats.tutorialStep += 1
         }
 
-        // (d) ライン成立の検出：寸断「あり → なし」の遷移でシグナルを上げる
+        // (d) ライン成立の検出：寸断「あり → なし」の遷移でバナーを出す
         let hasLineBreak = Self.containsLineBreak(layoutProblems)
         if hadLineBreak && !hasLineBreak {
-            lineEstablishedSignal += 1
+            enqueue(.info("ライン成立！", isError: false))
         }
         hadLineBreak = hasLineBreak
+
+        // (e) 目標達成・研究完了：前回評価との差分をカタログ順でバナーへ
+        let achieved = Set(state.stats.achievedMilestones.keys)
+        for spec in Catalog.milestones where achieved.contains(spec.id) && !knownMilestoneIds.contains(spec.id) {
+            enqueue(.milestone(id: spec.id))
+        }
+        knownMilestoneIds = achieved
+        let completed = state.research.completedIds
+        for spec in Catalog.research where completed.contains(spec.id) && !knownResearchIds.contains(spec.id) {
+            enqueue(.researchDone(id: spec.id))
+        }
+        knownResearchIds = completed
     }
 
     /// 次にトーストへ出す現場ノート。追跡中ロットのリエントラントを最優先し、次に Engine の判定の先頭
@@ -221,18 +248,125 @@ final class GameStore: ObservableObject {
         Set(state.market.activeEvents.map(\.specId))
     }
 
-    /// tick 前のイベント集合と比べ、開始・終了があればトースト用の通知を出す。
-    /// 開始を優先し、複数あればカタログ順の先頭 1 件だけ。表示中の通知は上書きしない
+    /// tick 前のイベント集合と比べ、開始・終了をバナーへ積む（開始が先、それぞれカタログ順）
     private func detectMarketEventChanges(before: Set<String>) {
-        guard marketEventNotice == nil else { return }
         let after = activeMarketEventIds
         let started = after.subtracting(before)
         let ended = before.subtracting(after)
-        if let spec = Catalog.marketEvents.first(where: { started.contains($0.id) }) {
-            marketEventNotice = MarketEventNotice(specId: spec.id, isStart: true)
-        } else if let spec = Catalog.marketEvents.first(where: { ended.contains($0.id) }) {
-            marketEventNotice = MarketEventNotice(specId: spec.id, isStart: false)
+        for spec in Catalog.marketEvents where started.contains(spec.id) {
+            enqueue(.marketStart(specId: spec.id))
         }
+        for spec in Catalog.marketEvents where ended.contains(spec.id) {
+            enqueue(.marketEnd(specId: spec.id))
+        }
+    }
+
+    // MARK: バナー（ui-redesign §3.14）
+
+    /// バナーを積む。同じ内容が表示中・待ち中なら積まない。
+    /// 待ちが bannerQueueLimit を超えたら marketEnd から捨て、無ければいちばん古い待ちを捨てる
+    func enqueue(_ item: Banner) {
+        guard banner != item, !bannerQueue.contains(item) else { return }
+        if banner == nil {
+            banner = item
+            return
+        }
+        bannerQueue.append(item)
+        while bannerQueue.count > Self.bannerQueueLimit {
+            if let index = bannerQueue.firstIndex(where: Self.isMarketEnd) {
+                bannerQueue.remove(at: index)
+            } else {
+                bannerQueue.removeFirst()
+            }
+        }
+    }
+
+    /// 表示中のバナーを閉じ、待ちがあれば次を出す
+    func dismissBanner() {
+        banner = bannerQueue.isEmpty ? nil : bannerQueue.removeFirst()
+    }
+
+    private func bannerPending(where match: (Banner) -> Bool) -> Bool {
+        (banner.map(match) ?? false) || bannerQueue.contains(where: match)
+    }
+
+    private static func isFieldNote(_ item: Banner) -> Bool {
+        if case .fieldNote = item { return true }
+        return false
+    }
+
+    private static func isMarketEnd(_ item: Banner) -> Bool {
+        if case .marketEnd = item { return true }
+        return false
+    }
+
+    /// 資料室を開いたらドック「資料」のバッジ（このセッションで出た現場ノート）を 0 に戻す
+    func resetSessionFieldNoteCount() {
+        guard sessionFieldNoteCount != 0 else { return }
+        sessionFieldNoteCount = 0
+    }
+
+    // MARK: 目標・クイックチップ（ui-redesign §3.2・§3.3）
+
+    /// 目標ストリップの表示内容。ミッション段 0〜4 → 次のマイルストーン → 全達成
+    var goal: GoalDisplay {
+        let step = state.stats.tutorialStep
+        if (0...4).contains(step) {
+            return .mission(step: step)
+        }
+        if let spec = Engine.nextMilestone(state: state) {
+            return .milestone(id: spec.id, title: spec.title,
+                              progress: Engine.milestoneProgress(state: state, derived: derived, spec: spec))
+        }
+        return .allDone
+    }
+
+    /// いまできる操作を §3.3 の優先順で並べる（View は先頭 3 件だけ出す）
+    var quickActions: [QuickAction] {
+        var actions: [QuickAction] = []
+        let fab = state.fab
+        if let grant = Engine.emergencyGrantYen(state: state) {
+            actions.append(.emergencySubsidy(grant))
+        }
+        if simDeadlocked {
+            actions.append(.deadlock)
+        }
+        if state.activeExcursion != nil {
+            actions.append(.excursion(lossPt: derived.excursionYieldLoss * 100))
+        }
+        if !fab.autoSellEnabled && fab.inventoryChips >= 1 {
+            actions.append(.sell(valueYen: Engine.inventorySaleValueYen(state: state, priceYen: derived.currentPriceYen),
+                                 nearFull: fab.inventoryChips / Engine.inventoryCap >= 0.9))
+        }
+        if Engine.canApplySubsidy(state: state) {
+            actions.append(.subsidy(Engine.subsidyCapYen(state: state)))
+        }
+        if state.research.hasUnseenCompletion {
+            actions.append(.research(completed: true))
+        } else if state.research.inProgressId == nil,
+                  Catalog.research.contains(where: { Engine.canStartResearch(state: state, researchId: $0.id) }) {
+            actions.append(.research(completed: false))
+        }
+        // 律速への増設は機種ごとに派生状態を作り直すので重い。表示は先頭 3 件だけなので、埋まっていれば評価しない
+        if actions.count < 3, let buy = bottleneckPurchase() {
+            actions.append(buy)
+        }
+        return actions
+    }
+
+    /// 律速工程の機種のうち、いま買えて、足すとライン WPH が上がる最安の機種
+    private func bottleneckPurchase() -> QuickAction? {
+        guard let process = derived.bottleneck else { return nil }
+        let lineWPH = derived.lineWPH
+        let candidates = Catalog.equipment
+            .filter { $0.process == process && Engine.buyBlockReason(state: state, modelId: $0.id) == nil }
+            .map { (model: $0, price: Engine.purchasePriceYen(state: state, model: $0)) }
+            .sorted { $0.price < $1.price }
+        for candidate in candidates
+        where Engine.lineWPHAfterAdding(state: state, modelId: candidate.model.id) > lineWPH {
+            return .buyBottleneck(process, modelId: candidate.model.id, priceYen: candidate.price)
+        }
+        return nil
     }
 
     private static func containsLineBreak(_ problems: [LayoutProblem]) -> Bool {
@@ -380,6 +514,9 @@ final class GameStore: ObservableObject {
             lineWPHAfter: derived.lineWPH,
             at: Date()
         )
+        if let placementFeedback {
+            enqueue(.placement(placementFeedback))
+        }
     }
 
     func clearPlacementFeedback() {
@@ -499,16 +636,9 @@ final class GameStore: ObservableObject {
         state.stats.seenFieldNoteIds.insert(id)
     }
 
-    func dismissFieldNote() {
-        activeFieldNote = nil
-    }
-
-    func dismissMarketEventNotice() {
-        marketEventNotice = nil
-    }
-
-    /// FOUP 追跡の開始／終了（nil で終了）
+    /// FOUP 追跡の開始／終了（nil で終了）。追跡を始めたら下部カードは閉じる
     func trackLot(_ lotId: UUID?) {
+        if lotId != nil, activeCard != nil { activeCard = nil }
         trackedLotId = lotId
     }
 
@@ -551,10 +681,15 @@ final class GameStore: ObservableObject {
         loadedOriginalVersion = nil
         // R2 の実行時状態も戻す。古い追跡・ノート・寸断状態が残ると誤った「ライン成立」トースト等が出るため
         trackedLotId = nil
-        activeFieldNote = nil
-        marketEventNotice = nil
+        activeCard = nil
+        mapMode = .normal
+        banner = nil
+        bannerQueue = []
+        sessionFieldNoteCount = 0
         placementFeedback = nil
         hadLineBreak = Self.containsLineBreak(Engine.layoutProblems(state: state))
+        knownMilestoneIds = Set(state.stats.achievedMilestones.keys)
+        knownResearchIds = state.research.completedIds
         do {
             try saveManager.deleteSave()
         } catch {

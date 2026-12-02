@@ -1,22 +1,18 @@
 import SwiftUI
 
-// MARK: - 施設シート（R1 マップ中心）
-// 設計書 design/simcity-rebuild.md §1.3・§1.5・§5.1。施設＝建物に入る、なので .sheet で出す。
-// 中身は既存 View の流用が基本（事務所＝StatsView、研究棟＝ResearchView、資料室＝GlossaryView）。
-// 投入口（EntrySheet）と出荷口（ShippingSheet）は旧 LineView のノード節・出荷カードをここへ移した自己完結版。
+// MARK: - 施設シート（C 層：詳細に沈める物）
+// 設計書 design/ui-redesign-2026-12-02.md §1.1・§3.15・§3.16。シートは事務所（StatsView）と資料室（GlossaryView＋現場ノート）の 2 種。
+// 研究棟・投入口・出荷口・ノード移行・欠陥分析は下部カードへ移した（ResearchCard・EntryCard・ShippingCard・DefectCard、§3.6）。
 
 enum FacilitySheetKind: String, Identifiable, Hashable {
-    case office, research, library, entry, shipping
+    case office, library
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
         case .office: return "事務所"
-        case .research: return "研究棟"
         case .library: return "資料室"
-        case .entry: return "投入口"
-        case .shipping: return "出荷口"
         }
     }
 }
@@ -32,6 +28,8 @@ struct FacilitySheetView: View {
     let kind: FacilitySheetKind
     /// 資料室を開くときに詳細を出す図鑑エントリ（ToolCard の「図鑑で読む」から）
     var glossaryTargetId: String? = nil
+    /// 資料室を開くときに展開しておく現場ノート（バナーから、§3.16）
+    var expandNoteId: String? = nil
 
     var body: some View {
         switch kind {
@@ -39,21 +37,8 @@ struct FacilitySheetView: View {
             FacilityNavigation(title: kind.title) {
                 StatsView()
             }
-        case .research:
-            FacilityNavigation(title: kind.title) {
-                ResearchView()
-            }
-            .onAppear { store.markResearchCompletionSeen() }
         case .library:
-            LibrarySheet(targetId: glossaryTargetId)
-        case .entry:
-            FacilityNavigation(title: kind.title) {
-                EntrySheet()
-            }
-        case .shipping:
-            FacilityNavigation(title: kind.title) {
-                ShippingSheet()
-            }
+            LibrarySheet(targetId: glossaryTargetId, expandNoteId: expandNoteId)
         }
     }
 }
@@ -89,6 +74,8 @@ private struct LibrarySheet: View {
     @Environment(\.dismiss) private var dismiss
 
     let targetId: String?
+    /// 開いた時に展開しておく現場ノート（バナーから開いた時、§3.16）
+    var expandNoteId: String? = nil
 
     @State private var detailTarget: FacilityStringTarget?
     @State private var didOpenTarget = false
@@ -111,11 +98,21 @@ private struct LibrarySheet: View {
             .padding(.vertical, 10)
             .background(.bar)
             fieldNoteShelf
+            // 棚の下に「いまのライン」（旧 EntrySheet のリトルの法則ライブ、§3.16）
+            LittleLawSection { termId in
+                detailTarget = FacilityStringTarget(id: termId)
+            }
+            .background(Color(.secondarySystemBackground))
             GlossaryView()
         }
         .task {
             guard !didOpenTarget else { return }
             didOpenTarget = true
+            // バナーから開いた時は、そのノートを展開して既読にする（棚に並んでいるノートだけ）
+            if let expandNoteId, store.state.stats.seenFieldNoteIds.contains(expandNoteId) {
+                expandedNoteId = expandNoteId
+                openedNoteIds.insert(expandNoteId)
+            }
             // 未解放のエントリは本文を見せない（GlossaryView の一覧と同じ扱い）
             guard let targetId,
                   Engine.glossaryEntries(state: store.state).contains(where: { $0.id == targetId && $0.unlocked })
@@ -162,13 +159,21 @@ private struct LibrarySheet: View {
                 }
                 .padding(.horizontal)
                 .padding(.vertical, 8)
-                ScrollView {
-                    VStack(spacing: 0) {
-                        ForEach(notes) { note in
-                            fieldNoteRow(note)
-                            Divider()
-                                .padding(.leading)
+                ScrollViewReader { reader in
+                    ScrollView {
+                        VStack(spacing: 0) {
+                            ForEach(notes) { note in
+                                fieldNoteRow(note)
+                                    .id(note.id)
+                                Divider()
+                                    .padding(.leading)
+                            }
                         }
+                    }
+                    .onChange(of: expandedNoteId) { _, noteId in
+                        // バナーから開いた時は、展開したノートが棚の中で見えるようにする
+                        guard let noteId, noteId == expandNoteId else { return }
+                        reader.scrollTo(noteId, anchor: .top)
                     }
                 }
                 // 図鑑一覧が隠れないように棚の高さを抑える（展開中は少し広げる）
@@ -244,7 +249,6 @@ private struct LibrarySheet: View {
                             .font(.caption.bold())
                     }
                     .buttonStyle(.bordered)
-                    .controlSize(.small)
                     .tint(.orange)
                     .disabled(!unlocked)
                 }
@@ -270,189 +274,27 @@ private struct GlossaryDetailSheet: View {
     }
 }
 
-// MARK: - 投入口
+// MARK: - 資料室「いまのライン」（リトルの法則ライブ、§4.4。ui-redesign §3.16 で旧 EntrySheet から移した）
 
-/// ノード（移行・戻す・排出中のキャンセル）、製品の切替、歩留まりの学習枚数（§1.3）
-struct EntrySheet: View {
+/// 実測の 3 値で WIP ＝ スループット × サイクルタイム を見せる。
+/// 値は Engine.fieldNoteTitle の fn.little と同じ出どころ（ロット数・throughputEMA ÷ 25・cycleTimeEMA ÷ 60）。
+/// 各項をタップすると対応する図鑑エントリを開く（未解放の用語は押せない）
+private struct LittleLawSection: View {
     @EnvironmentObject private var store: GameStore
-
-    @State private var nodeSwitchTarget: FacilityStringTarget?
-    /// リトルの法則ライブの項をタップしたときに資料室で開く図鑑エントリ
-    @State private var glossaryTarget: FacilityStringTarget?
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
+    var onOpenTerm: (String) -> Void
+
     var body: some View {
-        let state = store.state
-        let derived = store.derived
-        let node = Engine.currentNode(state: state)
-        List {
-            nodeSection(state: state, node: node)
-            productSection(state: state)
-            littleLawSection(state: state)
-            learningSection(state: state, derived: derived, node: node)
-        }
-        .sheet(item: $nodeSwitchTarget) { target in
-            NodeSwitchSheet(targetNodeId: target.id)
-                .environmentObject(store)
-        }
-        .sheet(item: $glossaryTarget) { target in
-            LibrarySheet(targetId: target.id)
-                .environmentObject(store)
-        }
-    }
-
-    // MARK: ノード（旧 LineView.nodeSection・floorBanners の排出中バナー）
-
-    private func previousNode(before id: String) -> NodeSpec? {
-        guard let index = Catalog.nodes.firstIndex(where: { $0.id == id }), index > 0 else { return nil }
-        return Catalog.nodes[index - 1]
-    }
-
-    @ViewBuilder
-    private func nodeSection(state: GameState, node: NodeSpec) -> some View {
-        let next = Catalog.nextNode(after: node.id)
-        let previous = previousNode(before: node.id)
-        Section("ノード") {
-            HStack(spacing: 8) {
-                BadgeView(text: "現在 \(node.displayName)", systemImage: "cpu", color: .blue)
-                if let next {
-                    BadgeView(text: "次 \(next.displayName)", systemImage: nil, color: .gray)
-                }
-                Spacer()
-            }
-            if let pendingNodeId = state.fab.nodeSwitch.pendingNodeId {
-                let name = Catalog.node(id: pendingNodeId)?.displayName ?? pendingNodeId
-                VStack(alignment: .leading, spacing: 8) {
-                    Label("排出中：仕掛かりが流れ切ったら \(name) へ切り替えます", systemImage: "hourglass")
-                        .font(.subheadline.bold())
-                        .foregroundStyle(.blue)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Button("切替をやめる") {
-                        store.cancelNodeSwitch()
-                    }
-                    .buttonStyle(.bordered)
-                }
-                .padding(.vertical, 4)
-            }
-            if let next {
-                if Engine.canSwitchNode(state: state, toNodeId: next.id) {
-                    Button {
-                        nodeSwitchTarget = FacilityStringTarget(id: next.id)
-                    } label: {
-                        Label("\(next.displayName)へ移行", systemImage: "arrow.up.forward.circle.fill")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.borderedProminent)
-                } else {
-                    lockBanner(next: next, state: state)
-                }
-            }
-            if let previous, Engine.canSwitchNode(state: state, toNodeId: previous.id) {
-                Button {
-                    nodeSwitchTarget = FacilityStringTarget(id: previous.id)
-                } label: {
-                    Label("\(previous.displayName)へ戻す", systemImage: "arrow.uturn.backward.circle")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.bordered)
-            }
-        }
-    }
-
-    private func lockBanner(next: NodeSpec, state: GameState) -> some View {
-        let researchName = Engine.nodeUnlockResearch(nodeId: next.id)?.name
-        let needsResearch = Catalog.isPlayable(nodeId: next.id) && !Engine.isNodeUnlocked(state: state, nodeId: next.id)
-        let title = needsResearch ? "\(next.displayName)は研究で解放" : "\(next.displayName)は今後のアップデートで解放"
-        let detail = needsResearch
-            ? "研究棟で『\(researchName ?? "\(next.displayName)プロセス")』を完了すると移行できます"
-            : "次のノードは今後のアップデートで解放されます"
-        return HStack(spacing: 12) {
-            Image(systemName: "lock.fill")
-                .font(.title2)
-                .foregroundStyle(.secondary)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(.subheadline.bold())
-                Text(detail)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(.vertical, 4)
-    }
-
-    // MARK: 製品（ProductsView の製品カード相当の簡易版。比較の詳細は ProductsView へ）
-
-    @ViewBuilder
-    private func productSection(state: GameState) -> some View {
-        let currentProduct = Engine.currentProduct(state: state)
-        Section {
-            HStack {
-                Text("製造中")
-                Spacer()
-                Text(currentProduct.name)
-                    .foregroundStyle(.secondary)
-            }
-            ForEach(Catalog.products.filter { $0.id != state.currentProductId }) { product in
-                productRow(product, state: state)
-            }
-            NavigationLink {
-                ProductsView()
-                    .navigationTitle("製品")
-                    .navigationBarTitleDisplayMode(.inline)
-            } label: {
-                Text("単価・歩留まりを比べる")
-            }
-        } header: {
-            Text("製品")
-        }
-    }
-
-    private func productRow(_ product: ProductSpec, state: GameState) -> some View {
-        let reasons = Engine.productBlockReasons(state: state, productId: product.id)
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .firstTextBaseline) {
-                Text(product.name)
-                    .font(.headline)
-                Spacer()
-                Text("ダイ単価 \(MoneyFormat.yen(Engine.diePriceYen(state: state, productId: product.id)))")
-                    .font(.caption)
-                    .monospacedDigit()
-                    .foregroundStyle(.secondary)
-            }
-            Button {
-                _ = store.switchProduct(product.id)
-            } label: {
-                Text("この製品に切り替える")
-                    .frame(maxWidth: .infinity)
-            }
-            .buttonStyle(.bordered)
-            .disabled(!reasons.isEmpty)
-            if !reasons.isEmpty {
-                Text(reasons.joined(separator: "／"))
-                    .font(.caption)
-                    .foregroundStyle(.red)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-        .padding(.vertical, 4)
-    }
-
-    // MARK: リトルの法則ライブ（§4.4）
-
-    /// 実測の 3 値で WIP ＝ スループット × サイクルタイム を見せる。
-    /// 値は Engine.fieldNoteTitle の fn.little と同じ出どころ（ロット数・throughputEMA ÷ 25・cycleTimeEMA ÷ 60）
-    @ViewBuilder
-    private func littleLawSection(state: GameState) -> some View {
-        let sim = state.fab.sim
+        let sim = store.state.fab.sim
         let wip = sim?.lots.count ?? 0
         // throughputEMA はウェハ／ゲーム時間 → 1 FOUP ＝ 25 枚で FOUP／時に
         let throughput = (sim?.throughputEMA ?? 0) / 25
         // cycleTimeEMA はゲーム分 → ゲーム時間に
         let cycleTime = (sim?.cycleTimeEMA ?? 0) / 60
-        Section {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("いまのライン")
+                .font(.subheadline.bold())
             if dynamicTypeSize.isAccessibilitySize {
                 VStack(spacing: 2) {
                     littleTerm(value: "\(wip)", label: "WIP", unit: "FOUP", termId: "term.wip")
@@ -485,17 +327,16 @@ struct EntrySheet: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-        } header: {
-            Text("リトルの法則ライブ")
-        } footer: {
-            Text("各項をタップすると図鑑が開きます（未解放の用語は一覧のみ）。")
         }
+        .padding(.horizontal)
+        .padding(.vertical, 8)
     }
 
-    /// 数式の 1 項（大きな値＋名前＋単位）。タップで対応する図鑑エントリを資料室で開く
+    /// 数式の 1 項（大きな値＋名前＋単位）。タップで対応する図鑑エントリを開く
     private func littleTerm(value: String, label: String, unit: String, termId: String) -> some View {
-        Button {
-            glossaryTarget = FacilityStringTarget(id: termId)
+        let unlocked = Engine.glossaryEntries(state: store.state).contains { $0.id == termId && $0.unlocked }
+        return Button {
+            onOpenTerm(termId)
         } label: {
             VStack(spacing: 2) {
                 Text(value)
@@ -517,8 +358,9 @@ struct EntrySheet: View {
             .frame(maxWidth: .infinity)
             .contentShape(Rectangle())
         }
-        // List の 1 行に複数ボタンを置くので、行全体ではなく各ボタンだけを反応させる
         .buttonStyle(.borderless)
+        // 未解放の用語は本文を見せない（GlossaryView の一覧と同じ扱い）
+        .disabled(!unlocked)
         .accessibilityLabel(Text("\(label) \(value) \(unit)"))
         .accessibilityHint(Text("図鑑で読む"))
     }
@@ -528,140 +370,6 @@ struct EntrySheet: View {
             .font(.title2.bold())
             .foregroundStyle(.secondary)
             .padding(.top, 4)
-    }
-
-    // MARK: 学習枚数（state.learningWafers と DerivedState の学習値）
-
-    @ViewBuilder
-    private func learningSection(state: GameState, derived: DerivedState, node: NodeSpec) -> some View {
-        let learned = state.learningWafers[node.id] ?? 0
-        let span = node.yieldMax - node.yieldInit
-        let progress = span > 0 ? min(max((derived.learnedYield - node.yieldInit) / span, 0), 1) : 1
-        let waferProgress = node.learnWafers > 0 ? min(max(learned / node.learnWafers, 0), 1) : 1
-        Section {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text("\(node.displayName)の学習")
-                    Spacer()
-                    if derived.isLearning {
-                        Text("学習中")
-                            .font(.caption.bold())
-                            .foregroundStyle(.orange)
-                    } else {
-                        Text("学習完了")
-                            .font(.caption.bold())
-                            .foregroundStyle(.green)
-                    }
-                }
-                ProgressView(value: progress)
-                    .tint(derived.isLearning ? .orange : .green)
-                Text("学習による歩留まり \(MoneyFormat.percent(derived.learnedYield))（初期 \(MoneyFormat.percent(node.yieldInit)) → 上限 \(MoneyFormat.percent(node.yieldMax))）")
-                    .font(.caption)
-                    .monospacedDigit()
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .padding(.vertical, 4)
-            // 学習枚数の進捗（§4.2）。旧「このノードで流した枚数」の行を、目安 learnWafers 付きのバーに置き換えた
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text("累計投入")
-                    Spacer()
-                    Text("\(MoneyFormat.count(learned)) ／ \(MoneyFormat.count(node.learnWafers)) 枚")
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
-                }
-                ProgressView(value: waferProgress)
-                    .tint(.blue)
-            }
-            .padding(.vertical, 4)
-            row("累計投入ウェハ（全ノード）", "\(MoneyFormat.decimal(state.stats.totalWafersInput, digits: 1)) 枚")
-        } header: {
-            Text("歩留まりの学習")
-        } footer: {
-            Text("新しいノードはウェハを流すほど欠陥が減り、歩留まりが上がります。ノードごとの学習枚数は、移行して戻しても保持されます。")
-        }
-    }
-
-    private func row(_ title: String, _ value: String) -> some View {
-        HStack {
-            Text(title)
-            Spacer()
-            Text(value)
-                .monospacedDigit()
-                .foregroundStyle(.secondary)
-        }
-    }
-}
-
-// MARK: - 出荷口
-
-/// 完成品在庫・自動販売・一括売却（旧 LineView.shippingCard）、単価・市況、歩留まりの要約（§1.3）
-struct ShippingSheet: View {
-    @EnvironmentObject private var store: GameStore
-
-    var body: some View {
-        let state = store.state
-        let derived = store.derived
-        let inventory = state.fab.inventoryChips
-        let fill = Engine.inventoryCap > 0 ? min(max(inventory / Engine.inventoryCap, 0), 1) : 0
-        List {
-            Section("完成チップ在庫") {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("\(MoneyFormat.count(inventory)) / \(MoneyFormat.count(Engine.inventoryCap)) 個")
-                        .font(.headline)
-                        .monospacedDigit()
-                    ProgressView(value: fill)
-                        .tint(fill > 0.9 ? .orange : .blue)
-                }
-                .padding(.vertical, 4)
-                Toggle("自動販売", isOn: Binding(
-                    get: { store.state.fab.autoSellEnabled },
-                    set: { _ in store.toggleAutoSell() }
-                ))
-                Button {
-                    _ = store.sellAllInventory()
-                } label: {
-                    Text("一括売却（\(MoneyFormat.yen(Engine.inventorySaleValueYen(state: state, priceYen: derived.currentPriceYen)))）")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.bordered)
-                .disabled(inventory < 1)
-            }
-
-            Section("価格と市況") {
-                row("チップ単価", "\(MoneyFormat.yen(derived.currentPriceYen))／個")
-                HStack {
-                    Text("市況")
-                    Spacer()
-                    BadgeView(text: derived.marketCondition.label,
-                              systemImage: derived.marketCondition.symbolName,
-                              color: derived.marketCondition.color)
-                }
-                row("市況指数", MoneyFormat.decimal(derived.marketIndex, digits: 2))
-            }
-
-            Section {
-                row("ライン歩留まり（検査前）", MoneyFormat.percent(derived.lineYield))
-                row("検査検出率", MoneyFormat.percent(derived.detectionRate))
-                row("出荷良品率", MoneyFormat.percent(derived.shippedYield))
-                row("市場不良率", MoneyFormat.percent(derived.marketDefectRate))
-            } header: {
-                Text("歩留まり")
-            } footer: {
-                Text("工程ごとの歩留まりと内訳（学習・製品倍率・検出率の成り立ち）は事務所の「歩留まり」で確認できます。")
-            }
-        }
-    }
-
-    private func row(_ title: String, _ value: String) -> some View {
-        HStack {
-            Text(title)
-            Spacer()
-            Text(value)
-                .monospacedDigit()
-                .foregroundStyle(.secondary)
-        }
     }
 }
 
@@ -676,13 +384,14 @@ struct WelcomeCardView: View {
             Image(systemName: "map.fill")
                 .font(.system(size: iconSize))
                 .foregroundStyle(.blue)
-            Text("画面がマップ中心になりました")
+            Text("マップ中心になりました")
                 .font(.title3.bold())
                 .multilineTextAlignment(.center)
+            // ui-redesign §3.17：3 行を「タップ：情報」「長押し：移動」「建設：装置を置く」に
             VStack(alignment: .leading, spacing: 12) {
-                guideRow("hand.tap.fill", "装置はタップで情報、長押しで移動などの操作")
-                guideRow("plus.circle.fill", "建設は画面下の＋ボタンから")
-                guideRow("building.2.fill", "事務所・研究棟・資料室はフロア北側の建物に")
+                guideRow("hand.tap.fill", "タップ：情報")
+                guideRow("arrow.up.and.down.and.arrow.left.and.right", "長押し：移動")
+                guideRow("hammer.fill", "建設：装置を置く")
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             Button(action: onClose) {
@@ -710,368 +419,6 @@ struct WelcomeCardView: View {
                 .foregroundStyle(.blue)
                 .frame(width: 24)
         }
-    }
-}
-
-// MARK: - ノード移行確認シート
-
-struct NodeSwitchSheet: View {
-    @EnvironmentObject private var store: GameStore
-    @Environment(\.dismiss) private var dismiss
-
-    let targetNodeId: String
-
-    @State private var mode: NodeSwitchMode = .drain
-
-    init(targetNodeId: String) {
-        self.targetNodeId = targetNodeId
-    }
-
-    var body: some View {
-        let state = store.state
-        let from = store.derived
-        let wipLots = state.fab.sim?.lots.count ?? 0
-        let to = Engine.derived(state: state, asNode: targetNodeId)
-        let fromNode = Engine.currentNode(state: state)
-        let target = Catalog.node(id: targetNodeId) ?? Catalog.defaultNode
-        let warnings = Engine.nodeSwitchWarnings(state: state, toNodeId: targetNodeId)
-        let willStop = !Engine.stoppedProcesses(state: state, atNode: targetNodeId).isEmpty
-        let blockReason = Engine.nodeSwitchBlockReason(state: state, toNodeId: targetNodeId)
-        let fromLearned = state.learningWafers[fromNode.id] ?? 0
-        let targetLearned = state.learningWafers[target.id] ?? 0
-        NavigationStack {
-            List {
-                Section {
-                    HStack(spacing: 12) {
-                        Text(fromNode.displayName)
-                        Image(systemName: "arrow.right")
-                            .foregroundStyle(.secondary)
-                        Text(target.displayName)
-                            .foregroundStyle(.blue)
-                    }
-                    .font(.title2.bold())
-                    .frame(maxWidth: .infinity)
-                }
-
-                Section("移行前 → 移行後") {
-                    fromToRow("ラインWPH",
-                              from: MoneyFormat.decimal(from.lineWPH, digits: 2),
-                              to: MoneyFormat.decimal(to.lineWPH, digits: 2),
-                              improved: to.lineWPH > from.lineWPH + 1e-9)
-                    fromToRow("歩留まり",
-                              from: MoneyFormat.percent(from.lineYield),
-                              to: MoneyFormat.percent(to.lineYield),
-                              improved: to.lineYield > from.lineYield + 1e-9)
-                    fromToRow("収入/分",
-                              from: MoneyFormat.signedYen(from.incomePerMinuteYen),
-                              to: MoneyFormat.signedYen(to.incomePerMinuteYen),
-                              improved: to.incomePerMinuteYen > from.incomePerMinuteYen + 1e-9)
-                    fromToRow("検出率",
-                              from: MoneyFormat.percent(from.detectionRate),
-                              to: MoneyFormat.percent(to.detectionRate),
-                              improved: to.detectionRate > from.detectionRate + 1e-9)
-                }
-
-                if willStop || !warnings.isEmpty {
-                    Section("注意") {
-                        if willStop {
-                            Label("移行直後はラインが停止します", systemImage: "exclamationmark.octagon.fill")
-                                .font(.headline)
-                                .foregroundStyle(.red)
-                        }
-                        ForEach(warnings, id: \.self) { warning in
-                            Label(warning, systemImage: "exclamationmark.triangle.fill")
-                                .font(.subheadline)
-                                .foregroundStyle(.orange)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
-                }
-
-                Section("歩留まりの学習") {
-                    Text(targetLearned > 0
-                         ? "\(target.displayName)では、これまでに流した累計\(MoneyFormat.count(targetLearned))枚分の学習から再開します。"
-                         : "\(target.displayName)では歩留まりが初期値 \(MoneyFormat.percent(target.yieldInit)) から学習し直しになります。新しいノードはウェハを流すほど歩留まりが上がります。")
-                        .font(.callout)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Text("\(fromNode.displayName)の学習進捗（累計\(MoneyFormat.count(fromLearned))枚）は保持され、戻したときはそこから再開します。")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-
-                Section {
-                    Picker("移行の方式", selection: $mode) {
-                        Text("排出モード（仕掛かりを流し切ってから切替）").tag(NodeSwitchMode.drain)
-                        Text("今すぐ切替（仕掛かりは廃棄）").tag(NodeSwitchMode.immediate)
-                    }
-                    .pickerStyle(.inline)
-                    .labelsHidden()
-                } header: {
-                    Text("移行の方式")
-                } footer: {
-                    Text(mode == .drain
-                         ? "投入を止め、ライン上の\(wipLots)ロットが出荷されたら切り替えます。その間もラインは動き続けます。"
-                         : "ライン上の\(wipLots)ロットは廃棄され、すぐに切り替わります。")
-                }
-
-                Section {
-                    Button {
-                        store.switchNode(targetNodeId, mode: mode)
-                        dismiss()
-                    } label: {
-                        Text("移行する")
-                            .font(.headline)
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(blockReason != nil)
-                    if let blockReason {
-                        Text(blockReason)
-                            .font(.caption)
-                            .foregroundStyle(.red)
-                    }
-                    Button(role: .cancel) {
-                        dismiss()
-                    } label: {
-                        Text("キャンセル")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.bordered)
-                }
-            }
-            .navigationTitle("\(target.displayName)へ移行")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("閉じる") { dismiss() }
-                }
-            }
-        }
-    }
-
-    /// From→To 行。改善時のみ緑
-    private func fromToRow(_ title: String, from: String, to: String, improved: Bool) -> some View {
-        HStack {
-            Text(title)
-            Spacer()
-            Text("\(from) → \(to)")
-                .monospacedDigit()
-                .bold()
-                .foregroundStyle(improved ? Color.green : Color.secondary)
-        }
-        .font(.subheadline)
-    }
-}
-
-// MARK: - 欠陥分析シート
-
-struct DefectAnalysisSheet: View {
-    @EnvironmentObject private var store: GameStore
-    @Environment(\.dismiss) private var dismiss
-
-    @State private var selectedProcess: ProcessType?
-    /// 解決直後に表示する異常（解決すると activeExcursion が消えるので保持しておく）
-    @State private var resolvedSpec: ExcursionSpec?
-    @State private var wrongMessage: String?
-
-    var body: some View {
-        NavigationStack {
-            List {
-                if let resolvedSpec {
-                    resolvedSection(resolvedSpec)
-                } else if let excursion = store.state.activeExcursion,
-                          let spec = Catalog.excursion(id: excursion.specId) {
-                    overviewSection(excursion: excursion, spec: spec)
-                    hintSection(excursion: excursion, spec: spec)
-                    countermeasureSection(spec: spec)
-                } else {
-                    Text("現在、歩留まり異常は発生していません。")
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .navigationTitle("欠陥分析")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("閉じる") { dismiss() }
-                }
-            }
-        }
-    }
-
-    // MARK: 解決
-
-    private func resolvedSection(_ spec: ExcursionSpec) -> some View {
-        Section("解決しました") {
-            Label("歩留まり異常は解消しました", systemImage: "checkmark.seal.fill")
-                .font(.headline)
-                .foregroundStyle(.green)
-            VStack(alignment: .leading, spacing: 4) {
-                Text("原因")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Text(spec.causeName)
-                    .font(.subheadline.bold())
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            VStack(alignment: .leading, spacing: 4) {
-                Text("実施した対策")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Text(spec.countermeasureTitle)
-                    .font(.subheadline.bold())
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            VStack(alignment: .leading, spacing: 4) {
-                Text("学習ノート")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Text(spec.learningNote)
-                    .font(.callout)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-    }
-
-    // MARK: 概要
-
-    private func overviewSection(excursion: ActiveExcursion, spec: ExcursionSpec) -> some View {
-        Section("異常の概要") {
-            row("発生", "Day \(Int(excursion.startedAtGameHours / 24) + 1)")
-            Text(spec.symptom)
-                .font(.callout)
-                .fixedSize(horizontal: false, vertical: true)
-            row("ライン歩留まりへの影響", "−\(MoneyFormat.decimal(store.derived.excursionYieldLoss * 100, digits: 1))pt")
-            if excursion.wrongGuesses > 0 {
-                row("外した対策", "\(excursion.wrongGuesses) 回")
-            }
-        }
-    }
-
-    // MARK: ヒント
-
-    private func hintSection(excursion: ActiveExcursion, spec: ExcursionSpec) -> some View {
-        let hints = [spec.stage1Hint, spec.stage2Hint, spec.stage3Hint]
-        let revealed = min(max(excursion.hintsRevealed, 0), hints.count)
-        let hintCost = Engine.excursionHintCostYen(state: store.state)
-        let gradeText: String
-        switch Engine.bestInspectionGrade(state: store.state) {
-        case 1: gradeText = "Q1（光学）"
-        case 2: gradeText = "Q2（電子ビーム）"
-        case 3: gradeText = "Q3（AI分類）"
-        default: gradeText = "なし"
-        }
-        return Section("ヒント") {
-            ForEach(0..<revealed, id: \.self) { index in
-                Label(hints[index], systemImage: "\(index + 1).circle.fill")
-                    .font(.subheadline)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            if excursion.hintsRevealed >= 1 {
-                row("候補工程", Engine.excursionCandidates(state: store.state).map { $0.displayName }.joined(separator: "・"))
-            }
-            if excursion.hintsRevealed >= 3, Engine.bestInspectionGrade(state: store.state) == 3,
-               let causeToolId = excursion.causeToolId, let causeName = causeToolName(causeToolId) {
-                Label("\(causeName) を通ったロットだけ歩留まりが落ちています", systemImage: "scope")
-                    .font(.subheadline.bold())
-                    .foregroundStyle(.red)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            if excursion.hintsRevealed < 3 {
-                Button {
-                    store.revealExcursionHint()
-                } label: {
-                    Text("さらに分析する（\(MoneyFormat.yen(hintCost))）")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.bordered)
-                .disabled(store.state.cashYen < hintCost)
-            }
-            Text("検査グレードが高いほど、ヒントで候補を絞り込めます（現在：\(gradeText)）")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-    }
-
-    /// 原因装置の表示名（「E1 #2（モデル名）」：同モデルの設置順の連番）。設置されていなければ nil
-    private func causeToolName(_ toolId: UUID) -> String? {
-        let installed = Engine.installedTools(state: store.state)
-        guard let tool = installed.first(where: { $0.id == toolId }) else { return nil }
-        let sameModel = installed.filter { $0.modelId == tool.modelId }
-        let number = (sameModel.firstIndex(where: { $0.id == toolId }) ?? 0) + 1
-        let name = Catalog.model(id: tool.modelId)?.name ?? tool.modelId
-        return "\(tool.modelId) #\(number)（\(name)）"
-    }
-
-    // MARK: 対策
-
-    private func countermeasureSection(spec: ExcursionSpec) -> some View {
-        let candidates = Engine.excursionCandidates(state: store.state)
-        let cost = Engine.excursionCountermeasureCostYen(state: store.state)
-        return Section("対策") {
-            ForEach(candidates) { process in
-                Button {
-                    selectedProcess = process
-                } label: {
-                    HStack {
-                        Text(process.displayName)
-                            .foregroundStyle(.primary)
-                        Spacer()
-                        if selectedProcess == process {
-                            Image(systemName: "checkmark.circle.fill")
-                                .foregroundStyle(.green)
-                        }
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-            }
-            Text("原因と思われる工程を1つ選んで対策を実行します。当たれば異常は解消し、外せば費用だけ失われて異常は続きます")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            Button {
-                guard let selected = selectedProcess else { return }
-                switch store.applyExcursionCountermeasure(selected) {
-                case .resolved:
-                    wrongMessage = nil
-                    resolvedSpec = spec
-                case .wrongProcess:
-                    wrongMessage = "\(selected.displayName)を点検しましたが、異常は解消しませんでした"
-                case .insufficientCash:
-                    wrongMessage = "資金が不足しています"
-                case .noActiveExcursion:
-                    break
-                }
-            } label: {
-                Text("対策を実行する（\(MoneyFormat.yen(cost))）")
-                    .font(.headline)
-                    .frame(maxWidth: .infinity)
-            }
-            .buttonStyle(.borderedProminent)
-            // ヒントで候補から外れた工程の選択は無効扱いにする
-            .disabled(selectedProcess.map { !candidates.contains($0) } ?? true || store.state.cashYen < cost)
-            if let wrongMessage {
-                Text(wrongMessage)
-                    .font(.subheadline)
-                    .foregroundStyle(.red)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-    }
-
-    private func row(_ title: String, _ value: String) -> some View {
-        HStack(alignment: .firstTextBaseline) {
-            Text(title)
-            Spacer()
-            Text(value)
-                .monospacedDigit()
-                .bold()
-                .multilineTextAlignment(.trailing)
-        }
-        .font(.subheadline)
     }
 }
 

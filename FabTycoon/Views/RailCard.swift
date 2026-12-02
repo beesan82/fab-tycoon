@@ -1,48 +1,75 @@
 import SwiftUI
 
-// MARK: - R2 RailCard・StockerCard（レールセル／ストッカーをタップしたときの下部カード）
-// 設計書 design/simcity-rebuild.md §1.5・§3.1・§5.3。ContentView の自前オーバーレイで出す（.sheet にしない）。
+// MARK: - RailCard・StockerCard（レールセル／ストッカーをタップしたときの下部カード）
+// 設計書 design/ui-redesign-2026-12-02.md §3.13。MapCardContainer に入れた下部カード（.sheet にしない）。
 // 行列の長さは Engine.railCongestion(state:)（熱色と同じ値）を正とする。
+// 助言の文は出さず、行き先が装置なら「その工程を買う」1 ボタン（BuildDrawer をその工程で開く）に置き換える。
 
 struct RailCard: View {
     @EnvironmentObject private var store: GameStore
 
     let cell: GridPoint
     let onClose: () -> Void
+    /// 行き先の工程で BuildDrawer を開く
+    let onOpenBuild: (ProcessType?) -> Void
 
     var body: some View {
         let state = store.state
-        let length = Engine.railCongestion(state: state)[cell]
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Label("レール (\(cell.x), \(cell.y))", systemImage: "point.topleft.down.to.point.bottomright.curvepath")
-                    .font(.headline)
-                Spacer()
-                Button("閉じる", action: onClose)
-                    .font(.subheadline)
-            }
-            Divider()
-            if let length, length > 0 {
-                Label("この先 \(length) 台が待っています", systemImage: "hourglass")
-                    .font(.subheadline.bold())
-                    .foregroundStyle(Self.heatColor(length))
-                    .monospacedDigit()
-                if let head = Self.headLot(state: state, cell: cell) {
-                    Label("先頭の行き先：\(MapCardText.destinationText(state: state, lot: head))",
-                          systemImage: "arrow.triangle.turn.up.right.circle")
-                        .font(.subheadline)
+        let length = Engine.railCongestion(state: state)[cell] ?? 0
+        let head = length > 0 ? Self.headLot(state: state, cell: cell) : nil
+        let headProcess = head
+            .flatMap { MapCardText.destinationToolId(lot: $0) }
+            .flatMap { MapCardText.toolProcess(state: state, toolId: $0) }
+        MapCardContainer(onClose: onClose) {
+            if length > 0 {
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "hourglass")
+                            Text("×\(length)")
+                                .monospacedDigit()
+                        }
+                        .font(.headline)
+                        .foregroundStyle(Self.heatColor(length))
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(Text("待ち \(length)"))
+                        if let head {
+                            HStack(spacing: 6) {
+                                Image(systemName: "arrow.turn.up.right")
+                                    .foregroundStyle(.secondary)
+                                Text(MapCardText.destinationText(state: state, lot: head))
+                                    .monospacedDigit()
+                                    .lineLimit(1)
+                            }
+                            .font(.subheadline)
+                        }
+                    }
+                    Spacer(minLength: 0)
+                    if let headProcess {
+                        Button {
+                            onOpenBuild(headProcess)
+                        } label: {
+                            HStack(spacing: 2) {
+                                Image(systemName: "plus.circle.fill")
+                                Image(systemName: headProcess.symbolName)
+                            }
+                            .font(.title3)
+                            .foregroundStyle(.white)
+                            .frame(minWidth: 56, minHeight: 44)
+                            .background(RoundedRectangle(cornerRadius: 10).fill(headProcess.accent))
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(Text("増設 \(headProcess.displayName)"))
+                    }
                 }
-                Text("行き先の装置のポートが空くまで、後ろの FOUP も進めません。行き先の工程を増やすか、レールを足して逃げ道を作りましょう。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
             } else {
-                Label("このレールで待っている FOUP はありません", systemImage: "checkmark.circle.fill")
-                    .font(.subheadline)
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.title2)
                     .foregroundStyle(.green)
+                    .frame(maxWidth: .infinity, minHeight: 44)
             }
         }
-        .mapCardBackground()
     }
 
     /// 熱色（§3.1：黄 2 個 → 橙 4 個 → 赤 6 個以上）
@@ -121,86 +148,55 @@ struct StockerCard: View {
 
     let onClose: () -> Void
 
-    /// ノード別の内訳 1 行
+    /// ノード別の内訳 1 件
     private struct NodeRow: Identifiable {
         let id: String
         let name: String
         let count: Int
-        /// 平均の進み（stepIndex ＋ 1 の平均）
-        let averageStep: Double
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Label("ストッカー", systemImage: "square.stack.3d.up.fill")
-                    .font(.headline)
-                Spacer()
-                Button("閉じる", action: onClose)
-                    .font(.subheadline)
-            }
-            Divider()
-            if let sim = store.state.fab.sim {
-                content(sim)
-            } else {
-                Text("ストッカーはまだ動いていません")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .mapCardBackground()
-    }
-
-    private func content(_ sim: SimSnapshot) -> some View {
-        let stocker = sim.stocker
-        let count = stocker.lotIds.count
-        let capacity = stocker.capacity
+        let stocker = store.state.fab.sim?.stocker
+        let count = stocker?.lotIds.count ?? 0
+        let capacity = stocker?.capacity ?? 0
         let ratio = capacity > 0 ? min(Double(count) / Double(capacity), 1) : 0
         let isFull = capacity > 0 && count >= capacity
-        let rows = Self.nodeRows(sim)
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("在庫")
-                Spacer()
-                Text("\(count) / \(capacity)")
-                    .monospacedDigit()
-                    .bold()
-                    .foregroundStyle(isFull ? Color.red : Color.primary)
-            }
-            .font(.subheadline)
-            ProgressView(value: ratio)
-                .tint(isFull ? .red : (ratio >= 0.9 ? .orange : .accentColor))
-            if isFull {
-                Label("満杯のため投入が止まっています", systemImage: "exclamationmark.triangle.fill")
-                    .font(.subheadline.bold())
-                    .foregroundStyle(.red)
-                Text("レールを足すか、行き先の工程を増やしましょう。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            if rows.isEmpty {
-                Text("中身は空です")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            } else {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("中身の内訳")
-                        .font(.caption.bold())
+        let rows = store.state.fab.sim.map(Self.nodeRows) ?? []
+        MapCardContainer(onClose: onClose) {
+            VStack(alignment: .leading, spacing: 10) {
+                // バー＋「12/12」。満杯は赤＋警告アイコン
+                HStack(spacing: 8) {
+                    Image(systemName: "square.stack.3d.up.fill")
                         .foregroundStyle(.secondary)
-                    ForEach(rows) { row in
-                        HStack {
-                            Text(row.name)
-                            Spacer()
-                            Text("\(row.count) 件 ／ 平均ステップ \(MoneyFormat.decimal(row.averageStep, digits: 0))")
-                                .monospacedDigit()
-                                .foregroundStyle(.secondary)
-                        }
-                        .font(.subheadline)
+                        .accessibilityLabel(Text("ストッカー"))
+                    ProgressView(value: ratio)
+                        .tint(isFull ? .red : (ratio >= 0.9 ? .orange : .accentColor))
+                    Text("\(count)/\(capacity)")
+                        .font(.subheadline.bold().monospacedDigit())
+                        .foregroundStyle(isFull ? Color.red : Color.primary)
+                    if isFull {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.red)
+                            .accessibilityLabel(Text("満杯"))
                     }
                 }
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(RoundedRectangle(cornerRadius: 10).fill(Color(.tertiarySystemFill)))
+                // ノード別に「28nm ×5」
+                if !rows.isEmpty {
+                    HStack(spacing: 12) {
+                        ForEach(rows) { row in
+                            HStack(spacing: 4) {
+                                Text(row.name)
+                                    .font(.caption.bold())
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1)
+                                    .background(Capsule().fill(Color.accentColor.opacity(0.15)))
+                                Text("×\(row.count)")
+                                    .font(.subheadline.monospacedDigit())
+                            }
+                        }
+                        Spacer(minLength: 0)
+                    }
+                }
             }
         }
     }
@@ -209,18 +205,13 @@ struct StockerCard: View {
     private static func nodeRows(_ sim: SimSnapshot) -> [NodeRow] {
         let lotsById = Dictionary(sim.lots.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         var counts: [String: Int] = [:]
-        var stepSums: [String: Int] = [:]
         for lotId in sim.stocker.lotIds {
             guard let lot = lotsById[lotId] else { continue }
             counts[lot.nodeId, default: 0] += 1
-            stepSums[lot.nodeId, default: 0] += lot.stepIndex + 1
         }
         return counts
             .map { nodeId, count in
-                NodeRow(id: nodeId,
-                        name: Catalog.node(id: nodeId)?.displayName ?? nodeId,
-                        count: count,
-                        averageStep: Double(stepSums[nodeId] ?? 0) / Double(count))
+                NodeRow(id: nodeId, name: Catalog.node(id: nodeId)?.displayName ?? nodeId, count: count)
             }
             .sorted { ($1.count, $0.id) < ($0.count, $1.id) }
     }

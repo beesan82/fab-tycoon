@@ -1,10 +1,10 @@
 import SwiftUI
 
-// MARK: - R1 建設ドロワー
-// 設計書 design/simcity-rebuild.md §2.2。ドックの「建設 ＋」から下に出す自前オーバーレイ（シートにしない）。
-// 表示中もマップは触れる。購入・倉庫のタイルをタップすると placement をセットして閉じ、ゴーストは MapScene が出す。
-// 配置開始で 1 段縮む挙動は MapScene のゴーストと ContentView の排他表示で担保するので、ここは固定高。
-// 旧 ShopView の FilterChip・ShopModelCard の数値部・blockMessage をここへ移植した（ShopView には依存しない）。
+// MARK: - 建設ドロワー
+// 設計書 design/ui-redesign-2026-12-02.md §3.9。ドック「建設」から下に出す自前オーバーレイ（シートにしない）。
+// 高さ 240pt 固定（ヘッダ 48＋フィルタ 48＋タイル列 132＋余白）。表示中もマップは触れる。
+// ヘッダは 装置／倉庫／レール の 3 択。レールは説明を挟まずドロワーを閉じてレールモードに入る。
+// タイルをタップすると placement をセットして閉じ、ゴーストは MapScene が出す。長押しで機種名と From→To を吹き出しで出す。
 
 struct BuildDrawer: View {
     @EnvironmentObject private var store: GameStore
@@ -13,309 +13,185 @@ struct BuildDrawer: View {
     var onClose: () -> Void
     var onEnterRailMode: () -> Void
 
-    /// 画面に対するドロワーの高さ（§2.2）
-    static let heightFraction: CGFloat = 0.4
+    /// ドロワーの高さ（§3.9）
+    static let height: CGFloat = 240
 
     var body: some View {
         VStack(spacing: 0) {
             header
-            Divider()
             switch store.buildDrawerTab {
-            case .shop:
-                BuildShopTab(placement: $placement, onClose: onClose)
             case .storage:
-                BuildStorageTab(placement: $placement, onClose: onClose)
-            case .rail:
-                BuildRailTab(onEnterRailMode: onEnterRailMode)
-            case .remove:
-                BuildRemoveTab()
+                BuildStorageRow(placement: $placement, onClose: onClose)
+            case .shop, .rail:
+                BuildShopRow(placement: $placement, onClose: onClose)
             }
+            Spacer(minLength: 0)
         }
         .frame(maxWidth: .infinity)
-        .containerRelativeFrame(.vertical, alignment: .bottom) { length, _ in
-            length * Self.heightFraction
-        }
+        .frame(height: Self.height)
         .background(RoundedRectangle(cornerRadius: 18).fill(.regularMaterial))
         .clipShape(RoundedRectangle(cornerRadius: 18))
         .shadow(color: .black.opacity(0.15), radius: 8, y: -2)
         .padding(.horizontal, 8)
     }
 
+    // MARK: ヘッダ（3 択のアイコンセグメント＋閉じる）
+
     private var header: some View {
-        HStack(spacing: 8) {
-            Picker("建設", selection: $store.buildDrawerTab) {
-                Text("購入").tag(BuildDrawerTab.shop)
-                Text(storageTitle).tag(BuildDrawerTab.storage)
-                Text("レール").tag(BuildDrawerTab.rail)
-                Text("撤去").tag(BuildDrawerTab.remove)
+        let stored = store.state.fab.storedEquipment.count
+        let showsTab = store.buildDrawerTab == .storage ? BuildDrawerTab.storage : BuildDrawerTab.shop
+        return HStack(spacing: 8) {
+            HStack(spacing: 4) {
+                segment(systemImage: "cube.fill", label: "装置", isSelected: showsTab == .shop) {
+                    store.buildDrawerTab = .shop
+                }
+                segment(systemImage: "archivebox.fill", label: "倉庫", badge: stored,
+                        isSelected: showsTab == .storage) {
+                    store.buildDrawerTab = .storage
+                }
+                // ミッション段 4（レールでつなぐ）の間はレール区分に橙の点（§3.2）
+                segment(systemImage: "point.topleft.down.to.point.bottomright.curvepath", label: "レール",
+                        dot: Self.isRailMission(store.goal) ? Color.orange : nil, isSelected: false) {
+                    onEnterRailMode()
+                }
             }
-            .pickerStyle(.segmented)
+            .padding(2)
+            .background(RoundedRectangle(cornerRadius: 12).fill(Color(.tertiarySystemFill)))
+            Spacer(minLength: 0)
             Button(action: onClose) {
-                Image(systemName: "xmark.circle.fill")
-                    .font(.title2)
-                    .symbolRenderingMode(.hierarchical)
+                Image(systemName: "xmark")
+                    .font(.body.weight(.semibold))
                     .foregroundStyle(.secondary)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel(Text("閉じる"))
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
+        .padding(.horizontal, 10)
+        .frame(height: 48)
     }
 
-    private var storageTitle: String {
-        let count = store.state.fab.storedEquipment.count
-        return count > 0 ? "倉庫 \(count)" : "倉庫"
+    private func segment(systemImage: String, label: String, badge: Int = 0, dot: Color? = nil,
+                         isSelected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: systemImage)
+                    .font(.body)
+                if badge > 0 {
+                    Text("\(badge)")
+                        .font(.caption.bold().monospacedDigit())
+                }
+            }
+            .foregroundStyle(isSelected ? Color.white : Color.primary)
+            .frame(minWidth: 56, minHeight: 40)
+            .padding(.horizontal, 4)
+            .background(RoundedRectangle(cornerRadius: 10).fill(isSelected ? Color.accentColor : Color.clear))
+            .overlay(alignment: .topTrailing) {
+                if let dot {
+                    Circle().fill(dot).frame(width: 8, height: 8).padding(4)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(Text(label))
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
+    private static func isRailMission(_ goal: GoalDisplay) -> Bool {
+        if case .mission(let step) = goal { return step == 4 }
+        return false
     }
 }
 
-// MARK: - 購入タブ
+// MARK: - 装置（工程フィルタ＋タイル列）
 
-private struct BuildShopTab: View {
+private struct BuildShopRow: View {
     @EnvironmentObject private var store: GameStore
     @Binding var placement: PlacementRequest?
     var onClose: () -> Void
 
-    /// 「i」で数値を展開しているモデル
-    @State private var expandedModelId: String?
-
-    private var filteredModels: [EquipmentModel] {
-        guard let filter = store.shopProcessFilter else { return Catalog.equipment }
-        return Catalog.models(for: filter)
-    }
-
-    var body: some View {
-        VStack(spacing: 0) {
-            filterBar
-                .padding(.vertical, 8)
-            ScrollView {
-                LazyVStack(spacing: 8) {
-                    ForEach(filteredModels) { model in
-                        BuildModelTile(
-                            model: model,
-                            isExpanded: expandedModelId == model.id,
-                            onToggleInfo: {
-                                withAnimation(.easeOut(duration: 0.2)) {
-                                    expandedModelId = expandedModelId == model.id ? nil : model.id
-                                }
-                            },
-                            onSelect: {
-                                placement = .purchase(modelId: model.id)
-                                onClose()
-                            })
-                    }
-                    Text("タイルをタップすると、マップ上で置く場所を選べます（「ここに置く」で購入）")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(.top, 4)
-                }
-                .padding(.horizontal, 12)
-                .padding(.bottom, 12)
-            }
-        }
-    }
-
-    private var filterBar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                BuildProcessChip(title: "全て", isSelected: store.shopProcessFilter == nil) {
-                    store.shopProcessFilter = nil
-                }
-                ForEach(ProcessType.allCases) { process in
-                    BuildProcessChip(title: process.shortName, isSelected: store.shopProcessFilter == process) {
-                        store.shopProcessFilter = process
-                    }
-                }
-                Spacer(minLength: 8)
-                Text("資金 \(MoneyFormat.yen(store.state.cashYen))")
-                    .font(.caption)
-                    .monospacedDigit()
-                    .foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, 12)
-        }
-    }
-}
-
-private struct BuildProcessChip: View {
-    let title: String
-    let isSelected: Bool
-    let action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            Text(title)
-                .font(.subheadline.weight(.semibold))
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .foregroundStyle(isSelected ? Color.white : Color.primary)
-                .background(Capsule().fill(isSelected ? Color.accentColor : Color(.tertiarySystemFill)))
-        }
-        .buttonStyle(.plain)
-    }
-}
-
-/// 購入タブのモデルタイル（サムネ・名前・価格・公称WPH・所持台数・ロック理由。「i」で From→To を展開）
-private struct BuildModelTile: View {
-    @EnvironmentObject private var store: GameStore
-    let model: EquipmentModel
-    let isExpanded: Bool
-    let onToggleInfo: () -> Void
-    let onSelect: () -> Void
+    /// 長押し中の機種（吹き出しを出す）
+    @State private var inspectedModelId: String?
 
     var body: some View {
         let state = store.state
-        let block = Engine.buyBlockReason(state: state, modelId: model.id)
-        let isLocked = Self.isLockedOut(block)
-        let isShort: Bool = {
-            if case .insufficientCash? = block { return true }
-            return false
-        }()
-        // 所持台数は設置中＋倉庫
-        let owned = Engine.ownedCount(state: state, modelIds: [model.id])
-
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .center, spacing: 10) {
-                Button(action: onSelect) {
-                    HStack(alignment: .center, spacing: 10) {
-                        EquipmentThumbnail(model: model)
-                            .frame(width: 48, height: 48)
-                            .grayscale(isLocked ? 1 : 0)
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 6) {
-                                Text(model.name)
-                                    .font(.subheadline.bold())
-                                    .lineLimit(2)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                if isLocked {
-                                    Image(systemName: "lock.fill")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                            HStack(spacing: 8) {
-                                Text(MoneyFormat.yen(Engine.purchasePriceYen(state: state, model: model)))
-                                    .font(.subheadline.bold())
-                                    .foregroundStyle(isShort ? Color.red : Color.primary)
-                                Text("公称 \(MoneyFormat.decimal(model.nominalWPH, digits: 0)) WPH")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                Text("所持 \(owned)台")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                            .monospacedDigit()
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.7)
-                            if let message = Self.blockMessage(block) {
-                                Label(message, systemImage: isLocked ? "lock" : "exclamationmark.circle")
-                                    .font(.caption2)
-                                    .foregroundStyle(isLocked ? Color.secondary : Color.red)
-                                    .lineLimit(2)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                        }
-                        Spacer(minLength: 0)
+        let derived = store.derived
+        let bottleneck = derived.bottleneck
+        let models = Self.orderedModels(filter: store.shopProcessFilter, bottleneck: bottleneck)
+        VStack(spacing: 0) {
+            filterBar(bottleneck: bottleneck)
+                .frame(height: 48)
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(spacing: 8) {
+                    ForEach(models) { model in
+                        let block = Engine.buyBlockReason(state: state, modelId: model.id)
+                        // 律速の工程の機種だけ、買うとライン WPH がどれだけ上がるかを見る（派生状態を作り直すので絞る）
+                        let gain: Double? = model.process == bottleneck && !Self.isLockedOut(block)
+                            ? Engine.lineWPHAfterAdding(state: state, modelId: model.id) - derived.lineWPH
+                            : nil
+                        BuildModelTile(model: model, block: block, gain: gain,
+                                       onSelect: { select(model, block: block) },
+                                       onInspect: { inspecting in
+                                           inspectedModelId = inspecting ? model.id : nil
+                                       })
                     }
-                    .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
-                .disabled(isLocked)
-
-                Button(action: onToggleInfo) {
-                    Image(systemName: isExpanded ? "info.circle.fill" : "info.circle")
-                        .font(.title3)
-                        .frame(width: 36, height: 36)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(Color.accentColor)
-                .accessibilityLabel(Text("\(model.name)の数値"))
+                .padding(.horizontal, 10)
             }
-
-            if isExpanded {
-                infoBlock(state: state, isLocked: isLocked)
-            }
+            .frame(height: 132)
         }
-        .padding(10)
-        .background(RoundedRectangle(cornerRadius: 12).fill(Color(.secondarySystemGroupedBackground).opacity(0.85)))
-        .opacity(isLocked ? 0.65 : 1)
-    }
-
-    /// 「i」の展開部（旧 ShopModelCard の数値部）
-    @ViewBuilder
-    private func infoBlock(state: GameState, isLocked: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Divider()
-            Text("対応 \(supportedNodesText)")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            if isLocked {
-                Text("ロック中のため、購入後の数値は表示できません")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            } else {
-                let node = Engine.currentNode(state: state)
-                let unit = Engine.unitWPH(model: model, level: 1, state: state)
-                let current = store.derived.lineWPH
-                let predicted = Engine.lineWPHAfterAdding(state: state, modelId: model.id)
-                detailRow("\(node.displayName)での1台実効WPH", MoneyFormat.decimal(unit, digits: 2))
-                fromToRow("購入後ラインWPH",
-                          from: MoneyFormat.decimal(current), to: MoneyFormat.decimal(predicted),
-                          improved: predicted > current + 1e-9)
-                if predicted <= current + 1e-9 {
-                    Text("この工程はボトルネックではないため、ラインWPHは増えません")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                let currentYield = store.derived.processYields[model.process] ?? 0
-                let predictedYield = Engine.processYieldAfterAdding(state: state, modelId: model.id)
-                fromToRow("購入後 工程歩留まり",
-                          from: MoneyFormat.percent(currentYield), to: MoneyFormat.percent(predictedYield),
-                          improved: predictedYield > currentYield + 1e-9)
-                if model.process == .inspection {
-                    let currentDetection = store.derived.detectionRate
-                    let predictedDetection = Engine.detectionRateAfterAdding(state: state, modelId: model.id)
-                    fromToRow("購入後 検出率",
-                              from: MoneyFormat.percent(currentDetection), to: MoneyFormat.percent(predictedDetection),
-                              improved: predictedDetection > currentDetection + 1e-9)
-                }
+        .overlay(alignment: .top) {
+            if let id = inspectedModelId, let model = Catalog.model(id: id) {
+                BuildModelInfoBubble(model: model)
+                    .padding(.horizontal, 10)
+                    .transition(.opacity)
             }
         }
     }
 
-    private var supportedNodesText: String {
-        model.supportedNodeIds
-            .map { Catalog.node(id: $0)?.displayName ?? $0 }
-            .joined(separator: "/")
-    }
-
-    private func detailRow(_ title: String, _ value: String) -> some View {
-        HStack {
-            Text(title)
-            Spacer()
-            Text(value)
-                .monospacedDigit()
+    /// タップ：ロック中はバナーに lockReasons を 1 行。それ以外はゴースト配置へ（資金不足は確定ボタン側で止める）
+    private func select(_ model: EquipmentModel, block: BuyBlockReason?) {
+        if case .locked(let reasons)? = block {
+            store.enqueue(.info(reasons.joined(separator: "／"), isError: true))
+            return
         }
-        .font(.caption)
+        guard !Self.isLockedOut(block) else { return }
+        placement = .purchase(modelId: model.id)
+        onClose()
     }
 
-    /// From→To 行。改善時のみ緑
-    private func fromToRow(_ title: String, from: String, to: String, improved: Bool) -> some View {
-        HStack {
-            Text(title)
-            Spacer()
-            Text("\(from) → \(to)")
-                .monospacedDigit()
-                .bold()
-                .foregroundStyle(improved ? Color.green : Color.secondary)
+    private func filterBar(bottleneck: ProcessType?) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                BuildProcessChip(systemImage: "square.grid.2x2", color: .accentColor, label: "全て",
+                                 isSelected: store.shopProcessFilter == nil, isBottleneck: false) {
+                    store.shopProcessFilter = nil
+                }
+                ForEach(ProcessType.allCases) { process in
+                    BuildProcessChip(systemImage: process.symbolName, color: process.accent,
+                                     label: process.displayName,
+                                     isSelected: store.shopProcessFilter == process,
+                                     isBottleneck: process == bottleneck) {
+                        store.shopProcessFilter = process
+                    }
+                }
+            }
+            .padding(.horizontal, 10)
         }
-        .font(.caption)
     }
 
-    /// ロック・不明な機種はゴースト配置へ進ませない（資金不足は進めて、確定ボタン側で止める §2.2-3）
+    /// 絞り込み後の機種。「全て」の時は律速の工程の機種を先頭に並べる
+    static func orderedModels(filter: ProcessType?, bottleneck: ProcessType?) -> [EquipmentModel] {
+        if let filter { return Catalog.models(for: filter) }
+        guard let bottleneck else { return Catalog.equipment }
+        let first = Catalog.equipment.filter { $0.process == bottleneck }
+        let rest = Catalog.equipment.filter { $0.process != bottleneck }
+        return first + rest
+    }
+
+    /// ロック・不明な機種はゴースト配置へ進ませない（資金不足は進めて、確定ボタン側で止める）
     static func isLockedOut(_ reason: BuyBlockReason?) -> Bool {
         guard let reason else { return false }
         switch reason {
@@ -323,55 +199,182 @@ private struct BuildModelTile: View {
         default: return false
         }
     }
+}
 
-    static func blockMessage(_ reason: BuyBlockReason?) -> String? {
-        guard let reason else { return nil }
-        switch reason {
-        case .unknownModel:
-            return "不明な装置です"
-        case .locked(let reasons):
-            return reasons.joined(separator: "／")
-        case .insufficientCash(let shortfall):
-            return "資金不足（あと\(MoneyFormat.yen(shortfall))）"
-        case .cannotPlace(let message):
-            return message
+/// 工程フィルタのチップ（44×40pt）。律速の工程には赤い点
+private struct BuildProcessChip: View {
+    let systemImage: String
+    let color: Color
+    let label: String
+    let isSelected: Bool
+    let isBottleneck: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.body)
+                .foregroundStyle(isSelected ? Color.white : color)
+                .frame(width: 44, height: 40)
+                .background(RoundedRectangle(cornerRadius: 10).fill(isSelected ? color : color.opacity(0.15)))
+                .overlay(alignment: .topTrailing) {
+                    if isBottleneck {
+                        Circle().fill(Color.red).frame(width: 8, height: 8).padding(3)
+                    }
+                }
+                .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .accessibilityLabel(Text(label))
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }
 
-// MARK: - 倉庫タブ
+/// 機種タイル（104×124pt）：スプライト 56pt、ID＋工程色の帯、価格、公称 WPH と所持台数。
+/// 律速の工程で買うとライン WPH が上がる機種は右上に緑の ↑＋増分
+private struct BuildModelTile: View {
+    @EnvironmentObject private var store: GameStore
+    let model: EquipmentModel
+    let block: BuyBlockReason?
+    /// 買った後のライン WPH の増分（律速の工程の機種だけ。それ以外は nil）
+    let gain: Double?
+    let onSelect: () -> Void
+    /// 長押しの開始（true）と終了（false）
+    let onInspect: (Bool) -> Void
 
-private struct BuildStorageTab: View {
+    var body: some View {
+        let state = store.state
+        let isLocked: Bool = {
+            switch block {
+            case .locked?, .unknownModel?: return true
+            default: return false
+            }
+        }()
+        let isShort: Bool = {
+            if case .insufficientCash? = block { return true }
+            return false
+        }()
+        let owned = Engine.ownedCount(state: state, modelIds: [model.id])
+        VStack(spacing: 3) {
+            EquipmentThumbnail(model: model)
+                .frame(width: 56, height: 56)
+                .grayscale(isLocked ? 1 : 0)
+                .overlay(alignment: .bottomTrailing) {
+                    if isLocked {
+                        Image(systemName: "lock.fill")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .accessibilityLabel(Text("ロック中"))
+                    }
+                }
+            Text(model.id)
+                .font(.subheadline.bold())
+                .lineLimit(1)
+                .frame(maxWidth: .infinity)
+                .background(Rectangle().fill(model.process.accent.opacity(0.25)))
+            Text(MoneyFormat.yen(Engine.purchasePriceYen(state: state, model: model)))
+                .font(.caption.bold().monospacedDigit())
+                .foregroundStyle(isShort ? Color.red : Color.primary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+            HStack(spacing: 4) {
+                Image(systemName: "speedometer")
+                Text(MoneyFormat.decimal(model.nominalWPH, digits: 0))
+                Text("×\(owned)")
+                    .accessibilityLabel(Text("所持 \(owned)"))
+            }
+            .font(.caption2.monospacedDigit())
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+        }
+        .padding(6)
+        .frame(width: 104, height: 124)
+        .background(RoundedRectangle(cornerRadius: 12).fill(Color(.secondarySystemGroupedBackground).opacity(0.85)))
+        .overlay(alignment: .topTrailing) {
+            if let gain, gain > 1e-9 {
+                HStack(spacing: 1) {
+                    Image(systemName: "arrow.up")
+                    Text("+\(MoneyFormat.decimal(gain, digits: 1))")
+                }
+                .font(.caption2.bold().monospacedDigit())
+                .foregroundStyle(.white)
+                .padding(.horizontal, 4)
+                .padding(.vertical, 2)
+                .background(Capsule().fill(Color.green))
+                .padding(4)
+            }
+        }
+        .opacity(isLocked ? 0.65 : 1)
+        .contentShape(Rectangle())
+        .onTapGesture(perform: onSelect)
+        .onLongPressGesture(minimumDuration: 0.4, perform: { onInspect(true) },
+                            onPressingChanged: { pressing in
+                                if !pressing { onInspect(false) }
+                            })
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction(.default, onSelect)
+    }
+}
+
+/// 長押しの吹き出し：機種名と From→To 2 つ（ライン WPH、工程歩留まり。検査は検出率も）
+private struct BuildModelInfoBubble: View {
+    @EnvironmentObject private var store: GameStore
+    let model: EquipmentModel
+
+    var body: some View {
+        let state = store.state
+        let derived = store.derived
+        let percent: (Double) -> String = { MoneyFormat.percent($0) }
+        VStack(alignment: .leading, spacing: 4) {
+            Text(model.name)
+                .font(.subheadline.bold())
+                .lineLimit(1)
+            HStack(spacing: 12) {
+                FromTo(from: derived.lineWPH, to: Engine.lineWPHAfterAdding(state: state, modelId: model.id),
+                       systemImage: "speedometer")
+                FromTo(from: derived.processYields[model.process] ?? 0,
+                       to: Engine.processYieldAfterAdding(state: state, modelId: model.id),
+                       systemImage: "checkmark.seal.fill", format: percent)
+                if model.process == .inspection {
+                    FromTo(from: derived.detectionRate,
+                           to: Engine.detectionRateAfterAdding(state: state, modelId: model.id),
+                           systemImage: "magnifyingglass", format: percent)
+                }
+            }
+            .font(.caption.bold())
+            .lineLimit(1)
+            .minimumScaleFactor(0.7)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 12).fill(.thickMaterial))
+        .shadow(color: .black.opacity(0.2), radius: 6, y: 2)
+    }
+}
+
+// MARK: - 倉庫（同じタイル列）
+
+private struct BuildStorageRow: View {
     @EnvironmentObject private var store: GameStore
     @Binding var placement: PlacementRequest?
     var onClose: () -> Void
 
-    private let columns = [GridItem(.adaptive(minimum: 150), spacing: 8)]
-
     var body: some View {
         let stored = store.state.fab.storedEquipment
-        if stored.isEmpty {
-            VStack(spacing: 6) {
-                Spacer(minLength: 0)
-                Image(systemName: "shippingbox")
-                    .font(.title)
-                    .foregroundStyle(.secondary)
-                Text("倉庫は空です")
-                    .font(.subheadline.bold())
-                Text("ToolCard の「倉庫へ」で外した装置がここに並びます")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Spacer(minLength: 0)
-            }
-            .frame(maxWidth: .infinity)
-            .padding()
-        } else {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("タップするとマップ上で置く場所を選べます（設置は無料）")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    LazyVGrid(columns: columns, spacing: 8) {
+        Group {
+            if stored.isEmpty {
+                VStack(spacing: 4) {
+                    Image(systemName: "archivebox")
+                        .font(.title)
+                    Text("空")
+                        .font(.subheadline.bold())
+                }
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(spacing: 8) {
                         ForEach(stored) { instance in
                             Button {
                                 placement = .stored(toolId: instance.id)
@@ -382,93 +385,37 @@ private struct BuildStorageTab: View {
                             .buttonStyle(.plain)
                         }
                     }
+                    .padding(.horizontal, 10)
+                    .padding(.top, 8)
                 }
-                .padding(12)
             }
         }
+        .frame(height: 180)
     }
 
-    @ViewBuilder
     private func storedTile(_ instance: EquipmentInstance) -> some View {
-        HStack(spacing: 8) {
-            if let model = Catalog.model(id: instance.modelId) {
+        let model = Catalog.model(id: instance.modelId)
+        return VStack(spacing: 4) {
+            if let model {
                 EquipmentThumbnail(model: model)
-                    .frame(width: 40, height: 40)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(model.name)
-                        .font(.subheadline.bold())
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Text("Lv\(instance.level)")
-                        .font(.caption.bold())
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 1)
-                        .background(Capsule().fill(Color.accentColor.opacity(0.15)))
-                }
-            } else {
-                Text("不明な装置（\(instance.modelId)）")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .frame(width: 56, height: 56)
             }
-            Spacer(minLength: 0)
+            Text(instance.modelId)
+                .font(.subheadline.bold())
+                .lineLimit(1)
+                .frame(maxWidth: .infinity)
+                .background(Rectangle().fill((model?.process.accent ?? .gray).opacity(0.25)))
+            Text("Lv\(instance.level)")
+                .font(.caption.bold())
+                .padding(.horizontal, 6)
+                .padding(.vertical, 1)
+                .background(Capsule().fill(Color.accentColor.opacity(0.15)))
         }
-        .padding(8)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(6)
+        .frame(width: 104, height: 124)
         .background(RoundedRectangle(cornerRadius: 12).fill(Color(.secondarySystemGroupedBackground).opacity(0.85)))
         .contentShape(Rectangle())
-    }
-}
-
-// MARK: - レールタブ
-
-private struct BuildRailTab: View {
-    var onEnterRailMode: () -> Void
-
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 10) {
-                Label("レールで装置どうしをつなぐと、FOUP が工程順に流れます", systemImage: "arrow.triangle.branch")
-                    .font(.subheadline.bold())
-                    .fixedSize(horizontal: false, vertical: true)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("・新しく敷くと 1セル \(MoneyFormat.yen(Engine.railCellCostYen))。既存レールの向きの描き替えは無料")
-                    Text("・撤去すると、お金を払って敷いたセルは \(MoneyFormat.yen(Engine.railCellCostYen)) を全額返金。最初から敷かれていた無償のセルは返金なし")
-                    Text("・レールモードでは 1本指でなぞって敷設／消しゴム、2本指でフロアを動かします。「完了」で戻ります")
-                }
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-                Button(action: onEnterRailMode) {
-                    Label("レールを引く", systemImage: "pencil.and.outline")
-                        .font(.headline)
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.borderedProminent)
-            }
-            .padding(12)
-        }
-    }
-}
-
-// MARK: - 撤去タブ
-
-private struct BuildRemoveTab: View {
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Label("撤去は装置のカードから行います", systemImage: "hand.tap")
-                .font(.subheadline.bold())
-            Text("マップ上の装置をタップすると、下にカードが出ます。カードの「倉庫へ」で外す（あとで置き直せます）、「売却」でモデル価格の50%を受け取れます。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            Text("レールの撤去は「レール」タブから消しゴムで行います。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 0)
-        }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
     }
 }
 

@@ -1,9 +1,10 @@
 import SwiftUI
 
-// MARK: - ルート（R1 マップ中心）
-// 設計書 design/simcity-rebuild.md §1.1・§1.4・§1.5。MapScene を全面に敷き、HUD とドックを重ねる。
-// フロア上のカード（ToolCard・BuildDrawer・ProblemsPopover）はシートにせず自前のオーバーレイで出す。
-// シートは施設（建物に入る）・オフライン報告・ようこそカードだけ。
+// MARK: - ルート（マップ中心）
+// 設計書 design/ui-redesign-2026-12-02.md §1.2。MapScene を全面に敷き、
+// 上に HUD（64pt）・目標ストリップ（40pt）・バナー（36pt、出ている間だけ）、
+// 下にクイックチップ・下部カード（store.activeCard、同時に 1 枚）・ドック（64pt）を重ねる。
+// シートは事務所・資料室（FacilitySheetView）と設定・おかえり・ようこその C 層だけ（§1.1・§4）。
 
 struct ContentView: View {
     @EnvironmentObject private var store: GameStore
@@ -11,140 +12,112 @@ struct ContentView: View {
     @State private var placement: PlacementRequest?
     @State private var focusRequest: MapFocusRequest?
     @State private var moveRequest: UUID?
-    @State private var buildDrawerPresented = false
-    @State private var problemsPresented = false
-    @State private var facilityRowPresented = false
     @State private var activeFacilitySheet: FacilitySheetKind?
     @State private var glossaryTargetId: String?
-    /// 123 オーバーレイ（UserDefaults に保存、セーブには入れない。§1.5）
+    /// 資料室を開く時に展開しておく現場ノート（バナーから、§3.16）
+    @State private var libraryNoteId: String?
+    /// 123 オーバーレイ（UserDefaults に保存、セーブには入れない。切替は経営カード）
     @AppStorage("showNumbersOverlay") private var showNumbers = false
-    @State private var advisorVisible = false
     @State private var welcomePresented = false
+    @State private var settingsPresented = false
     @State private var focusNonce = 0
-    @State private var toastText: String?
-    @State private var toastNonce = 0
-    /// RailCard を出すレールセル（混雑セルのタップで入る）
-    @State private var railCardCell: GridPoint?
-    @State private var stockerCardPresented = false
     /// 追跡中の FOUP が画面外にあるときの方向矢印（MapScene から。画面内・追跡なしは nil）
     @State private var trackedLotDirection: String?
-
-    /// アドバイザー吹き出しを出しておく秒数（§1.4）
-    static let advisorDisplaySeconds: Double = 12
-    static let toastDisplaySeconds: Double = 4
-    /// 配置フィードバックチップを出しておく秒数（§3.2）
-    static let placementFeedbackSeconds: Double = 3
+    /// ドックの枠（グローバル座標）。配置中・レールモード中は MapScene がここにバーを出す（§3.10）
+    @State private var dockFrame: CGRect = .zero
 
     var body: some View {
         let state = store.state
         let derived = store.derived
         let problems = Self.problemSummary(store: store)
-        let advisorText = currentAdvisorText(state: state, derived: derived)
+        // 隠している間は評価しない（律速の増設候補は派生状態を作り直すので重い）
+        let quickActions = chipsVisible ? store.quickActions : []
         ZStack {
             MapScene(selectedToolId: $store.selectedToolId,
                      placement: $placement,
                      focusRequest: $focusRequest,
                      moveRequest: $moveRequest, showNumbers: showNumbers,
-                     onOpenFacility: { kind in openFacilitySheet(kind) },
-                     onOpenEntry: { activeFacilitySheet = .entry },
-                     onOpenShipping: { activeFacilitySheet = .shipping },
-                     onTrackLot: { lotId in
-                         railCardCell = nil
-                         stockerCardPresented = false
-                         store.trackLot(lotId)
-                     },
-                     onOpenRailCard: { cell in
-                         stockerCardPresented = false
-                         railCardCell = cell
-                     },
-                     onOpenStockerCard: {
-                         railCardCell = nil
-                         stockerCardPresented = true
-                     },
+                     onOpenFacility: { kind in openFacilityFromMap(kind) },
+                     onOpenEntry: { open(.entry) },
+                     onOpenShipping: { open(.shipping) },
+                     onTrackLot: { lotId in store.trackLot(lotId) },
+                     onOpenRailCard: { cell in open(.rail(cell)) },
+                     onOpenStockerCard: { open(.stocker) },
                      onTrackedLotDirection: { direction in
                          trackedLotDirection = direction
-                     })
+                     },
+                     bottomBarFrame: dockFrame)
                 .ignoresSafeArea()
 
             VStack(spacing: 0) {
-                HUDView(state: state, derived: derived, showNumbers: $showNumbers) {
-                    showThroughputToast(state: state, derived: derived)
+                HUDView(state: state, derived: derived, problems: problems,
+                        onTapThroughput: { showThroughputBanner(state: state, derived: derived) },
+                        onTapYield: { activeFacilitySheet = .office },
+                        onTapInventory: { open(.shipping) },
+                        onTapProblems: { open(.problems) })
+                GoalStrip(goal: store.goal) { toggle(.goal) }
+                if let banner = store.banner {
+                    BannerView(banner: banner) { tapped in handleBannerTap(tapped) }
+                        .transition(.move(edge: .top).combined(with: .opacity))
                 }
                 Spacer(minLength: 0)
                 VStack(spacing: 8) {
-                    if let notice = store.marketEventNotice {
-                        MarketEventToast(notice: notice)
-                            .transition(.move(edge: .bottom).combined(with: .opacity))
-                    }
-                    if let noteId = store.activeFieldNote {
-                        FieldNoteToast(noteId: noteId,
-                                       onOpenGlossary: { termId in
-                                           glossaryTargetId = termId
-                                           activeFacilitySheet = .library
-                                       })
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
-                    }
-                    if let feedback = store.placementFeedback {
-                        placementFeedbackChip(feedback)
+                    if chipsVisible, !quickActions.isEmpty {
+                        QuickActionChips(actions: quickActions) { action in handleQuickAction(action) }
                             .transition(.opacity)
                     }
-                    bubbleArea(advisorText: advisorText)
-                    if facilityRowPresented {
-                        facilityRow
-                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                    // 配置中・レールモード中は下部カードを出さない（バーが下端を使う、§1.2・§3.10）
+                    if store.mapMode == .normal {
+                        bottomCard
                     }
-                    bottomCard
                 }
                 .padding(.bottom, 8)
-                DockView(problemsCount: problems.count,
-                         problemsCritical: problems.critical,
-                         buildBadgeCount: state.fab.storedEquipment.count,
-                         facilityBadgeCount: facilityBadgeCount(state: state),
-                         onBuild: openBuildDrawer,
-                         onProblems: openProblems,
-                         onFacilities: {
-                             withAnimation(.easeOut(duration: 0.2)) { facilityRowPresented.toggle() }
-                         })
+                // ドックの位置。配置中・レールモード中は空けておき、MapScene が配置バー・レールバーを出す（§3.10）
+                Group {
+                    if store.mapMode == .normal {
+                        DockView(selected: dockSelection,
+                                 buildBadge: state.fab.storedEquipment.count,
+                                 problemsCount: problems.count,
+                                 problemsCritical: problems.critical,
+                                 manageBadge: manageBadgeCount(state: state),
+                                 libraryBadge: libraryBadgeCount(state: state),
+                                 pulseBuild: Self.pulsesBuild(store.goal),
+                                 onSelect: { item in dockSelected(item) })
+                    } else {
+                        Color.clear
+                            .frame(height: MapScene.dockHeight)
+                            .allowsHitTesting(false)
+                    }
+                }
+                .background(
+                    GeometryReader { proxy in
+                        Color.clear
+                            .onAppear { dockFrame = proxy.frame(in: .global) }
+                            .onChange(of: proxy.frame(in: .global)) { _, frame in dockFrame = frame }
+                    }
+                )
             }
-        }
-        .task(id: advisorText) {
-            // 同じ文言の間は 12 秒で畳み、文言が変わったら（id が変わってタスクが再起動して）再表示する
-            guard advisorText != nil else {
-                advisorVisible = false
-                return
-            }
-            withAnimation { advisorVisible = true }
-            try? await Task.sleep(for: .seconds(Self.advisorDisplaySeconds))
-            guard !Task.isCancelled else { return }
-            withAnimation { advisorVisible = false }
-        }
-        .task(id: toastNonce) {
-            guard toastText != nil else { return }
-            try? await Task.sleep(for: .seconds(Self.toastDisplaySeconds))
-            guard !Task.isCancelled else { return }
-            withAnimation { toastText = nil }
-        }
-        .task(id: store.placementFeedback) {
-            // 新しい配置が来たら（id が変わってタスクが再起動して）3 秒を数え直す
-            guard store.placementFeedback != nil else { return }
-            try? await Task.sleep(for: .seconds(Self.placementFeedbackSeconds))
-            guard !Task.isCancelled else { return }
-            withAnimation { store.clearPlacementFeedback() }
-        }
-        .onChange(of: store.lineEstablishedSignal) { _, _ in
-            showToast("ライン成立！")
+            .animation(.easeOut(duration: 0.2), value: store.banner)
         }
         .onChange(of: store.selectedToolId) { _, toolId in
             advanceTutorialOnSelect(toolId)
         }
         .sheet(item: $activeFacilitySheet) { kind in
-            FacilitySheetView(kind: kind, glossaryTargetId: glossaryTargetId)
+            FacilitySheetView(kind: kind, glossaryTargetId: glossaryTargetId, expandNoteId: libraryNoteId)
+                .environmentObject(store)
+        }
+        .sheet(isPresented: $settingsPresented) {
+            SettingsView()
                 .environmentObject(store)
         }
         .sheet(item: $store.offlineReport, onDismiss: presentWelcomeIfNeeded) { report in
-            OfflineReportSheet(report: report) {
-                store.dismissOfflineReport()
-            }
+            OfflineReportSheet(report: report,
+                               problemsCount: problems.count,
+                               onClose: { store.dismissOfflineReport() },
+                               onShowProblems: {
+                                   store.dismissOfflineReport()
+                                   open(.problems)
+                               })
             .environmentObject(store)
         }
         .sheet(isPresented: $welcomePresented) {
@@ -155,8 +128,13 @@ struct ContentView: View {
             .environmentObject(store)
         }
         .onChange(of: activeFacilitySheet) { _, newValue in
-            // 図鑑の該当エントリ指定は 1 回限り（次に資料室を開いたときは一覧から）
-            if newValue == nil { glossaryTargetId = nil }
+            // 図鑑の該当エントリ・現場ノートの指定は 1 回限り（次に資料室を開いたときは一覧から）
+            if newValue == nil {
+                glossaryTargetId = nil
+                libraryNoteId = nil
+            }
+            // 資料室を開いたら、このセッションで出た現場ノートのバッジを消す
+            if newValue == .library { store.resetSessionFieldNoteCount() }
         }
         .onAppear {
             // オフライン報告と同時には出せないので、報告がある場合は閉じたあとに出す
@@ -164,42 +142,75 @@ struct ContentView: View {
         }
     }
 
-    // MARK: 下部オーバーレイ
+    // MARK: 下部カード
 
-    /// ドロワー・問題・装置カードは同じ場所を使うので、同時には 1 枚だけ出す
+    /// 下部カードは同時に 1 枚。activeCard が優先で、無ければ装置カード、次に FOUP 追跡
     @ViewBuilder
     private var bottomCard: some View {
-        if problemsPresented {
-            ProblemsPopover(
-                onClose: { problemsPresented = false },
-                onFocusTool: { toolId in
-                    focus(toolId: toolId)
-                    problemsPresented = false
-                },
-                onFocusPoint: { point in
-                    focus(point: point)
-                    problemsPresented = false
-                },
-                onOpenBuild: { process in
-                    problemsPresented = false
-                    openBuild(process: process)
-                },
-                onResolveDeadlock: {
-                    let result = store.resolveDeadlock()
-                    problemsPresented = false
-                    showToast(result.scrapped > 0
-                              ? "詰まりを解消：\(result.moved)ロットをストッカーへ、\(result.scrapped)ロットを廃棄"
-                              : "詰まりを解消：\(result.moved)ロットをストッカーへ移しました")
-                })
-            .transition(.move(edge: .bottom).combined(with: .opacity))
-        } else if buildDrawerPresented {
-            BuildDrawer(placement: $placement,
-                        onClose: { buildDrawerPresented = false },
-                        onEnterRailMode: {
-                            buildDrawerPresented = false
-                            store.railMode = true
-                        })
-            .transition(.move(edge: .bottom))
+        if let card = store.activeCard {
+            switch card {
+            case .build:
+                BuildDrawer(placement: $placement,
+                            onClose: { closeCard() },
+                            onEnterRailMode: {
+                                closeCard()
+                                store.railMode = true
+                            })
+                .transition(.move(edge: .bottom))
+            case .problems:
+                ProblemsCard(
+                    onClose: { closeCard() },
+                    onFocusTool: { toolId in
+                        focus(toolId: toolId)
+                        closeCard()
+                    },
+                    onFocusPoint: { point in
+                        focus(point: point)
+                        closeCard()
+                    },
+                    onOpenBuild: { process in openBuild(process: process) },
+                    onOpenSubsidy: { open(.subsidy) },
+                    onOpenDefect: { open(.defect) },
+                    onResolveDeadlock: {
+                        let result = store.resolveDeadlock()
+                        closeCard()
+                        store.enqueue(.info("→ストッカー \(result.moved)／廃棄 \(result.scrapped)", isError: false))
+                    })
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            case .manage:
+                ManageCard(onClose: { closeCard() },
+                           onSelectTile: { tile in openManageTile(tile) },
+                           onOpenOffice: { activeFacilitySheet = .office },
+                           onOpenSettings: { settingsPresented = true })
+                .transition(.move(edge: .bottom))
+            case .goal:
+                GoalCard(onClose: { closeCard() },
+                         onOpenOffice: { activeFacilitySheet = .office })
+                .transition(.move(edge: .bottom))
+            case .rail(let cell):
+                RailCard(cell: cell, onClose: { closeCard() },
+                         onOpenBuild: { process in openBuild(process: process) })
+                    .transition(.move(edge: .bottom))
+            case .stocker:
+                StockerCard(onClose: { closeCard() })
+                    .transition(.move(edge: .bottom))
+            case .entry:
+                entryCard(targetNodeId: nil)
+            case .nodeSwitch(let nodeId):
+                entryCard(targetNodeId: nodeId)
+            case .shipping:
+                ShippingCard(onClose: { closeCard() })
+                    .transition(.move(edge: .bottom))
+            case .research(let focusId):
+                ResearchCard(focusId: focusId, onClose: { closeCard() })
+                    .transition(.move(edge: .bottom))
+            case .subsidy:
+                SubsidyCard(onClose: { closeCard() })
+                    .transition(.move(edge: .bottom))
+            case .defect:
+                DefectCard(onClose: { closeCard() })
+                    .transition(.move(edge: .bottom))
+            }
         } else if let toolId = store.selectedToolId, placement == nil {
             ToolCard(toolId: toolId,
                      onClose: { store.selectedToolId = nil },
@@ -208,7 +219,8 @@ struct ContentView: View {
                          glossaryTargetId = entryId
                          activeFacilitySheet = .library
                      },
-                     onOpenBuild: { process in openBuild(process: process) })
+                     onOpenBuild: { process in openBuild(process: process) },
+                     onOpenDefect: { open(.defect) })
             .transition(.move(edge: .bottom))
         } else if store.trackedLotId != nil {
             LotCard(trackedDirection: trackedLotDirection,
@@ -217,156 +229,134 @@ struct ContentView: View {
                         activeFacilitySheet = .library
                     })
                 .transition(.move(edge: .bottom))
-        } else if let railCardCell {
-            RailCard(cell: railCardCell, onClose: { self.railCardCell = nil })
-                .transition(.move(edge: .bottom))
-        } else if stockerCardPresented {
-            StockerCard(onClose: { stockerCardPresented = false })
-                .transition(.move(edge: .bottom))
         }
     }
 
-    /// 配置直後のチップ（§3.2）：接続 OK（＋ライン WPH が上がったら前後を緑で）／未接続
-    private func placementFeedbackChip(_ feedback: PlacementFeedback) -> some View {
-        HStack(spacing: 8) {
-            if feedback.connected {
-                Label("接続 OK", systemImage: "checkmark.circle.fill")
-                    .foregroundStyle(.green)
-                if feedback.lineWPHAfter > feedback.lineWPHBefore {
-                    Text("ライン \(MoneyFormat.decimal(feedback.lineWPHBefore, digits: 1)) → \(MoneyFormat.decimal(feedback.lineWPHAfter, digits: 1))")
-                        .foregroundStyle(.green)
-                        .monospacedDigit()
-                }
-            } else {
-                Label("未接続です（プラグを確認）", systemImage: "powerplug")
-                    .foregroundStyle(.orange)
-            }
-        }
-        .font(.caption.weight(.semibold))
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .background(Capsule().fill(.ultraThinMaterial))
+    /// クイックチップは、下部カード・ドロワー・配置中・レールモード中は隠す（§3.3）
+    private var chipsVisible: Bool {
+        store.activeCard == nil && store.selectedToolId == nil && store.trackedLotId == nil
+            && store.mapMode == .normal && placement == nil
     }
 
-    /// トースト（優先）かアドバイザー吹き出しの 1 行。問題ポップオーバー表示中は最上段に同じ文が出るので隠す
-    @ViewBuilder
-    private func bubbleArea(advisorText: String?) -> some View {
-        if let toastText {
-            Text(toastText)
-                .font(.caption.weight(.semibold))
-                .monospacedDigit()
-                .lineLimit(2)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(Capsule().fill(.ultraThinMaterial))
-                .padding(.horizontal, 12)
-                .onTapGesture { withAnimation { self.toastText = nil } }
-                .transition(.opacity)
-        } else if advisorVisible, let advisorText, !problemsPresented {
-            Button {
-                openProblems()
-            } label: {
-                Label(advisorText, systemImage: "lightbulb")
-                    .font(.caption)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(RoundedRectangle(cornerRadius: 12).fill(.ultraThinMaterial))
-            }
-            .buttonStyle(.plain)
-            .padding(.horizontal, 12)
-            .transition(.opacity)
+    /// 投入口カード。面 1（targetNodeId == nil）と面 2（ノード移行の確認）は MapCard の .entry／.nodeSwitch で切り替える
+    private func entryCard(targetNodeId: String?) -> some View {
+        EntryCard(targetNodeId: targetNodeId,
+                  onClose: { closeCard() },
+                  onShowNodeSwitch: { nodeId in
+                      // 同じカードの中で面を差し替えるだけなので、出入りのアニメーションは付けない
+                      store.activeCard = nodeId.map { MapCard.nodeSwitch(nodeId: $0) } ?? .entry
+                  },
+                  onOpenResearch: { researchId in open(.research(focusId: researchId)) })
+            .transition(.move(edge: .bottom))
+    }
+
+    // MARK: 行き先の振り分け
+
+    /// 行き先の下部カードを開く（同時に 1 枚）
+    private func open(_ card: MapCard) {
+        withAnimation(.easeOut(duration: 0.2)) { store.activeCard = card }
+    }
+
+    /// 同じ行き先をもう一度選んだら閉じる
+    private func toggle(_ card: MapCard) {
+        if store.activeCard == card {
+            closeCard()
+        } else {
+            open(card)
         }
     }
 
-    // MARK: 施設ショートカット列（§1.4）
-
-    private var facilityRow: some View {
-        HStack(spacing: 6) {
-            facilityShortcut("事務所", systemImage: "building.2") { openFacilityShortcut(.office) }
-            facilityShortcut("研究棟", systemImage: "flask") { openFacilityShortcut(.research) }
-            facilityShortcut("資料室", systemImage: "books.vertical") { openFacilityShortcut(.library) }
-            facilityShortcut("投入口", systemImage: "tray.and.arrow.down") { openEntryShortcut() }
-            facilityShortcut("出荷口", systemImage: "shippingbox") { openShippingShortcut() }
-        }
-        .padding(6)
-        .background(RoundedRectangle(cornerRadius: 14).fill(.ultraThinMaterial))
-        .padding(.horizontal, 12)
+    private func closeCard() {
+        withAnimation(.easeOut(duration: 0.2)) { store.activeCard = nil }
     }
 
-    private func facilityShortcut(_ title: String, systemImage: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            VStack(spacing: 2) {
-                Image(systemName: systemImage)
-                    .font(.body)
-                Text(title)
-                    .font(.caption2)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-            }
-            .frame(maxWidth: .infinity, minHeight: 44)
-            .contentShape(Rectangle())
+    private var dockSelection: DockItem? {
+        switch store.activeCard {
+        case .build?: return .build
+        case .problems?: return .problems
+        case .manage?: return .manage
+        default: return activeFacilitySheet == .library ? .library : nil
         }
-        .buttonStyle(.plain)
     }
 
-    private func openFacilityShortcut(_ kind: FacilityKind) {
-        if let layout = store.state.fab.layout {
-            focus(point: MapScene.facilityCenter(kind, layout: layout))
-        }
-        facilityRowPresented = false
-        openFacilitySheet(kind)
-    }
-
-    private func openEntryShortcut() {
-        if let layout = store.state.fab.layout, let center = Self.centroid(layout.entryCells()) {
-            focus(point: center)
-        }
-        facilityRowPresented = false
-        activeFacilitySheet = .entry
-    }
-
-    private func openShippingShortcut() {
-        if let layout = store.state.fab.layout, let center = Self.centroid(layout.shippingCells()) {
-            focus(point: center)
-        }
-        facilityRowPresented = false
-        activeFacilitySheet = .shipping
-    }
-
-    private func openFacilitySheet(_ kind: FacilityKind) {
-        switch kind {
-        case .office: activeFacilitySheet = .office
-        case .research: activeFacilitySheet = .research
+    private func dockSelected(_ item: DockItem) {
+        switch item {
+        case .build: toggle(.build)
+        case .problems: toggle(.problems)
+        case .manage: toggle(.manage)
         case .library: activeFacilitySheet = .library
         }
     }
 
-    // MARK: ドック・カメラ
-
-    private func openBuildDrawer() {
-        withAnimation(.easeOut(duration: 0.2)) {
-            problemsPresented = false
-            facilityRowPresented = false
-            buildDrawerPresented = true
+    /// マップの施設タップ：事務所 → 経営カード、研究棟 → 研究、資料室 → 資料室シート（§3.11）
+    private func openFacilityFromMap(_ kind: FacilityKind) {
+        switch kind {
+        case .office: open(.manage)
+        case .research: open(.research(focusId: nil))
+        case .library: activeFacilitySheet = .library
         }
     }
 
-    private func openProblems() {
-        withAnimation(.easeOut(duration: 0.2)) {
-            buildDrawerPresented = false
-            facilityRowPresented = false
-            problemsPresented = true
+    /// 経営カードのタイル：カメラを対象の建物へ寄せてから行き先を開く（§3.5）
+    private func openManageTile(_ tile: ManageTile) {
+        let layout = store.state.fab.layout
+        switch tile {
+        case .research:
+            if let layout { focus(point: MapScene.facilityCenter(.research, layout: layout)) }
+            open(.research(focusId: nil))
+        case .product:
+            if let layout, let center = Self.centroid(layout.entryCells()) { focus(point: center) }
+            open(.entry)
+        case .sales:
+            if let layout, let center = Self.centroid(layout.shippingCells()) { focus(point: center) }
+            open(.shipping)
+        case .subsidy:
+            if let layout { focus(point: MapScene.facilityCenter(.office, layout: layout)) }
+            open(.subsidy)
         }
     }
 
-    /// 工程を絞って建設ドロワーの「購入」を開く（ToolCard・問題ポップオーバーから）
+    /// クイックチップ：どれもカードを開くだけ。お金はカード側で確定する
+    private func handleQuickAction(_ action: QuickAction) {
+        switch action {
+        case .emergencySubsidy, .subsidy:
+            open(.subsidy)
+        case .deadlock:
+            open(.problems)
+        case .excursion:
+            open(.defect)
+        case .sell:
+            open(.shipping)
+        case .research:
+            open(.research(focusId: nil))
+        case .buyBottleneck(let process, _, _):
+            openBuild(process: process)
+        }
+    }
+
+    /// バナーのタップ：現場ノート → 資料室（そのノートを展開）、目標達成 → GoalCard、研究完了 → 研究
+    private func handleBannerTap(_ banner: Banner) {
+        switch banner {
+        case .fieldNote(let id):
+            libraryNoteId = id
+            activeFacilitySheet = .library
+        case .milestone:
+            open(.goal)
+        case .researchDone(let id):
+            open(.research(focusId: id))
+        default:
+            return
+        }
+        store.dismissBanner()
+    }
+
+    /// 工程を絞って建設ドロワーの「購入」を開く（ToolCard・問題・クイックチップから）
     private func openBuild(process: ProcessType?) {
         store.openBuild(process: process)
-        openBuildDrawer()
+        open(.build)
     }
+
+    // MARK: カメラ
 
     private func focus(point: GridPoint) {
         focusNonce += 1
@@ -385,27 +375,19 @@ struct ContentView: View {
         return GridPoint(x: Int(x.rounded(.down)), y: Int(y.rounded(.down)))
     }
 
-    // MARK: トースト・アドバイザー・ようこそ
+    // MARK: バナー・ミッション・ようこそ
 
-    private func currentAdvisorText(state: GameState, derived: DerivedState) -> String? {
-        let message = Engine.advisorMessage(state: state, derived: derived)
-        return message.isEmpty ? nil : message
-    }
-
-    /// HUD の WPH タップ：「実測 8.3 WPH／理論上限 8.5 WPH（律速：成膜）」（§3.5）
-    private func showThroughputToast(state: GameState, derived: DerivedState) {
+    /// HUD の WPH タップ：「実測 8.3／上限 8.5」（§3.1）
+    private func showThroughputBanner(state: GameState, derived: DerivedState) {
         let measured = MoneyFormat.decimal(state.fab.sim?.throughputEMA ?? 0, digits: 1)
         let theoretical = MoneyFormat.decimal(derived.lineWPH, digits: 1)
-        var text = "実測 \(measured) WPH／理論上限 \(theoretical) WPH"
-        if let bottleneck = derived.bottleneck {
-            text += "（律速：\(bottleneck.displayName)）"
-        }
-        showToast(text)
+        store.enqueue(.info("実測 \(measured)／上限 \(theoretical)", isError: false))
     }
 
-    private func showToast(_ text: String) {
-        withAnimation { toastText = text }
-        toastNonce += 1
+    /// ミッション段 3・4（置く・つなぐ）の間はドック「建設」を脈動させる（§3.4）
+    private static func pulsesBuild(_ goal: GoalDisplay) -> Bool {
+        if case .mission(let step) = goal { return step == 3 || step == 4 }
+        return false
     }
 
     /// ミッション連動（§4.6）：段 1「装置をタップ」は装置選択で、段 2「律速を見つける」はボトルネック工程の装置選択で進める
@@ -432,16 +414,18 @@ struct ContentView: View {
 
     // MARK: バッジ
 
-    /// 研究完了未読＋補助金申請可＋図鑑未読（図鑑は MapScene の資料室バッジと同じ数え方）
-    private func facilityBadgeCount(state: GameState) -> Int {
-        let unreadGlossary = Engine.glossaryEntries(state: state).filter { $0.unlocked && !$0.isRead }.count
-        return (state.research.hasUnseenCompletion ? 1 : 0)
-            + (Engine.canApplySubsidy(state: state) ? 1 : 0)
-            + unreadGlossary
+    /// ドック「経営」：研究完了未読＋補助金申請可
+    private func manageBadgeCount(state: GameState) -> Int {
+        (state.research.hasUnseenCompletion ? 1 : 0) + (Engine.canApplySubsidy(state: state) ? 1 : 0)
+    }
+
+    /// ドック「資料」：図鑑の NEW（MapScene の資料室バッジと同じ数え方）＋このセッションで出た未読の現場ノート
+    private func libraryBadgeCount(state: GameState) -> Int {
+        Engine.glossaryEntries(state: state).filter { $0.unlocked && !$0.isRead }.count + store.sessionFieldNoteCount
     }
 
     /// ドック「問題」の件数と赤バッジ判定（§1.4・§3.4）。
-    /// layoutProblems ＋ 詰まり ＋ ライン停止 ＋ 歩留まり異常 ＋ ストッカー満杯。ProblemsPopover の行と揃えること
+    /// layoutProblems ＋ 詰まり ＋ ライン停止 ＋ 歩留まり異常 ＋ ストッカー満杯。ProblemsCard の行と揃えること
     static func problemSummary(store: GameStore) -> (count: Int, critical: Bool) {
         let state = store.state
         let deadlocked = store.simDeadlocked
@@ -454,117 +438,6 @@ struct ContentView: View {
             + (excursion ? 1 : 0)
             + (stockerFull ? 1 : 0)
         return (count, deadlocked || lineStopped)
-    }
-}
-
-// MARK: - 研究
-
-struct ResearchView: View {
-    @EnvironmentObject private var store: GameStore
-
-    @State private var branch: ResearchBranch = .production
-
-    var body: some View {
-        // body は store の更新（tick）ごとに再評価されるので、残り時間は Date() で求めてよい
-        let now = Date()
-        List {
-            Section {
-                Picker("系統", selection: $branch) {
-                    ForEach(ResearchBranch.allCases) { branch in
-                        Text(branch.displayName).tag(branch)
-                    }
-                }
-                .pickerStyle(.segmented)
-            } footer: {
-                Text("研究は同時に1件まで。実時間で進み、アプリを閉じている間も進みます。")
-            }
-            Section {
-                ForEach(Catalog.research.filter { $0.branch == branch }) { spec in
-                    researchRow(spec, now: now)
-                }
-            }
-        }
-        .onAppear {
-            store.markResearchCompletionSeen()
-        }
-    }
-
-    private func researchRow(_ spec: ResearchSpec, now: Date) -> some View {
-        let research = store.state.research
-        let isCompleted = research.completedIds.contains(spec.id)
-        let isInProgress = research.inProgressId == spec.id
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .firstTextBaseline) {
-                Text(spec.name)
-                    .font(.headline)
-                Spacer()
-                statusLabel(isCompleted: isCompleted, isInProgress: isInProgress)
-            }
-            if isInProgress {
-                let remaining = Engine.researchRemainingSeconds(state: store.state, now: now) ?? 0
-                VStack(alignment: .leading, spacing: 4) {
-                    ProgressView(value: spec.durationSeconds > 0
-                                 ? min(max(1 - remaining / spec.durationSeconds, 0), 1) : 1)
-                    Text("あと \(MoneyFormat.duration(remaining))")
-                        .font(.caption)
-                        .monospacedDigit()
-                        .foregroundStyle(.orange)
-                }
-            }
-            Text(spec.effectText)
-                .font(.subheadline.weight(.semibold))
-            if let prerequisiteId = spec.prerequisiteId {
-                Text("前提: \(Catalog.research(id: prerequisiteId)?.name ?? prerequisiteId)")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
-            Text("費用 \(MoneyFormat.yen(spec.costYen))・約 \(MoneyFormat.duration(spec.durationSeconds))")
-                .font(.caption)
-                .monospacedDigit()
-            Text(spec.learningText)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            if !isCompleted && !isInProgress {
-                startArea(spec)
-            }
-        }
-        .padding(.vertical, 4)
-    }
-
-    @ViewBuilder
-    private func statusLabel(isCompleted: Bool, isInProgress: Bool) -> some View {
-        if isCompleted {
-            Label("完了", systemImage: "checkmark.circle.fill")
-                .font(.caption.bold())
-                .foregroundStyle(.green)
-        } else if isInProgress {
-            Label("研究中", systemImage: "hourglass")
-                .font(.caption.bold())
-                .foregroundStyle(.orange)
-        } else {
-            Text("未着手")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-        }
-    }
-
-    @ViewBuilder
-    private func startArea(_ spec: ResearchSpec) -> some View {
-        let canStart = Engine.canStartResearch(state: store.state, researchId: spec.id)
-        Button {
-            _ = store.startResearch(spec.id)
-        } label: {
-            Text("研究を開始する")
-                .frame(maxWidth: .infinity)
-        }
-        .buttonStyle(.borderedProminent)
-        .disabled(!canStart)
-        if !canStart, let reason = Engine.researchBlockReason(state: store.state, researchId: spec.id) {
-            Text(reason)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-        }
     }
 }
 
@@ -600,7 +473,8 @@ struct SettingsView: View {
                             .foregroundStyle(.red)
                     }
                 } footer: {
-                    Text("セーブは自動で保存されます。新規開始すると、現在のセーブは削除されて初期状態から始まります。")
+                    // ui-redesign §3.17：脚注は 1 文・句点なし（設計書の「自動保存。」の句点は読点にして 1 文につないだ）
+                    Text("自動保存、新規開始でセーブは消える")
                 }
             }
             .navigationTitle("設定")
@@ -619,7 +493,8 @@ struct SettingsView: View {
                 }
                 Button("キャンセル", role: .cancel) {}
             } message: {
-                Text("現在の資金・装置・記録はすべて消えます。")
+                // ゲーム画面（区分 G）のリテラルに句点を含めない（§1.3-1）。文面はそのまま、文末の句点だけ外した
+                Text("現在の資金・装置・記録はすべて消えます")
             }
             .alert("本当に新規開始しますか？", isPresented: $showingSecondConfirm) {
                 Button("新規開始する", role: .destructive) {
@@ -628,7 +503,7 @@ struct SettingsView: View {
                 }
                 Button("キャンセル", role: .cancel) {}
             } message: {
-                Text("この操作は取り消せません。")
+                Text("この操作は取り消せません")
             }
         }
     }
@@ -672,70 +547,88 @@ extension MarketCondition {
     }
 }
 
-// MARK: - おかえりシート（簡易版）
+// MARK: - おかえりシート（ui-redesign §3.17）
+// 不在時間と効率、大きな数値 3 つ、いま問題があれば赤い行、OK。アドバイザーの文は出さない。
+// 「不在中に詰まっていたか」は OfflineReport に項目が無いので、復帰時点の問題で代える（§6）。
 
 struct OfflineReportSheet: View {
     @EnvironmentObject private var store: GameStore
 
     let report: OfflineReport
+    /// 復帰時点の問題の件数（ContentView.problemSummary）
+    let problemsCount: Int
     let onClose: () -> Void
-
-    /// 例：「効率50%・上限4時間」（研究の効果を含めて Engine から組み立てる）
-    private var conditionText: String {
-        let efficiency = Int((Engine.offlineEfficiency(state: store.state) * 100).rounded())
-        let capHours = Int(Engine.offlineCapSeconds(state: store.state) / 3_600)
-        return "効率\(efficiency)%・上限\(capHours)時間"
-    }
+    /// 赤い行の「見る」：閉じて ProblemsCard を開く
+    let onShowProblems: () -> Void
 
     var body: some View {
-        VStack(spacing: 20) {
+        let efficiency = Int((Engine.offlineEfficiency(state: store.state) * 100).rounded())
+        VStack(spacing: 18) {
             Image(systemName: "moon.stars.fill")
                 .font(.system(size: 44))
                 .foregroundStyle(.indigo)
             Text("おかえりなさい")
                 .font(.title2.bold())
-            Text("不在の \(MoneyFormat.duration(report.elapsedSeconds)) の間もファブは稼働していました（\(conditionText)）")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-
-            VStack(spacing: 10) {
-                reportRow("投入ウェハ", "\(MoneyFormat.decimal(report.producedWafers, digits: 1)) 枚")
-                reportRow("良品チップ", "\(MoneyFormat.count(report.goodChips)) 個")
-                reportRow("売上", MoneyFormat.yen(report.revenueYen))
+            HStack(spacing: 10) {
+                Label(MoneyFormat.duration(report.elapsedSeconds), systemImage: "clock")
+                Text("×\(efficiency)%")
             }
-            .padding()
-            .background(RoundedRectangle(cornerRadius: 12).fill(Color(.secondarySystemBackground)))
+            .font(.subheadline.monospacedDigit())
+            .foregroundStyle(.secondary)
 
-            // 次の一手アドバイザー
-            Label(Engine.advisorMessage(state: store.state, derived: store.derived), systemImage: "lightbulb")
-                .font(.footnote)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(10)
-                .background(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.secondary.opacity(0.4)))
+            HStack(spacing: 8) {
+                bigNumber(systemImage: "circle.grid.3x3", value: MoneyFormat.decimal(report.producedWafers, digits: 1),
+                          label: "投入ウェハ")
+                bigNumber(systemImage: "cpu", value: MoneyFormat.count(report.goodChips), label: "良品チップ")
+                bigNumber(systemImage: "yensign.circle", value: MoneyFormat.yen(report.revenueYen), label: "売上")
+            }
+
+            if problemsCount > 0 {
+                Button(action: onShowProblems) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                        Text("\(problemsCount)")
+                            .monospacedDigit()
+                        Spacer(minLength: 0)
+                        Text("見る")
+                        Image(systemName: "chevron.right")
+                    }
+                    .font(.subheadline.bold())
+                    .foregroundStyle(.red)
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 44)
+                    .background(RoundedRectangle(cornerRadius: 10).fill(Color.red.opacity(0.12)))
+                    .contentShape(RoundedRectangle(cornerRadius: 10))
+                }
+                .buttonStyle(.plain)
+            }
 
             Button(action: onClose) {
-                Text("受け取る")
+                Text("OK")
                     .font(.headline)
-                    .frame(maxWidth: .infinity)
+                    .frame(maxWidth: .infinity, minHeight: 50)
             }
             .buttonStyle(.borderedProminent)
-            .controlSize(.large)
         }
         .padding(24)
-        // アドバイザー行の分だけ高さが伸びることがあるので、全画面へも広げられるようにする
-        .presentationDetents([.medium, .large])
+        .presentationDetents([.medium])
     }
 
-    private func reportRow(_ title: String, _ value: String) -> some View {
-        HStack {
-            Text(title)
+    /// 大きな数値（アイコン＋値）。ラベル文字は出さず accessibilityLabel に入れる
+    private func bigNumber(systemImage: String, value: String, label: String) -> some View {
+        VStack(spacing: 4) {
+            Image(systemName: systemImage)
+                .font(.title3)
                 .foregroundStyle(.secondary)
-            Spacer()
             Text(value)
-                .monospacedDigit()
-                .bold()
+                .font(.title3.bold().monospacedDigit())
+                .lineLimit(1)
+                .minimumScaleFactor(0.6)
         }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 10)
+        .background(RoundedRectangle(cornerRadius: 12).fill(Color(.secondarySystemBackground)))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text("\(label) \(value)"))
     }
 }

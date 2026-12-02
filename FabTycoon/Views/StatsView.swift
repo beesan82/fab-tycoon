@@ -3,22 +3,36 @@ import SwiftUI
 struct StatsView: View {
     @EnvironmentObject private var store: GameStore
 
+    // 事務所シート（ui-redesign §3.15）。操作は置かず、数値を見るだけの場所。
+    // 節の順：現在 → 歩留まり → 期間損益 → 目標 → 累計 → 市場イベント。
+    // ミッション節は GoalStrip、国庫補助金節は SubsidyCard、異常の案内 2 文は HUD とクイックチップへ移した。
     var body: some View {
         let stats = store.state.stats
         let derived = store.derived
         let currentProduct = Engine.currentProduct(state: store.state)
         List {
-            // ガイド付きミッション（§4.6）。tutorialStep が 5（完了・旧セーブ）になったら出さない
-            if (0..<Self.missionTexts.count).contains(stats.tutorialStep) {
-                missionSection(step: stats.tutorialStep)
+            Section("現在") {
+                row("時刻", HUDView.clockText(gameHours: store.state.gameHoursElapsed))
+                row("ノード", Engine.currentNode(state: store.state).displayName)
+                NavigationLink {
+                    ProductsView()
+                        .navigationTitle("製品")
+                        .navigationBarTitleDisplayMode(.inline)
+                } label: {
+                    row("製品", currentProduct.name)
+                }
+                row("ラインWPH", MoneyFormat.decimal(derived.lineWPH, digits: 2))
+                row("チップ単価", MoneyFormat.yen(derived.currentPriceYen))
+                row("収入/分", MoneyFormat.signedYen(derived.incomePerMinuteYen))
+                row("ボトルネック", derived.bottleneck?.displayName ?? "—")
+                row("市況指数", "\(MoneyFormat.decimal(derived.marketIndex, digits: 2))（\(derived.marketCondition.label)）")
             }
+            yieldSection(derived: derived, currentProduct: currentProduct)
+            profitSection(stats: stats)
             Section("目標") {
                 ForEach(Catalog.milestones) { spec in
                     milestoneRow(spec, derived: derived)
                 }
-            }
-            Section("国庫補助金") {
-                subsidySection
             }
             Section("累計") {
                 row("図鑑の解放", "\(Engine.glossaryUnlockedCount(state: store.state))/\(Catalog.glossaryEntryCount)")
@@ -36,58 +50,6 @@ struct StatsView: View {
                 row("総稼働", "\(MoneyFormat.decimal(store.state.gameHoursElapsed / 24, digits: 0))日（ゲーム内）")
                 row("プレイ時間", MoneyFormat.duration(stats.playSeconds))
             }
-            Section("歩留まり") {
-                if let excursion = store.state.activeExcursion {
-                    // 原因工程は欠陥分析シート（hintSection）が原因を明かす条件と同じときだけ名指しする。
-                    // 発生直後から出すとヒント 3 段階の推理が無意味になるため（隠すのは表示だけ）
-                    if excursion.hintsRevealed >= 3, Engine.bestInspectionGrade(state: store.state) == 3,
-                       let excursionProcess = derived.excursionProcess {
-                        Label("歩留まり異常が発生中です（原因工程：\(excursionProcess.displayName)）。検査装置をタップして欠陥分析を開けます。", systemImage: "exclamationmark.triangle.fill")
-                            .font(.subheadline.bold())
-                            .foregroundStyle(.red)
-                            .fixedSize(horizontal: false, vertical: true)
-                    } else {
-                        Label("歩留まり異常が発生中です。検査装置をタップして欠陥分析を開いて、原因を特定しましょう。", systemImage: "exclamationmark.triangle.fill")
-                            .font(.subheadline.bold())
-                            .foregroundStyle(.red)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                ForEach(ProcessType.allCases) { process in
-                    row(process.displayName, MoneyFormat.percent(derived.processYields[process] ?? 0))
-                }
-                // ライン歩留まりの内訳 = 1 − (1 − 工程歩留まりの積) × 欠陥の残存率 → 製品倍率を欠陥側に適用
-                breakdownHeader("ライン歩留まりの内訳")
-                breakdownRow("工程歩留まりの積", MoneyFormat.percent(derived.processYieldProduct))
-                breakdownRow("学習による欠陥縮小", "欠陥の残存率 \(MoneyFormat.percent(derived.learningDefectScale))")
-                breakdownRow("製品の歩留まり倍率", multiplierText(currentProduct.yieldMultiplier))
-                if store.state.activeExcursion != nil {
-                    breakdownRow("歩留まり異常による悪化", "−\(MoneyFormat.decimal(derived.excursionYieldLoss * 100, digits: 1))pt")
-                }
-                row("＝ ライン歩留まり（検査前）", MoneyFormat.percent(derived.lineYield))
-                // 検出率の内訳 = 基礎検出率 ＋ 余裕度ボーナス（上限あり）
-                breakdownHeader("検査検出率の内訳")
-                breakdownRow("基礎検出率", MoneyFormat.percent(derived.detectionBase))
-                breakdownRow("検査能力の余裕度", "×" + MoneyFormat.decimal(derived.detectionHeadroom, digits: 1))
-                breakdownRow("余裕度ボーナス", "+" + MoneyFormat.percent(derived.detectionHeadroomBonus))
-                if derived.detectionBase + derived.detectionHeadroomBonus > Engine.maxDetectionRate {
-                    Text("上限\(MoneyFormat.percent(Engine.maxDetectionRate, digits: 0))で頭打ち")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                }
-                row("＝ 検査検出率", MoneyFormat.percent(derived.detectionRate))
-                row("出荷良品率", MoneyFormat.percent(derived.shippedYield))
-                row("市場不良率", MoneyFormat.percent(derived.marketDefectRate))
-            }
-            Section("現在") {
-                row("ノード", Engine.currentNode(state: store.state).displayName)
-                row("製造製品", currentProduct.name)
-                row("ラインWPH", MoneyFormat.decimal(derived.lineWPH, digits: 2))
-                row("チップ単価", MoneyFormat.yen(derived.currentPriceYen))
-                row("収入/分", MoneyFormat.signedYen(derived.incomePerMinuteYen))
-                row("ボトルネック", derived.bottleneck?.displayName ?? "—")
-                row("市況指数", "\(MoneyFormat.decimal(derived.marketIndex, digits: 2))（\(derived.marketCondition.label)）")
-            }
             Section("市場イベント") {
                 let activeEvents = store.state.market.activeEvents
                 if activeEvents.isEmpty {
@@ -99,19 +61,138 @@ struct StatsView: View {
                 }
                 row("現在のイベント単価倍率", multiplierText(derived.eventPriceFactor))
             }
-            Section("期間損益（ゲーム内24時間）") {
-                row("売上", MoneyFormat.yen(stats.plGrossYen))
-                row("売上原価", MoneyFormat.yen(stats.plCogsYen))
-                row("市場不良ペナルティ", MoneyFormat.yen(stats.plPenaltyYen))
-                row("粗利", MoneyFormat.yen(stats.plNetYen))
-                if [stats.plPrevGrossYen, stats.plPrevCogsYen, stats.plPrevPenaltyYen, stats.plPrevNetYen].contains(where: { $0 != 0 }) {
-                    Text("前期間")
-                        .font(.caption.bold())
-                        .foregroundStyle(.secondary)
-                    row("前期間の売上", MoneyFormat.yen(stats.plPrevGrossYen))
-                    row("前期間の売上原価", MoneyFormat.yen(stats.plPrevCogsYen))
-                    row("前期間の市場不良ペナルティ", MoneyFormat.yen(stats.plPrevPenaltyYen))
-                    row("前期間の粗利", MoneyFormat.yen(stats.plPrevNetYen))
+        }
+    }
+
+    // MARK: 歩留まり
+
+    private func yieldSection(derived: DerivedState, currentProduct: ProductSpec) -> some View {
+        Section {
+            learningRows(derived: derived)
+            ForEach(ProcessType.allCases) { process in
+                row(process.displayName, MoneyFormat.percent(derived.processYields[process] ?? 0))
+            }
+            // ライン歩留まりの内訳 = 1 − (1 − 工程歩留まりの積) × 欠陥の残存率 → 製品倍率を欠陥側に適用
+            breakdownHeader("ライン歩留まりの内訳")
+            breakdownRow("工程歩留まりの積", MoneyFormat.percent(derived.processYieldProduct))
+            breakdownRow("学習による欠陥縮小", "欠陥の残存率 \(MoneyFormat.percent(derived.learningDefectScale))")
+            breakdownRow("製品の歩留まり倍率", multiplierText(currentProduct.yieldMultiplier))
+            if store.state.activeExcursion != nil {
+                breakdownRow("歩留まり異常による悪化", "−\(MoneyFormat.decimal(derived.excursionYieldLoss * 100, digits: 1))pt")
+            }
+            row("＝ ライン歩留まり（検査前）", MoneyFormat.percent(derived.lineYield))
+            // 検出率の内訳 = 基礎検出率 ＋ 余裕度ボーナス（上限あり）
+            breakdownHeader("検査検出率の内訳")
+            breakdownRow("基礎検出率", MoneyFormat.percent(derived.detectionBase))
+            breakdownRow("検査能力の余裕度", "×" + MoneyFormat.decimal(derived.detectionHeadroom, digits: 1))
+            breakdownRow("余裕度ボーナス", "+" + MoneyFormat.percent(derived.detectionHeadroomBonus))
+            if derived.detectionBase + derived.detectionHeadroomBonus > Engine.maxDetectionRate {
+                Text("上限\(MoneyFormat.percent(Engine.maxDetectionRate, digits: 0))で頭打ち")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+            row("＝ 検査検出率", MoneyFormat.percent(derived.detectionRate))
+            row("出荷良品率", MoneyFormat.percent(derived.shippedYield))
+            row("市場不良率", MoneyFormat.percent(derived.marketDefectRate))
+        } header: {
+            Text("歩留まり")
+        } footer: {
+            learningFootnote
+        }
+    }
+
+    /// 学習の進み（旧 EntrySheet.learningSection の数値とバー、ui-redesign §3.15）
+    @ViewBuilder
+    private func learningRows(derived: DerivedState) -> some View {
+        let state = store.state
+        let node = Engine.currentNode(state: state)
+        let learned = state.learningWafers[node.id] ?? 0
+        let span = node.yieldMax - node.yieldInit
+        let progress = span > 0 ? min(max((derived.learnedYield - node.yieldInit) / span, 0), 1) : 1
+        let waferProgress = node.learnWafers > 0 ? min(max(learned / node.learnWafers, 0), 1) : 1
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("\(node.displayName)の学習")
+                Spacer()
+                Text(MoneyFormat.percent(derived.learnedYield))
+                    .monospacedDigit()
+                    .foregroundStyle(derived.isLearning ? Color.orange : Color.green)
+            }
+            ProgressView(value: progress)
+                .tint(derived.isLearning ? .orange : .green)
+            Text("\(MoneyFormat.percent(node.yieldInit)) → \(MoneyFormat.percent(node.yieldMax))")
+                .font(.caption)
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+        }
+        .padding(.vertical, 4)
+        // 学習枚数の進捗（§4.2）
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("累計投入")
+                Spacer()
+                Text("\(MoneyFormat.count(learned)) ／ \(MoneyFormat.count(node.learnWafers)) 枚")
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+            }
+            ProgressView(value: waferProgress)
+                .tint(.blue)
+        }
+        .padding(.vertical, 4)
+    }
+
+    /// 学習の脚注（ui-redesign §2.3 の学習本文 2 件。文面は旧 EntrySheet・NodeSwitchSheet のまま）。
+    /// ノード移行の 2 文は、移行先を「次のノード」、移行元を「いまのノード」として読む
+    @ViewBuilder
+    private var learningFootnote: some View {
+        let state = store.state
+        let fromNode = Engine.currentNode(state: state)
+        let fromLearned = state.learningWafers[fromNode.id] ?? 0
+        VStack(alignment: .leading, spacing: 6) {
+            Text("新しいノードはウェハを流すほど欠陥が減り、歩留まりが上がります。ノードごとの学習枚数は、移行して戻しても保持されます。")
+            if let target = Catalog.nextNode(after: fromNode.id), Catalog.isPlayable(nodeId: target.id) {
+                let targetLearned = state.learningWafers[target.id] ?? 0
+                Text(targetLearned > 0
+                     ? "\(target.displayName)では、これまでに流した累計\(MoneyFormat.count(targetLearned))枚分の学習から再開します。"
+                     : "\(target.displayName)では歩留まりが初期値 \(MoneyFormat.percent(target.yieldInit)) から学習し直しになります。新しいノードはウェハを流すほど歩留まりが上がります。")
+            }
+            Text("\(fromNode.displayName)の学習進捗（累計\(MoneyFormat.count(fromLearned))枚）は保持され、戻したときはそこから再開します。")
+        }
+    }
+
+    // MARK: 期間損益（3 列の表：項目／当期／前期、ui-redesign §3.15）
+
+    private func profitSection(stats: Stats) -> some View {
+        let hasPrevious = [stats.plPrevGrossYen, stats.plPrevCogsYen, stats.plPrevPenaltyYen, stats.plPrevNetYen]
+            .contains(where: { $0 != 0 })
+        let rows: [(String, Double, Double)] = [
+            ("売上", stats.plGrossYen, stats.plPrevGrossYen),
+            ("売上原価", stats.plCogsYen, stats.plPrevCogsYen),
+            ("市場不良ペナルティ", stats.plPenaltyYen, stats.plPrevPenaltyYen),
+            ("粗利", stats.plNetYen, stats.plPrevNetYen),
+        ]
+        return Section("期間損益（ゲーム内24時間）") {
+            Grid(alignment: .trailing, horizontalSpacing: 12, verticalSpacing: 8) {
+                GridRow {
+                    Color.clear
+                        .gridCellUnsizedAxes([.horizontal, .vertical])
+                    Text("当期")
+                    Text("前期")
+                }
+                .font(.caption.bold())
+                .foregroundStyle(.secondary)
+                ForEach(rows, id: \.0) { item in
+                    GridRow {
+                        Text(item.0)
+                            .gridColumnAlignment(.leading)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.7)
+                        Text(MoneyFormat.yen(item.1))
+                            .monospacedDigit()
+                        Text(hasPrevious ? MoneyFormat.yen(item.2) : "—")
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
         }
@@ -169,68 +250,6 @@ struct StatsView: View {
         String(format: "×%g", value)
     }
 
-    // MARK: ミッション看板（§4.6）
-
-    /// 段ごとの見出しと案内文（Stats.tutorialStep の 0〜4 に対応）
-    private static let missionTexts: [(title: String, guide: String)] = [
-        ("フロアを眺めよう", "ピンチで引いて、IN から OUT までを辿ろう"),
-        ("装置をタップしてみよう", "フロアの装置をタップすると、状態と操作のカードが出ます"),
-        ("赤く光る律速の装置をタップしよう", "赤く脈動している装置が、ラインの速さを決めています"),
-        ("建設から装置を買って置こう", "画面下の＋から装置を選び、フロアに置きます"),
-        ("レールでつないでラインを成立させよう", "建設 → レールで、置いた装置をラインにつなぎます"),
-    ]
-
-    private func missionSection(step: Int) -> some View {
-        let current = Self.missionTexts[step]
-        return Section {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 6) {
-                    Image(systemName: "flag.fill")
-                        .foregroundStyle(.orange)
-                    Text("ミッション \(step + 1) / \(Self.missionTexts.count)")
-                        .font(.caption.bold())
-                        .monospacedDigit()
-                        .foregroundStyle(.orange)
-                    Spacer()
-                }
-                Text(current.title)
-                    .font(.headline)
-                    .fixedSize(horizontal: false, vertical: true)
-                Text(current.guide)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                ProgressView(value: Double(step), total: Double(Self.missionTexts.count))
-                    .tint(.orange)
-            }
-            .padding(.vertical, 4)
-            // 全 5 段の一覧：済んだ段はチェック、いまの段は強調、先の段は薄く
-            ForEach(Self.missionTexts.indices, id: \.self) { index in
-                HStack(spacing: 8) {
-                    if index < step {
-                        Image(systemName: "checkmark.circle.fill")
-                            .foregroundStyle(.green)
-                    } else if index == step {
-                        Image(systemName: "\(index + 1).circle.fill")
-                            .foregroundStyle(.orange)
-                    } else {
-                        Image(systemName: "\(index + 1).circle")
-                            .foregroundStyle(.tertiary)
-                    }
-                    Text(Self.missionTexts[index].title)
-                        .strikethrough(index < step, color: .secondary)
-                        .font(.subheadline.weight(index == step ? .bold : .regular))
-                        .foregroundStyle(index > step ? Color.secondary : Color.primary)
-                    Spacer()
-                }
-                .accessibilityElement(children: .combine)
-                .accessibilityValue(Text(index < step ? "済み" : (index == step ? "いまのミッション" : "これから")))
-            }
-        } header: {
-            Text("ミッション")
-        }
-    }
-
     // MARK: 目標
 
     @ViewBuilder
@@ -267,72 +286,6 @@ struct StatsView: View {
                     .foregroundStyle(.secondary)
             }
             .padding(.vertical, 2)
-        }
-    }
-
-    // MARK: 国庫補助金
-
-    @ViewBuilder
-    private var subsidySection: some View {
-        let subsidy = store.state.subsidy
-        Text("資金繰りに詰まったときの救済措置。実際の半導体産業でも、国がファブ建設を支援するのは珍しくない。TSMCの熊本工場（JASM）やRapidusなどには国から巨額の補助金が交付されており、補助率は設備投資のおおむね1/3程度が目安とされることが多いようだ。このゲームでも、交付上限は累計設備投資の1/3としている。")
-            .font(.callout)
-        emergencySubsidy
-        row("累計設備投資", MoneyFormat.yen(subsidy.totalInvestedYen))
-        row("補助金 受給累計", MoneyFormat.yen(subsidy.totalReceivedYen))
-        row("申請可能額の目安", MoneyFormat.yen(Engine.subsidyCapYen(state: store.state)))
-        subsidyStatus
-    }
-
-    /// 緊急救済枠（ラインが停止し、買い戻す資金もないときだけ表示）
-    @ViewBuilder
-    private var emergencySubsidy: some View {
-        if let amount = Engine.emergencyGrantYen(state: store.state) {
-            VStack(alignment: .leading, spacing: 8) {
-                Label("ラインが停止しています", systemImage: "exclamationmark.triangle.fill")
-                    .font(.headline)
-                    .foregroundStyle(.red)
-                Text("工程の装置がなくなりラインが止まると、この緊急枠で立て直しに必要な分だけ審査なしで即時交付されます。通常の補助金とクールダウンを共有します（緊急交付後は通常申請も72分不可）。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Button(role: .destructive) {
-                    _ = store.applyEmergencySubsidy()
-                } label: {
-                    Text("緊急補助金を受け取る（\(MoneyFormat.yen(amount))）")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(.red)
-            }
-            .padding(.vertical, 4)
-        }
-    }
-
-    @ViewBuilder
-    private var subsidyStatus: some View {
-        let subsidy = store.state.subsidy
-        // body は store の更新（tick）ごとに再評価されるので、残り時間は Date() で求めてよい
-        let now = Date()
-        if let remaining = Engine.subsidyReviewRemainingSeconds(state: store.state, now: now) {
-            Label("審査中：交付予定 \(MoneyFormat.yen(subsidy.pendingGrantYen))（あと \(MoneyFormat.duration(remaining))）",
-                  systemImage: "hourglass")
-                .foregroundStyle(.orange)
-        } else if let remaining = Engine.subsidyCooldownRemainingSeconds(state: store.state, now: now) {
-            Label("次回申請可能まで あと \(MoneyFormat.duration(remaining))",
-                  systemImage: "clock")
-                .foregroundStyle(.secondary)
-        } else if let reason = Engine.subsidyBlockReason(state: store.state, now: now) {
-            Text(reason)
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-        } else {
-            Button {
-                _ = store.applySubsidy()
-            } label: {
-                Text("補助金を申請する（交付予定 \(MoneyFormat.yen(Engine.subsidyCapYen(state: store.state)))）")
-                    .frame(maxWidth: .infinity)
-            }
-            .buttonStyle(.borderedProminent)
         }
     }
 }
@@ -407,7 +360,7 @@ struct ProductsView: View {
     private func productSwitchArea(_ product: ProductSpec) -> some View {
         let current = store.derived
         let preview = Engine.derived(state: store.state, asProduct: product.id)
-        let reasons = Engine.productBlockReasons(state: store.state, productId: product.id)
+        // 切替の操作は EntryCard へ移した（事務所は見るだけ、ui-redesign §3.15）。ここは比較だけ
         return VStack(alignment: .leading, spacing: 6) {
             fromToRow("単価",
                       from: MoneyFormat.yen(current.currentPriceYen),
@@ -417,19 +370,6 @@ struct ProductsView: View {
                       from: MoneyFormat.percent(current.lineYield),
                       to: MoneyFormat.percent(preview.lineYield),
                       improved: preview.lineYield > current.lineYield + 1e-9)
-            Button {
-                _ = store.switchProduct(product.id)
-            } label: {
-                Text("この製品に切り替える")
-                    .frame(maxWidth: .infinity)
-            }
-            .buttonStyle(.bordered)
-            .disabled(!reasons.isEmpty)
-            if !reasons.isEmpty {
-                Text(reasons.joined(separator: "／"))
-                    .font(.caption)
-                    .foregroundStyle(.red)
-            }
         }
     }
 
