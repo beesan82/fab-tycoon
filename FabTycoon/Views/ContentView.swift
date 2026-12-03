@@ -25,6 +25,8 @@ struct ContentView: View {
     @State private var trackedLotDirection: String?
     /// ドックの枠（グローバル座標）。配置中・レールモード中は MapScene がここにバーを出す（§3.10）
     @State private var dockFrame: CGRect = .zero
+    /// 目標ストリップの枠（グローバル座標）。MapScene の初期画角と装置フォーカスの「見える範囲」の上端に使う（map-declutter §3.5）
+    @State private var goalStripFrame: CGRect = .zero
 
     var body: some View {
         let state = store.state
@@ -46,7 +48,8 @@ struct ContentView: View {
                      onTrackedLotDirection: { direction in
                          trackedLotDirection = direction
                      },
-                     bottomBarFrame: dockFrame)
+                     bottomBarFrame: dockFrame,
+                     topChromeFrame: goalStripFrame)
                 .ignoresSafeArea()
 
             VStack(spacing: 0) {
@@ -56,6 +59,13 @@ struct ContentView: View {
                         onTapInventory: { open(.shipping) },
                         onTapProblems: { open(.problems) })
                 GoalStrip(goal: store.goal) { toggle(.goal) }
+                    .background(
+                        GeometryReader { proxy in
+                            Color.clear
+                                .onAppear { goalStripFrame = proxy.frame(in: .global) }
+                                .onChange(of: proxy.frame(in: .global)) { _, frame in goalStripFrame = frame }
+                        }
+                    )
                 if let banner = store.banner {
                     BannerView(banner: banner) { tapped in handleBannerTap(tapped) }
                         .transition(.move(edge: .top).combined(with: .opacity))

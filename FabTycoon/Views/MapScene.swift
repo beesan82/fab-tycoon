@@ -173,6 +173,8 @@ struct FloorDrawData {
     let isDeadlocked: Bool
     /// 追跡中の FOUP（黄輪郭用）
     let trackedLotId: UUID?
+    /// 本線のセル（投入口 → 出荷口の最短経路。map-declutter §3.2）。経路が無ければ nil＝全セルを本線として描く
+    let mainLine: Set<GridPoint>?
 
     static let idleLamp = Color.white
 
@@ -309,6 +311,12 @@ struct FloorDrawData {
         }
         isDeadlocked = Engine.isSimDeadlocked(state: state)
         self.trackedLotId = trackedLotId
+        mainLine = MapScene.mainLineCells(layout: layout).map { Set($0) }
+    }
+
+    /// 本線として描くセルか（本線が求まらない時は全セル）
+    func isMainLine(_ point: GridPoint) -> Bool {
+        mainLine?.contains(point) ?? true
     }
 }
 
@@ -353,6 +361,66 @@ struct MapDecor {
     var nodeName = ""
 }
 
+/// 描画の文脈（map-declutter §3.1・U2）。ズーム帯・選択の状態・ミッション中か・建設中かを 1 つにまとめて drawFloor へ渡す。
+/// 表示を常時・選択時・問題時の 3 層に分ける条件は、すべてこの値と FloorDrawData／MapDecor から書く
+struct MapDrawContext {
+    /// ズーム帯（§3.1）。全景 zoom < 0.8／標準 0.8〜1.5／拡大 1.5 以上（ダブルタップの段 0.97・1.5・2.0 と揃える）
+    enum ZoomBand { case overview, standard, closeup }
+
+    var zoomBand: ZoomBand = .standard
+    /// 選択中の装置（ToolCard と同じ真実）
+    var selectedToolId: UUID?
+    /// 追跡中の FOUP（LotCard）
+    var trackedLotId: UUID?
+    /// 表示中の下部カード
+    var activeCard: MapCard?
+    /// ミッション中（store.goal が .mission）。初めての人の手がかり（工程順・施設名・IN/OUT と律速の脈動）を出す
+    var isMission = false
+    /// レールモード中
+    var isRailMode = false
+    /// 建設中（レールモード、またはゴースト表示中）
+    var isBuilding = false
+    /// 123 オーバーレイ ON
+    var showNumbers = false
+    /// 律速の装置が最後に替わった時刻（timeIntervalSinceReferenceDate）
+    var bottleneckChangedAt: Double = -1000
+
+    static let overviewBelow: CGFloat = 0.8
+    static let closeupFrom: CGFloat = 1.5
+    /// 律速が替わってから脈動させる秒数（§3.2）
+    static let bottleneckPulseSeconds: Double = 3
+
+    static func zoomBand(zoom: CGFloat) -> ZoomBand {
+        if zoom < overviewBelow { return .overview }
+        return zoom < closeupFrom ? .standard : .closeup
+    }
+
+    var isCloseup: Bool { zoomBand == .closeup }
+    var isOverview: Bool { zoomBand == .overview }
+
+    /// 律速を脈動させるか：ミッション中、または律速が替わってから 3 秒（§3.2・E11）
+    func bottleneckPulses(now: Double) -> Bool {
+        isMission || now - bottleneckChangedAt < Self.bottleneckPulseSeconds
+    }
+
+    /// 投入口のカード（面 1・面 2）を表示中
+    var showsEntryCard: Bool {
+        switch activeCard {
+        case .entry?, .nodeSwitch?: return true
+        default: return false
+        }
+    }
+
+    var showsStockerCard: Bool { activeCard == .stocker }
+    var showsShippingCard: Bool { activeCard == .shipping }
+
+    /// RailCard の対象セル
+    var railCardCell: GridPoint? {
+        if case .rail(let cell)? = activeCard { return cell }
+        return nil
+    }
+}
+
 struct MapScene: View {
     @EnvironmentObject private var store: GameStore
     /// 選択中の装置（ToolCard・問題リストと共通の真実）
@@ -379,6 +447,9 @@ struct MapScene: View {
     /// ドックの枠（グローバル座標。ContentView が測る）。配置バー・レールバーはここに出す（ui-redesign §3.10）。
     /// .zero なら画面下端から dockHeight の位置に出す
     var bottomBarFrame: CGRect
+    /// 目標ストリップの枠（グローバル座標。ContentView が測る）。初期画角と装置フォーカスの「見える範囲」の上端に使う
+    /// （map-declutter §3.5・U1）。.zero なら topChromeHeight＋margin で代える
+    var topChromeFrame: CGRect
 
     /// レールモードの初回案内（「なぞって敷く・2本指で移動」）を出したか（UserDefaults。セーブには入れない）
     @AppStorage("railCoachShown") private var railCoachShown = false
@@ -390,7 +461,14 @@ struct MapScene: View {
     @State private var panAtDragStart: CGSize?
     @State private var panAtTwoFingerStart: CGSize?
     @State private var canvasSize: CGSize = .zero
+    /// キャンバスの左上（グローバル座標）。ContentView が測った枠をキャンバス座標へ直すのに使う
+    @State private var canvasOrigin: CGPoint = .zero
     @State private var didFit = false
+    /// 初期画角を、上下の UI の枠が測れる前の代替値で決めたときのカメラ。
+    /// 枠が測れた時点でカメラがこのままなら（まだ触られていなければ）1 回だけ測った値で決め直す（map-declutter U1）
+    @State private var provisionalFit: (zoom: CGFloat, pan: CGSize)?
+    /// 律速の装置が最後に替わった時刻（脈動は替わってから 3 秒だけ。map-declutter §3.2）
+    @State private var bottleneckChangedAt: Double = -1000
     @State private var simClock = FloorSimClock()
     /// 初回の fitIfNeeded による zoom 変更はミッション段1（眺める）に数えない
     @State private var ignoreNextZoomChange = false
@@ -487,7 +565,8 @@ struct MapScene: View {
          onOpenRailCard: @escaping (GridPoint) -> Void = { _ in },
          onOpenStockerCard: @escaping () -> Void = {},
          onTrackedLotDirection: @escaping (String?) -> Void = { _ in },
-         bottomBarFrame: CGRect = .zero) {
+         bottomBarFrame: CGRect = .zero,
+         topChromeFrame: CGRect = .zero) {
         _selectedToolId = selectedToolId
         _placement = placement
         _focusRequest = focusRequest
@@ -501,6 +580,7 @@ struct MapScene: View {
         self.onOpenStockerCard = onOpenStockerCard
         self.onTrackedLotDirection = onTrackedLotDirection
         self.bottomBarFrame = bottomBarFrame
+        self.topChromeFrame = topChromeFrame
     }
 
     var body: some View {
@@ -553,6 +633,12 @@ struct MapScene: View {
                 store.advanceTutorial()
             }
         }
+        .onChange(of: topChromeFrame) { _, _ in
+            refitIfProvisional()
+        }
+        .onChange(of: bottomBarFrame) { _, _ in
+            refitIfProvisional()
+        }
         .alert(
             "区画を購入",
             isPresented: Binding(
@@ -596,12 +682,28 @@ struct MapScene: View {
         let inventoryChips = store.state.fab.inventoryChips
         let showNumbers = self.showNumbers
         let flashAt = store.placementFeedback?.at.timeIntervalSinceReferenceDate
+        let isMission: Bool = {
+            if case .mission = store.goal { return true }
+            return false
+        }()
+        let drawContext = MapDrawContext(zoomBand: MapDrawContext.zoomBand(zoom: zoom),
+                                         selectedToolId: selectedToolId,
+                                         trackedLotId: store.trackedLotId,
+                                         activeCard: store.activeCard,
+                                         isMission: isMission,
+                                         isRailMode: store.railMode,
+                                         isBuilding: store.railMode || ghostActive,
+                                         showNumbers: showNumbers,
+                                         bottleneckChangedAt: bottleneckChangedAt)
         // R2 の点滅・脈動（未接続プラグ・ストッカー満杯・ビネット・配置フラッシュ）も止めない
         let animatingR2 = data.isDeadlocked || data.stockerLots >= data.stockerCapacity
             || data.tools.contains { $0.isUnconnected } || overlay.placementFlashToolId != nil
-        // 出荷口の吹き出しの上下（ui-redesign §3.11）も止めない
-        let paused = data.railLots.isEmpty && data.bottleneckToolId == nil && !decor.researchActive && !animatingR2
-            && !decor.sellAvailable
+        // map-declutter U6：止めた動き（平常時の IN/OUT の脈動・律速の脈動・出荷口の吹き出しの上下）は条件から外し、
+        // 残る動き（FOUP と本線の流れドット、研究棟の煙、ミッション中の脈動、律速が替わった直後の脈動、問題時の点滅）だけで判定する
+        let bottleneckPulsing = data.bottleneckToolId != nil
+            && drawContext.bottleneckPulses(now: Date().timeIntervalSinceReferenceDate)
+        let paused = data.railLots.isEmpty && !decor.researchActive && !animatingR2
+            && !isMission && !bottleneckPulsing
         return GeometryReader { geo in
             TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: paused)) { timeline in
                 Canvas { context, size in
@@ -614,7 +716,8 @@ struct MapScene: View {
                         if frameOverlay.placementFlashPhase > 1 { frameOverlay.placementFlashToolId = nil }
                     }
                     drawFloor(context, size: size, data: data, overlay: frameOverlay, decor: decor, geometry: geometry,
-                              now: now, simElapsed: elapsed, showNumbers: showNumbers, inventoryChips: inventoryChips)
+                              now: now, simElapsed: elapsed, showNumbers: showNumbers, inventoryChips: inventoryChips,
+                              ctx: drawContext)
                 }
             }
             .contentShape(Rectangle())
@@ -640,6 +743,7 @@ struct MapScene: View {
             }
             .onAppear {
                 canvasSize = geo.size
+                canvasOrigin = geo.frame(in: .global).origin
                 fitIfNeeded(layout: layout)
                 if placement != nil && ghostOrigin == nil {
                     beginPlacement(placement)
@@ -647,7 +751,12 @@ struct MapScene: View {
             }
             .onChange(of: geo.size) { _, newSize in
                 canvasSize = newSize
+                canvasOrigin = geo.frame(in: .global).origin
                 fitIfNeeded(layout: layout)
+            }
+            .onChange(of: data.bottleneckToolId) { _, _ in
+                // 律速の装置が替わったら 3 秒だけ脈動させる（map-declutter §3.2・E11）
+                bottleneckChangedAt = Date().timeIntervalSinceReferenceDate
             }
         }
     }
@@ -1376,50 +1485,117 @@ struct MapScene: View {
 
     // MARK: カメラ
 
-    /// 初回表示：区画＋北の施設帯＋隣接区画 1 つ分（売地看板）が HUD とドックの間に収まる倍率にして中央に置く
+    /// 初期ズームの範囲（map-declutter §3.5）。下限は区画を買い足して外接矩形が広がった時、上限は大画面用
+    static let initialZoomRange: ClosedRange<CGFloat> = 0.8...1.2
+    /// 見える範囲の下端：ドックの上端からクイックチップ 1 段分（44pt＋間隔 8pt）上（§3.5）
+    static let quickChipRowReserve: CGFloat = 44 + 8
+    /// 下部カード（ToolCard の畳んだ高さ）とドックの間の間隔（ContentView の .padding(.bottom, 8)）
+    static let bottomCardGap: CGFloat = 8
+
+    /// 上の常時 UI（目標ストリップ）の下端（キャンバス座標）。未計測なら topChromeHeight＋margin（§3.5）
+    private var visibleTopEdge: CGFloat {
+        topChromeFrame == .zero
+            ? Self.topChromeHeight + FloorGridGeometry.margin
+            : topChromeFrame.maxY - canvasOrigin.y
+    }
+
+    /// ドックの上端（キャンバス座標）。未計測なら画面下端から dockHeight
+    private var dockTopEdge: CGFloat {
+        bottomBarFrame == .zero
+            ? canvasSize.height - Self.dockHeight
+            : bottomBarFrame.minY - canvasOrigin.y
+    }
+
+    /// 初回表示（map-declutter §3.5・U1）：購入区画の外接矩形の列数で画面幅に合わせ（zoom0 を [0.8, 1.2] に収める）、
+    /// 横は購入区画の中心、縦は施設帯の上端と購入区画の下端の中点を「見える範囲」（目標ストリップの下端〜
+    /// ドックの上端からチップ 1 段分上）の縦中央に置く。施設帯〜床の下端が収まらない時は本線の重心を縦中央に置く
     private func fitIfNeeded(layout: FloorLayout) {
         guard !didFit, canvasSize.width > 0, canvasSize.height > 0 else { return }
         didFit = true
-        let size = FloorLayout.parcelSize
-        let band = Self.facilityBand(layout: layout)
-        var minX = band.origin.x
-        var maxX = band.origin.x + band.width
-        let minY = band.origin.y
-        var maxY = ((layout.parcels.map { $0.y }.max() ?? 0) + 1) * size
-        for coord in Self.addableParcels(layout: layout) {
-            minX = min(minX, coord.x * size)
-            maxX = max(maxX, (coord.x + 1) * size)
-            maxY = max(maxY, (coord.y + 1) * size)
-        }
-        let columns = CGFloat(maxX - minX)
-        let rows = CGFloat(maxY - minY)
-        let margin = FloorGridGeometry.margin
-        let availableWidth = canvasSize.width - margin * 2
-        let availableHeight = max(canvasSize.height - Self.topChromeHeight - Self.dockHeight - margin * 2, 1)
-        let base = FloorGridGeometry.baseCellSize
-        let fit = min(availableWidth / (columns * base), availableHeight / (rows * base))
-        let fitted = min(max(fit, Self.zoomRange.lowerBound), Self.zoomRange.upperBound)
-        ignoreNextZoomChange = fitted != zoom
-        zoom = fitted
-        let cs = base * zoom
-        panOffset = CGSize(
-            width: (canvasSize.width - columns * cs) / 2 - margin - CGFloat(minX) * cs,
-            height: Self.topChromeHeight + (availableHeight + margin * 2 - rows * cs) / 2 - margin - CGFloat(minY) * cs
-        )
+        applyInitialFit(layout: layout)
     }
 
-    /// 装置が画面外なら中央へパンする
+    private func applyInitialFit(layout: FloorLayout) {
+        let size = FloorLayout.parcelSize
+        let xs = layout.parcels.map { $0.x }
+        let ys = layout.parcels.map { $0.y }
+        let minX = (xs.min() ?? 0) * size
+        let maxX = ((xs.max() ?? 0) + 1) * size
+        let maxY = ((ys.max() ?? 0) + 1) * size
+        let bandTop = Self.facilityBand(layout: layout).origin.y
+        let columns = CGFloat(max(maxX - minX, 1))
+        let margin = FloorGridGeometry.margin
+        let base = FloorGridGeometry.baseCellSize
+        let widthFit = (canvasSize.width - margin * 2) / (columns * base)
+        let initial = min(max(widthFit, Self.initialZoomRange.lowerBound), Self.initialZoomRange.upperBound)
+        let fitted = min(max(initial, Self.zoomRange.lowerBound), Self.zoomRange.upperBound)
+        // ミッション段 1 に数えない扱いは今のまま。決め直しで zoom が変わらない時に、
+        // 前回の fit で立てた印を onChange(of: zoom) が消す前に上書きしないよう、立てるだけにする
+        if fitted != zoom { ignoreNextZoomChange = true }
+        zoom = fitted
+        let cs = base * fitted
+
+        let top = visibleTopEdge
+        let bottom = max(dockTopEdge - Self.quickChipRowReserve, top + 1)
+        let visibleCenterY = (top + bottom) / 2
+        let centerX = CGFloat(minX + maxX) / 2
+        let centerY: CGFloat
+        if CGFloat(maxY - bandTop) * cs <= bottom - top {
+            centerY = CGFloat(bandTop + maxY) / 2
+        } else if let line = Self.mainLineCells(layout: layout), !line.isEmpty {
+            // 本線の重心（セル中心の平均）。施設帯は上に切れてよい（§3.5）
+            centerY = line.reduce(CGFloat(0)) { $0 + CGFloat($1.y) + 0.5 } / CGFloat(line.count)
+        } else {
+            centerY = CGFloat(bandTop + maxY) / 2
+        }
+        let pan = CGSize(width: canvasSize.width / 2 - margin - centerX * cs,
+                         height: visibleCenterY - margin - centerY * cs)
+        panOffset = pan
+        // 上下の UI の枠が未計測なら代替値で決めたので、測れた時に決め直せるよう覚えておく
+        if topChromeFrame == .zero || bottomBarFrame == .zero {
+            provisionalFit = (zoom: fitted, pan: pan)
+        } else {
+            provisionalFit = nil
+        }
+    }
+
+    /// 初期画角を代替値で決めたあと、上下の UI の枠が測れたら 1 回だけ決め直す。
+    /// プレイヤーがすでにパン・ズームしていたら（カメラが決めた時のままでなければ）何もしない
+    private func refitIfProvisional() {
+        guard let fit = provisionalFit else { return }
+        guard fit.zoom == zoom, fit.pan == panOffset, let layout = store.state.fab.layout else {
+            provisionalFit = nil
+            return
+        }
+        applyInitialFit(layout: layout)
+    }
+
+    /// 本線のセル（map-declutter §3.2）：投入口のポートセルから、レールの進行方向に辿って出荷口のポートセルに着くまでの
+    /// 最短経路。経路が無い（寸断中・ポートが無い）なら nil（呼び出し側で全セルを本線扱いにする）
+    static func mainLineCells(layout: FloorLayout) -> [GridPoint]? {
+        let graph = RailGraph(layout: layout)
+        let starts = graph.portCells(footprint: layout.entryCells())
+        let goals = Set(graph.portCells(footprint: layout.shippingCells()))
+        guard !starts.isEmpty, !goals.isEmpty else { return nil }
+        return graph.shortestPath(from: starts, to: goals)
+    }
+
+    /// 装置が「見える範囲」（目標ストリップの下端〜ToolCard の上端）の外なら、その範囲の中央へパンする（map-declutter §3.3・U4）
     private func focus(on toolId: UUID) {
         guard let tool = store.state.fab.placed.first(where: { $0.id == toolId }) else { return }
         let size = FloorLayout.footprintSize(modelId: tool.modelId, rotation: tool.rotation)
-        focus(origin: tool.origin, width: size.width, depth: size.depth)
+        guard canvasSize.width > 0 else { return }
+        let top = visibleTopEdge
+        let cardTop = dockTopEdge - Self.bottomCardGap - ToolCard.compactHeight
+        let visible = CGRect(x: 0, y: top, width: canvasSize.width, height: max(cardTop - top, 1))
+        focus(origin: tool.origin, width: size.width, depth: size.depth, within: visible)
     }
 
-    private func focus(origin: GridPoint, width: Int, depth: Int) {
+    private func focus(origin: GridPoint, width: Int, depth: Int, within area: CGRect? = nil) {
         guard canvasSize.width > 0 else { return }
         let geometry = FloorGridGeometry(zoom: zoom, pan: panOffset)
         let rect = geometry.rect(origin: origin, width: width, depth: depth)
-        let bounds = CGRect(origin: .zero, size: canvasSize)
+        let bounds = area ?? CGRect(origin: .zero, size: canvasSize)
         guard !bounds.contains(rect) else { return }
         panOffset = CGSize(width: panOffset.width + bounds.midX - rect.midX,
                            height: panOffset.height + bounds.midY - rect.midY)
@@ -1664,7 +1840,7 @@ struct MapScene: View {
 
     private func drawFloor(_ context: GraphicsContext, size: CGSize, data: FloorDrawData, overlay: FloorEditOverlay,
                            decor: MapDecor, geometry g: FloorGridGeometry, now: Double, simElapsed: Double,
-                           showNumbers: Bool, inventoryChips: Double) {
+                           showNumbers: Bool, inventoryChips: Double, ctx: MapDrawContext) {
         let bounds = CGRect(origin: .zero, size: size)
         let cs = g.cellSize
         let layout = data.layout
@@ -1673,20 +1849,18 @@ struct MapScene: View {
         // 1. 外側（未購入より暗い）
         context.fill(Path(bounds), with: .color(Color(white: 0.16)))
 
-        // 施設帯の地面（区画の外接矩形の北側 3 行。§1.3・付録B 段1）
+        // 施設帯の地面（区画の外接矩形の北側 3 行。§1.3・付録B 段1）。
+        // フロアとの境の縁石（A4）は削除（map-declutter §3.4：地面の色の差で境が分かる）
         let band = Self.facilityBand(layout: layout)
         let bandRect = g.rect(origin: band.origin, width: band.width, depth: Self.facilityBandRows)
         if bandRect.intersects(bounds) {
             context.fill(Path(bandRect.insetBy(dx: 1, dy: 1)),
                          with: .color(Color(red: 0.33, green: 0.40, blue: 0.31)))
-            // フロアとの境の縁石
-            var curb = Path()
-            curb.move(to: CGPoint(x: bandRect.minX + 1, y: bandRect.maxY - 1))
-            curb.addLine(to: CGPoint(x: bandRect.maxX - 1, y: bandRect.maxY - 1))
-            context.stroke(curb, with: .color(Color(white: 0.75).opacity(0.6)), lineWidth: max(cs * 0.08, 1))
         }
 
-        // 2. 区画
+        // 2. 区画（map-declutter §3.2：市松は薄く常時、孔のドット（A7）は拡大時だけ、グリッド線（A8）は建設時と拡大時だけ）
+        let showsPerfDots = ctx.isCloseup
+        let showsGridLines = ctx.isBuilding || ctx.isCloseup
         var gridLines = Path()
         var parcelBorders = Path()
         var cellTints = Path()
@@ -1705,18 +1879,22 @@ struct MapScene: View {
                                                   width: cs, height: cs)
                             guard cellRect.intersects(bounds) else { continue }
                             if (cx + cy) % 2 == 0 { cellTints.addRect(cellRect) }
-                            let d = max(cs * 0.09, 1)
-                            perfDots.addRect(CGRect(x: cellRect.midX - d / 2, y: cellRect.maxY - d - cs * 0.08,
-                                                           width: d, height: d))
+                            if showsPerfDots {
+                                let d = max(cs * 0.09, 1)
+                                perfDots.addRect(CGRect(x: cellRect.midX - d / 2, y: cellRect.maxY - d - cs * 0.08,
+                                                        width: d, height: d))
+                            }
                         }
                     }
-                    for i in 1..<parcelSize {
-                        let x = rect.minX + CGFloat(i) * cs
-                        gridLines.move(to: CGPoint(x: x, y: rect.minY))
-                        gridLines.addLine(to: CGPoint(x: x, y: rect.maxY))
-                        let y = rect.minY + CGFloat(i) * cs
-                        gridLines.move(to: CGPoint(x: rect.minX, y: y))
-                        gridLines.addLine(to: CGPoint(x: rect.maxX, y: y))
+                    if showsGridLines {
+                        for i in 1..<parcelSize {
+                            let x = rect.minX + CGFloat(i) * cs
+                            gridLines.move(to: CGPoint(x: x, y: rect.minY))
+                            gridLines.addLine(to: CGPoint(x: x, y: rect.maxY))
+                            let y = rect.minY + CGFloat(i) * cs
+                            gridLines.move(to: CGPoint(x: rect.minX, y: y))
+                            gridLines.addLine(to: CGPoint(x: rect.maxX, y: y))
+                        }
                     }
                     parcelBorders.addRect(rect)
                 } else {
@@ -1724,29 +1902,44 @@ struct MapScene: View {
                 }
             }
         }
-        context.fill(cellTints, with: .color(Color(white: 0.90)))
-        context.fill(perfDots, with: .color(Color.gray.opacity(0.35)))
-        context.stroke(gridLines, with: .color(Color.gray.opacity(0.22)), lineWidth: 0.5)
+        // 市松の濃い方は白 0.90 → 0.93（コントラストを下げる。A6）
+        context.fill(cellTints, with: .color(Color(white: 0.93)))
+        if showsPerfDots {
+            context.fill(perfDots, with: .color(Color.gray.opacity(0.35)))
+        }
+        if showsGridLines {
+            context.stroke(gridLines, with: .color(Color.gray.opacity(0.22)), lineWidth: 0.5)
+        }
         context.stroke(parcelBorders, with: .color(Color.gray.opacity(0.5)), lineWidth: 1)
-        // 売地看板（隣接する未購入区画に常時。資金が足りれば明るく、足りなければ灰色＋不足額。§2.6）
+        // 売地（A10、map-declutter §3.2）：全景は今の看板（価格つき）、標準・拡大は購入済み区画と接する辺の中点に「売地」の小札。
+        // 点線枠はどちらも今のまま。価格と不足額はタップ時のアラートで出る
         for coord in overlay.addableParcels {
             let rect = g.rect(origin: GridPoint(x: coord.x * parcelSize, y: coord.y * parcelSize), width: parcelSize, depth: parcelSize)
             guard rect.intersects(bounds) else { continue }
-            drawForSaleSign(context, parcelRect: rect, cost: decor.parcelCostYen, cash: decor.cashYen, cellSize: cs)
+            if ctx.isOverview {
+                drawForSaleSign(context, parcelRect: rect, cost: decor.parcelCostYen, cash: decor.cashYen, cellSize: cs)
+            } else {
+                drawForSaleTag(context, coord: coord, parcelRect: rect, layout: layout,
+                               affordable: decor.cashYen >= decor.parcelCostYen, cellSize: cs)
+            }
         }
 
         // 3. レール（熱色の地色 → 土台 → 芯線 → 方向シェブロン）
         // 熱色レール（§3.1）凡例：混雑度＝そのセルに連なる待ち列の長さ。
         //   0〜1 = 地色なし／2〜3 = 黄／4〜5 = 橙／6 以上 = 赤（半透明でレールが透けて見える濃さ）
+        // map-declutter §3.4・B1：橙・赤は問題時層としてどのズームでも（従レーンにも）出す。
+        // 黄は拡大時と、RailCard 表示中のその対象セルだけ（§3.3）
         var heatYellow = Path()
         var heatOrange = Path()
         var heatRed = Path()
+        let railCardCell = ctx.railCardCell
         for rail in data.rails {
             guard let level = data.congestion[rail.point], level >= 2 else { continue }
             let rect = g.rect(origin: rail.point, width: 1, depth: 1)
             guard rect.intersects(bounds) else { continue }
             switch level {
-            case 2...3: heatYellow.addRect(rect)
+            case 2...3:
+                if ctx.isCloseup || railCardCell == rail.point { heatYellow.addRect(rect) }
             case 4...5: heatOrange.addRect(rect)
             default: heatRed.addRect(rect)
             }
@@ -1755,43 +1948,59 @@ struct MapScene: View {
         context.fill(heatOrange, with: .color(Color.orange.opacity(0.42)))
         context.fill(heatRed, with: .color(Color.red.opacity(0.42)))
 
+        // レール本体（B2・B6、map-declutter §3.2）：本線は今の描き方（土台 0.42cs＋芯線＋流れドット）、
+        // 本線以外（従レーン）は土台を 0.26cs・白 0.66 に下げ、芯線と流れドットは描かない。
+        // シェブロン（B4）はレールモードと拡大時だけ（本線・従レーンとも）
+        let showsChevrons = ctx.isRailMode || ctx.isCloseup
         var trackBase = Path()
         var trackCore = Path()
+        var sideBase = Path()
         var chevrons = Path()
         let half = cs / 2
         for rail in data.rails {
             let c = g.center(rail.point)
             guard bounds.insetBy(dx: -cs, dy: -cs).contains(c) else { continue }
+            let isMain = data.isMainLine(rail.point)
             for arm in rail.arms {
                 let d = arm.delta
                 let end = CGPoint(x: c.x + CGFloat(d.dx) * half, y: c.y + CGFloat(d.dy) * half)
-                trackBase.move(to: c)
-                trackBase.addLine(to: end)
-                trackCore.move(to: c)
-                trackCore.addLine(to: end)
+                if isMain {
+                    trackBase.move(to: c)
+                    trackBase.addLine(to: end)
+                    trackCore.move(to: c)
+                    trackCore.addLine(to: end)
+                } else {
+                    sideBase.move(to: c)
+                    sideBase.addLine(to: end)
+                }
             }
-            let f = rail.direction.delta
-            let fx = CGFloat(f.dx)
-            let fy = CGFloat(f.dy)
-            let s = cs * 0.2
-            chevrons.move(to: CGPoint(x: c.x - fx * s * 0.6 - fy * s, y: c.y - fy * s * 0.6 + fx * s))
-            chevrons.addLine(to: CGPoint(x: c.x + fx * s, y: c.y + fy * s))
-            chevrons.addLine(to: CGPoint(x: c.x - fx * s * 0.6 + fy * s, y: c.y - fy * s * 0.6 - fx * s))
+            if showsChevrons {
+                let f = rail.direction.delta
+                let fx = CGFloat(f.dx)
+                let fy = CGFloat(f.dy)
+                let s = cs * 0.2
+                chevrons.move(to: CGPoint(x: c.x - fx * s * 0.6 - fy * s, y: c.y - fy * s * 0.6 + fx * s))
+                chevrons.addLine(to: CGPoint(x: c.x + fx * s, y: c.y + fy * s))
+                chevrons.addLine(to: CGPoint(x: c.x - fx * s * 0.6 + fy * s, y: c.y - fy * s * 0.6 - fx * s))
+            }
         }
+        context.stroke(sideBase, with: .color(Color(white: 0.66)),
+                       style: StrokeStyle(lineWidth: cs * 0.26, lineCap: .round, lineJoin: .round))
         context.stroke(trackBase, with: .color(Color(white: 0.78)),
                        style: StrokeStyle(lineWidth: cs * 0.42, lineCap: .round, lineJoin: .round))
         context.stroke(trackCore, with: .color(Color(white: 0.45)),
                        style: StrokeStyle(lineWidth: cs * 0.12, lineCap: .round, lineJoin: .round))
-        context.stroke(chevrons, with: .color(Color(white: 0.25)),
-                       style: StrokeStyle(lineWidth: max(cs * 0.07, 1), lineCap: .round, lineJoin: .round))
+        if showsChevrons {
+            context.stroke(chevrons, with: .color(Color(white: 0.25)),
+                           style: StrokeStyle(lineWidth: max(cs * 0.07, 1), lineCap: .round, lineJoin: .round))
+        }
 
-        // 進行方向の流れドット（β1 実機FB対応）：各レールセルに 1 個、出口方向へ流れる光点。
-        // 静止シェブロンだけでは向きが伝わらないための補強。1 パスにまとめて 1 回の fill で描くので
-        // セル数が増えても描画コールは増えない（0.9 秒周期でセル 1 個分を移動）
+        // 進行方向の流れドット（β1 実機FB対応）：出口方向へ流れる光点。map-declutter §3.2・B5 で本線のセルだけにした。
+        // 1 パスにまとめて 1 回の fill で描くのでセル数が増えても描画コールは増えない（0.9 秒周期でセル 1 個分を移動）
         var flowDots = Path()
         let flowPhase = now.truncatingRemainder(dividingBy: 0.9) / 0.9 - 0.5
         let dotR = max(cs * 0.085, 1.2)
-        for rail in data.rails {
+        for rail in data.rails where data.isMainLine(rail.point) {
             let c = g.center(rail.point)
             guard bounds.insetBy(dx: -cs, dy: -cs).contains(c) else { continue }
             let f = rail.direction.delta
@@ -1847,18 +2056,19 @@ struct MapScene: View {
             // 収納 FOUP はレール上と同じピクセル絵の小型版
             drawFOUP(context, center: CGPoint(x: slot.midX, y: slot.midY), width: slot.width, height: slot.height)
         }
-        if data.stockerLots == 0 {
-            context.draw(Text("ST").font(.system(size: labelSize * 1.2, weight: .heavy)).foregroundColor(.white),
-                         at: CGPoint(x: stockerRect.midX, y: stockerRect.midY))
-        }
-        if data.stockerLots > 0 {
+        // 空のときの「ST」（C4）は削除（map-declutter §3.4：ラックの絵で分かる）。
+        // ×n バッジ（C5）は StockerCard 表示中だけ（選択時層。数は 123 オーバーレイでも出る）
+        if data.stockerLots > 0, ctx.showsStockerCard {
             drawBadge(context, text: "×\(data.stockerLots)", at: CGPoint(x: stockerRect.maxX, y: stockerRect.minY),
                       color: .orange, fontSize: labelSize)
         }
-        // 充填メーター（§3.1）：下辺に沿った割合バー。90% 以上で橙、満杯で赤の 1 秒周期点滅
+        // 充填メーター（§3.1）：下辺に沿った割合バー。90% 以上で橙、満杯で赤の 1 秒周期点滅。
+        // map-declutter §3.4・C6：90% 以上（問題時層）と StockerCard 表示中だけ出す
         let stockerFull = data.stockerCapacity > 0 && data.stockerLots >= data.stockerCapacity
-        if data.stockerCapacity > 0 {
-            let fill = min(CGFloat(data.stockerLots) / CGFloat(data.stockerCapacity), 1)
+        let stockerFillRatio = data.stockerCapacity > 0
+            ? CGFloat(data.stockerLots) / CGFloat(data.stockerCapacity) : 0
+        if data.stockerCapacity > 0, stockerFillRatio >= 0.9 || ctx.showsStockerCard {
+            let fill = min(stockerFillRatio, 1)
             let barHeight = max(cs * 0.14, 2.5)
             let track = CGRect(x: stockerRect.minX + cs * 0.12, y: stockerRect.maxY - barHeight - cs * 0.03,
                                width: stockerRect.width - cs * 0.24, height: barHeight)
@@ -1880,52 +2090,59 @@ struct MapScene: View {
                                depth: FloorLayout.entrySize.depth).insetBy(dx: cs * 0.06, dy: cs * 0.06)
         // ストッカー満杯の間は投入が止まるので灰色に落とす（§3.1）
         drawPortPlate(context, entryRect, fill: stockerFull ? Color(white: 0.55) : Color.green.opacity(0.75), cellSize: cs)
-        // 投入口のプレートにはノード名（「28nm」。ui-redesign §3.11）
-        context.draw(Text(decor.nodeName).font(.system(size: labelSize * 0.8, weight: .heavy)).foregroundColor(.white),
-                     at: CGPoint(x: entryRect.midX, y: entryRect.midY))
-        if data.entryLots > 0 {
-            drawBadge(context, text: "×\(data.entryLots)", at: CGPoint(x: entryRect.maxX, y: entryRect.minY),
-                      color: .orange, fontSize: labelSize)
+        // 投入口のプレートのノード名（「28nm」。ui-redesign §3.11）と ×n バッジ（C8・C9）は、
+        // 投入口のカード表示中だけ（map-declutter §3.3 選択時層）
+        if ctx.showsEntryCard {
+            context.draw(Text(decor.nodeName).font(.system(size: labelSize * 0.8, weight: .heavy)).foregroundColor(.white),
+                         at: CGPoint(x: entryRect.midX, y: entryRect.midY))
+            if data.entryLots > 0 {
+                drawBadge(context, text: "×\(data.entryLots)", at: CGPoint(x: entryRect.maxX, y: entryRect.minY),
+                          color: .orange, fontSize: labelSize)
+            }
         }
         let shippingRect = g.rect(origin: layout.shipping.origin, width: FloorLayout.shippingSize.width,
                                   depth: FloorLayout.shippingSize.depth).insetBy(dx: cs * 0.06, dy: cs * 0.06)
         drawPortPlate(context, shippingRect, fill: Color.blue.opacity(0.7), cellSize: cs)
-        context.draw(Text("OUT").font(.system(size: labelSize * 0.8, weight: .heavy)).foregroundColor(.white),
-                     at: CGPoint(x: shippingRect.midX, y: shippingRect.midY))
+        // 板の中の「OUT」（C11）は削除（map-declutter §3.4：上の OUT ラベルと重複）
 
-        // 投入口・出荷口の大きな明示（β1 実機FB対応）：脈動する枠＋日本語ラベルプレートで
-        // 「どこから入ってどこへ出るか」を一目で分かるようにする
-        let portPulse = 0.45 + 0.3 * sin(now * 2 * Double.pi / 1.6)
-        context.stroke(Path(roundedRect: entryRect.insetBy(dx: -cs * 0.10, dy: -cs * 0.10), cornerRadius: cs * 0.22),
-                       with: .color(Color.green.opacity(portPulse)), lineWidth: 2.5)
-        context.stroke(Path(roundedRect: shippingRect.insetBy(dx: -cs * 0.10, dy: -cs * 0.10), cornerRadius: cs * 0.22),
-                       with: .color(Color.blue.opacity(portPulse)), lineWidth: 2.5)
+        // 投入口・出荷口の大きな明示（β1 実機FB対応）：日本語ラベルプレートで「どこから入ってどこへ出るか」を示す。
+        // 脈動する枠（C12）はミッション中だけ（map-declutter §3.2）
+        if ctx.isMission {
+            let portPulse = 0.45 + 0.3 * sin(now * 2 * Double.pi / 1.6)
+            context.stroke(Path(roundedRect: entryRect.insetBy(dx: -cs * 0.10, dy: -cs * 0.10), cornerRadius: cs * 0.22),
+                           with: .color(Color.green.opacity(portPulse)), lineWidth: 2.5)
+            context.stroke(Path(roundedRect: shippingRect.insetBy(dx: -cs * 0.10, dy: -cs * 0.10), cornerRadius: cs * 0.22),
+                           with: .color(Color.blue.opacity(portPulse)), lineWidth: 2.5)
+        }
         let portLabelSize = max(cs * 0.52, 10)
         drawPortLabel(context, text: "IN", above: entryRect,
                       color: Color.green.opacity(0.92), fontSize: portLabelSize)
         drawPortLabel(context, text: "OUT", above: shippingRect,
                       color: Color.blue.opacity(0.92), fontSize: portLabelSize)
-        // 出荷口の在庫バー（常時、幅 2 セル。HUD と同じ色規則）と、売れる時の吹き出し（ui-redesign §3.11）。
-        // ラベルプレート（drawPortLabel と同じ位置計算）のさらに上に置く
+        // 出荷口の在庫バー（幅 2 セル。HUD と同じ色規則）と、売れる時の吹き出し（ui-redesign §3.11）。
+        // ラベルプレート（drawPortLabel と同じ位置計算）のさらに上に置く。
+        // map-declutter §3.4・C14／C15：在庫バーは在庫 90% 以上（問題時層）と ShippingCard 表示中だけ、
+        // 吹き出しは在庫 90% 以上かつ売れる（自動販売 OFF）時だけ、上下させずに出す
         let shippingLabelTop = max(shippingRect.minY - portLabelSize * 1.5 - 3, 2)
         let inventoryBarHeight = max(cs * 0.16, 3)
         let inventoryTrack = CGRect(x: shippingRect.midX - cs, y: shippingLabelTop - inventoryBarHeight - cs * 0.12,
                                     width: cs * 2, height: inventoryBarHeight)
-        context.fill(Path(inventoryTrack), with: .color(Color.black.opacity(0.45)))
-        if decor.inventoryRatio > 0 {
-            let ratio = CGFloat(decor.inventoryRatio)
-            let color: Color = ratio >= 1 ? .red : (ratio >= 0.9 ? .orange : Color(red: 0.35, green: 0.65, blue: 1.0))
-            context.fill(Path(CGRect(x: inventoryTrack.minX, y: inventoryTrack.minY,
-                                     width: inventoryTrack.width * ratio, height: inventoryTrack.height)),
-                         with: .color(color))
+        let inventoryNearFull = decor.inventoryRatio >= 0.9
+        if inventoryNearFull || ctx.showsShippingCard {
+            context.fill(Path(inventoryTrack), with: .color(Color.black.opacity(0.45)))
+            if decor.inventoryRatio > 0 {
+                let ratio = CGFloat(decor.inventoryRatio)
+                let color: Color = ratio >= 1 ? .red : (ratio >= 0.9 ? .orange : Color(red: 0.35, green: 0.65, blue: 1.0))
+                context.fill(Path(CGRect(x: inventoryTrack.minX, y: inventoryTrack.minY,
+                                         width: inventoryTrack.width * ratio, height: inventoryTrack.height)),
+                             with: .color(color))
+            }
+            context.stroke(Path(inventoryTrack), with: .color(Self.pixelOutline), lineWidth: 1)
         }
-        context.stroke(Path(inventoryTrack), with: .color(Self.pixelOutline), lineWidth: 1)
-        if decor.sellAvailable {
-            // 軽く上下させる（周期 1.6 秒）
-            let bob = CGFloat(sin(now * 2 * Double.pi / 1.6)) * cs * 0.08
+        if decor.sellAvailable, inventoryNearFull {
             drawSymbolBubble(context, systemName: "shippingbox.fill",
-                             tip: CGPoint(x: inventoryTrack.midX, y: inventoryTrack.minY - cs * 0.08 + bob),
-                             size: max(cs * 0.5, 10), color: decor.inventoryRatio >= 0.9 ? .orange : .blue)
+                             tip: CGPoint(x: inventoryTrack.midX, y: inventoryTrack.minY - cs * 0.08),
+                             size: max(cs * 0.5, 10), color: .orange)
         }
         // 投入口の小プレート（§3.1）：満杯なら「停止」、ノード切替中は「→14nm n」＋砂時計（ui-redesign §3.12）。
         // 投入口ラベルプレート（上）と重ならないよう、投入口の下辺に掛けて下へ積む
@@ -1950,7 +2167,7 @@ struct MapScene: View {
                 let span = Self.facilitySpan(i, width: band.width)
                 let rect = g.rect(origin: GridPoint(x: band.origin.x + span.lowerBound, y: band.origin.y),
                                   width: span.count, depth: Self.facilityBandRows)
-                drawFacilityPlate(context, kind: kind, rect: rect, decor: decor, cellSize: cs, now: now)
+                drawFacilityPlate(context, kind: kind, rect: rect, decor: decor, cellSize: cs, now: now, ctx: ctx)
             }
         }
 
@@ -1984,28 +2201,43 @@ struct MapScene: View {
                     EquipmentPainter(context: glyph, accent: accent).draw(modelId: tool.modelId, process: process)
                 }
             }
-            context.draw(Text(tool.modelId).font(.system(size: max(cs * 0.34, 7), weight: .bold)).foregroundColor(accent),
-                         at: CGPoint(x: rect.minX + cs * 0.12, y: rect.minY + cs * 0.06), anchor: .topLeading)
+            // map-declutter §3.3・§3.4：機種 ID（E4）・緑黄白のランプ（E5）・工程名（E7）は、選んだ装置と拡大時だけ。
+            // 機種 ID は 123 オーバーレイ ON でも出す（§3.3 の 123 行）
+            let isSelectedTool = ctx.selectedToolId == tool.id
+            let showsToolDetail = isSelectedTool || ctx.isCloseup
+            if showsToolDetail || ctx.showNumbers {
+                context.draw(Text(tool.modelId).font(.system(size: max(cs * 0.34, 7), weight: .bold)).foregroundColor(accent),
+                             at: CGPoint(x: rect.minX + cs * 0.12, y: rect.minY + cs * 0.06), anchor: .topLeading)
+            }
 
-            // 状態ランプ（右上）
-            let r = max(cs * 0.14, 3)
-            drawPixelBox(context, CGRect(x: rect.maxX - r * 2 - cs * 0.1, y: rect.minY + cs * 0.1, width: r * 2, height: r * 2),
-                         fill: item.lamp, edge: 1)
+            // 状態ランプ（右上）。赤（原因装置）と青（完了したが行き先なし）は問題時層として常に出す。
+            // 緑・黄・白は選択時と拡大時。灰（待機・未接続）は出さない（待機は絵の不透明度、未接続はプラグで分かる）
+            let lampIsProblem = item.lamp == .red || item.lamp == .blue
+            if item.lamp != .gray, lampIsProblem || showsToolDetail {
+                let r = max(cs * 0.14, 3)
+                drawPixelBox(context, CGRect(x: rect.maxX - r * 2 - cs * 0.1, y: rect.minY + cs * 0.1, width: r * 2, height: r * 2),
+                             fill: item.lamp, edge: 1)
+            }
 
-            // 工程順バッジ（左下。β1 実機FB対応）：番号は常時、工程名はズームが十分なときだけ併記し、
-            // 引いた表示では番号だけにして邪魔にならないようにする
+            // 工程順バッジ（左下。β1 実機FB対応）：装置を選択中は全装置に、ミッション中は常に番号を出す（E6）。
+            // 工程名は選んだ装置と拡大時だけ（E7。旧条件 cs ≥ 20 は新しい初期ズームで全装置に出てしまうため置き換えた）
             if let step = item.stepRank, let process = item.process {
                 let br = max(cs * 0.30, 6)
                 let badgeCenter = CGPoint(x: rect.minX + br + cs * 0.05, y: rect.maxY - br - cs * 0.05)
-                let badge = Path(ellipseIn: CGRect(x: badgeCenter.x - br, y: badgeCenter.y - br, width: br * 2, height: br * 2))
-                context.fill(badge, with: .color(accent))
-                context.stroke(badge, with: .color(Color.white), lineWidth: 1.2)
-                context.draw(Text("\(step)").font(.system(size: br * 1.02, weight: .heavy)).foregroundColor(.white),
-                             at: badgeCenter)
-                if cs >= 20 {
+                let showsBadge = ctx.selectedToolId != nil || ctx.isMission
+                if showsBadge {
+                    let badge = Path(ellipseIn: CGRect(x: badgeCenter.x - br, y: badgeCenter.y - br, width: br * 2, height: br * 2))
+                    context.fill(badge, with: .color(accent))
+                    context.stroke(badge, with: .color(Color.white), lineWidth: 1.2)
+                    context.draw(Text("\(step)").font(.system(size: br * 1.02, weight: .heavy)).foregroundColor(.white),
+                                 at: badgeCenter)
+                }
+                if showsToolDetail {
+                    // バッジが無い時はバッジの左端の位置から書き始める
+                    let nameX = showsBadge ? badgeCenter.x + br + cs * 0.09 : rect.minX + cs * 0.12
                     context.draw(Text(process.shortName).font(.system(size: max(cs * 0.32, 8), weight: .bold))
                                     .foregroundColor(Color(white: 0.22)),
-                                 at: CGPoint(x: badgeCenter.x + br + cs * 0.09, y: badgeCenter.y), anchor: .leading)
+                                 at: CGPoint(x: nameX, y: badgeCenter.y), anchor: .leading)
                 }
             }
 
@@ -2020,14 +2252,22 @@ struct MapScene: View {
             }
         }
 
-        // 6. ボトルネック（赤の脈動枠）・選択枠
+        // 6. ボトルネック・選択枠。
+        // map-declutter §3.2・E11：律速は赤 2pt の静止枠。脈動（今の 3pt・1.2 秒周期）はミッション中と、律速が替わってから 3 秒だけ。
+        // 「律速」看板（E12）は律速の装置を選んだ時・ミッション中・123 オーバーレイ ON の時だけ
         if let id = data.bottleneckToolId, let rect = toolRects[id] {
-            let pulse = 0.55 + 0.45 * sin(now * 2 * Double.pi / 1.2)
-            context.stroke(Path(roundedRect: rect.insetBy(dx: -2, dy: -2), cornerRadius: cs * 0.22),
-                           with: .color(Color.red.opacity(pulse)), lineWidth: 3)
-            // 律速看板（§3.1）：上辺中央に赤地の小看板
-            drawBadge(context, text: "律速", at: CGPoint(x: rect.midX, y: rect.minY),
-                      color: .red, fontSize: max(cs * 0.36, 8))
+            let frame = Path(roundedRect: rect.insetBy(dx: -2, dy: -2), cornerRadius: cs * 0.22)
+            if ctx.bottleneckPulses(now: now) {
+                let pulse = 0.55 + 0.45 * sin(now * 2 * Double.pi / 1.2)
+                context.stroke(frame, with: .color(Color.red.opacity(pulse)), lineWidth: 3)
+            } else {
+                context.stroke(frame, with: .color(Color.red.opacity(0.9)), lineWidth: 2)
+            }
+            if ctx.selectedToolId == id || ctx.isMission || ctx.showNumbers {
+                // 律速看板（§3.1）：上辺中央に赤地の小看板
+                drawBadge(context, text: "律速", at: CGPoint(x: rect.midX, y: rect.minY),
+                          color: .red, fontSize: max(cs * 0.36, 8))
+            }
         }
         // 配置直後フラッシュ（§3.2）：白枠を 0.25 秒周期で 2 回点滅（前半 0.5 秒）
         if let id = overlay.placementFlashToolId, let rect = toolRects[id],
@@ -2082,8 +2322,9 @@ struct MapScene: View {
             guard bounds.insetBy(dx: -cs, dy: -cs).contains(center) else { continue }
             budget -= 1
             drawFOUP(context, center: center, width: lotWidth, height: lotHeight)
-            // 品質帯（§3.3）：本体中央に横線
-            if let band = data.lotBands[lot.id], band != LotQualityBand.none {
+            // 品質帯（§3.3）：本体中央に横線。map-declutter §3.4・F2：赤帯（不良の所在）は常に、緑帯は追跡中の FOUP だけ
+            let isTracked = lot.id == data.trackedLotId
+            if let band = data.lotBands[lot.id], band == .red || (band == .green && isTracked) {
                 var stripe = Path()
                 stripe.move(to: CGPoint(x: center.x - lotWidth / 2 + 1, y: center.y))
                 stripe.addLine(to: CGPoint(x: center.x + lotWidth / 2 - 1, y: center.y))
@@ -2091,12 +2332,14 @@ struct MapScene: View {
                                lineWidth: max(lotHeight * 0.22, 1.5))
             }
             // 追跡中の FOUP は黄色い輪郭（§4.5）
-            if lot.id == data.trackedLotId {
+            if isTracked {
                 let ring = CGRect(x: center.x - lotWidth * 0.85, y: center.y - lotHeight * 0.95,
                                   width: lotWidth * 1.7, height: lotHeight * 1.9)
                 context.stroke(Path(ellipseIn: ring), with: .color(Color.yellow), lineWidth: 2)
             }
-            if stopped {
+            // 停止 FOUP の砂時計（F4、map-declutter §3.3）：追跡中の FOUP、選んだ装置を行き先にしている FOUP、拡大時だけ
+            let waitsForSelected = ctx.selectedToolId != nil && lot.destinationToolId == ctx.selectedToolId
+            if stopped, isTracked || waitsForSelected || ctx.isCloseup {
                 drawHourglass(context, center: CGPoint(x: center.x, y: center.y - cs * 0.42), size: max(cs * 0.36, 7))
             }
         }
@@ -2426,6 +2669,36 @@ struct MapScene: View {
         }
     }
 
+    /// 売地の小札（map-declutter §3.2・A10。標準・拡大の時）：購入済み区画と接する辺の中点に、「売地」だけの小さな札を
+    /// 未購入区画の内側へ寄せて出す。字は max(cs×0.42, 9)pt、資金が足りれば黄、足りなければ灰。区画の点線枠は看板と同じ。
+    /// 接する辺が複数ある時は 北 → 西 → 東 → 南 の順で最初の 1 辺に付ける（1 区画に 1 枚）
+    private func drawForSaleTag(_ context: GraphicsContext, coord: ParcelCoord, parcelRect rect: CGRect,
+                                layout: FloorLayout, affordable: Bool, cellSize cs: CGFloat) {
+        context.stroke(Path(roundedRect: rect.insetBy(dx: 3, dy: 3), cornerRadius: cs * 0.3),
+                       with: .color(Color.white.opacity(affordable ? 0.28 : 0.12)),
+                       style: StrokeStyle(lineWidth: 1.5, dash: [6, 5]))
+        let fontSize = max(cs * 0.42, 9)
+        let width = Self.estimatedTextWidth(Copy.forSale, fontSize: fontSize) + fontSize * 0.9
+        let height = fontSize * 1.5
+        let inset: CGFloat = 4
+        let center: CGPoint
+        if layout.parcels.contains(ParcelCoord(x: coord.x, y: coord.y - 1)) {
+            center = CGPoint(x: rect.midX, y: rect.minY + inset + height / 2)
+        } else if layout.parcels.contains(ParcelCoord(x: coord.x - 1, y: coord.y)) {
+            center = CGPoint(x: rect.minX + inset + width / 2, y: rect.midY)
+        } else if layout.parcels.contains(ParcelCoord(x: coord.x + 1, y: coord.y)) {
+            center = CGPoint(x: rect.maxX - inset - width / 2, y: rect.midY)
+        } else {
+            center = CGPoint(x: rect.midX, y: rect.maxY - inset - height / 2)
+        }
+        let tag = CGRect(x: center.x - width / 2, y: center.y - height / 2, width: width, height: height)
+        drawPixelBox(context, tag, fill: affordable ? Color(red: 0.99, green: 0.86, blue: 0.36) : Color(white: 0.6),
+                     edge: max(fontSize * 0.12, 1.2), notched: true)
+        let ink = affordable ? Color(red: 0.35, green: 0.2, blue: 0.0) : Color(white: 0.22)
+        context.draw(Text(Copy.forSale).font(.system(size: fontSize, weight: .heavy)).foregroundColor(ink),
+                     at: CGPoint(x: tag.midX, y: tag.midY))
+    }
+
     private static func facilityStyle(_ kind: FacilityKind) -> (name: String, color: Color) {
         switch kind {
         case .office:
@@ -2440,7 +2713,7 @@ struct MapScene: View {
     /// 施設帯の建物 1 棟（矩形合成のピクセル絵の建物＋名前）とライブ表示（￥吹き出し・煙・！・未読数）。
     /// 判別点：事務所＝窓格子のビル、研究棟＝煙突＋ガラスドーム、資料室＝本を積んだ屋根＋縦帯
     private func drawFacilityPlate(_ context: GraphicsContext, kind: FacilityKind, rect: CGRect, decor: MapDecor,
-                                   cellSize cs: CGFloat, now: Double) {
+                                   cellSize cs: CGFloat, now: Double, ctx: MapDrawContext) {
         let plate = rect.insetBy(dx: cs * 0.3, dy: cs * 0.3)
         guard plate.width > 0, plate.height > 0 else { return }
         let style = Self.facilityStyle(kind)
@@ -2582,31 +2855,34 @@ struct MapScene: View {
                          with: .color(door))
         }
 
-        let nameSize = min(max(cs * 0.42, 8), plate.width / CGFloat(style.name.count + 1))
-        let namePoint = CGPoint(x: plate.midX, y: plate.minY + plate.height * 0.78)
-        // 名前の下敷き（輪郭色の板。建物の上でも読めるように）
-        let nameWidth = Self.estimatedTextWidth(style.name, fontSize: nameSize) + nameSize * 0.6
-        let nameHeight = nameSize * 1.3
-        context.fill(Path(CGRect(x: namePoint.x - nameWidth / 2, y: namePoint.y - nameHeight / 2,
-                                 width: nameWidth, height: nameHeight)),
-                     with: .color(outline.opacity(0.85)))
-        context.draw(Text(style.name).font(.system(size: nameSize, weight: .heavy)).foregroundColor(.white),
-                     at: namePoint)
+        // 施設名（D3）はミッション中と拡大時だけ（map-declutter §3.4：慣れた後は建物の形で分かる）
+        if ctx.isMission || ctx.isCloseup {
+            let nameSize = min(max(cs * 0.42, 8), plate.width / CGFloat(style.name.count + 1))
+            let namePoint = CGPoint(x: plate.midX, y: plate.minY + plate.height * 0.78)
+            // 名前の下敷き（輪郭色の板。建物の上でも読めるように）
+            let nameWidth = Self.estimatedTextWidth(style.name, fontSize: nameSize) + nameSize * 0.6
+            let nameHeight = nameSize * 1.3
+            context.fill(Path(CGRect(x: namePoint.x - nameWidth / 2, y: namePoint.y - nameHeight / 2,
+                                     width: nameWidth, height: nameHeight)),
+                         with: .color(outline.opacity(0.85)))
+            context.draw(Text(style.name).font(.system(size: nameSize, weight: .heavy)).foregroundColor(.white),
+                         at: namePoint)
+        }
 
-        let corner = CGPoint(x: plate.maxX - cs * 0.1, y: plate.minY + cs * 0.1)
-        let badgeSize = max(cs * 0.4, 8)
+        // 施設の吹き出し（D5・D6）は拡大時だけ（クイックチップとドックのバッジと重複するため。map-declutter §3.4）。
+        // 研究の「！」（D8）と資料室の未読数（D9）は削除（チップ・ドックのバッジ・バナーで足りる）
         let bubbleSize = max(cs * 0.5, 10)
         switch kind {
         case .office:
             // 補助金申請可：クイックチップ 5 と同じ絵柄（yensign.circle.fill）に統一（ui-redesign §3.11）
-            if decor.subsidyAvailable {
+            if decor.subsidyAvailable, ctx.isCloseup {
                 drawSymbolBubble(context, systemName: "yensign.circle.fill",
                                  tip: CGPoint(x: plate.maxX - cs * 0.5, y: plate.minY + cs * 0.1),
                                  size: bubbleSize, color: .green)
             }
         case .research:
             // 研究を始められる／完了未読：クイックチップ 6 と同じ flask.fill
-            if decor.researchAvailable {
+            if decor.researchAvailable, ctx.isCloseup {
                 drawSymbolBubble(context, systemName: "flask.fill",
                                  tip: CGPoint(x: plate.minX + cs * 0.6, y: plate.minY + cs * 0.1),
                                  size: bubbleSize, color: decor.researchUnseen ? .green : .purple)
@@ -2626,13 +2902,8 @@ struct MapScene: View {
                                  with: .color(Color(white: 0.8).opacity(0.6 * (1 - phase))))
                 }
             }
-            if decor.researchUnseen {
-                drawBadge(context, text: "！", at: corner, color: .red, fontSize: badgeSize)
-            }
         case .library:
-            if decor.unreadGlossary > 0 {
-                drawBadge(context, text: "\(decor.unreadGlossary)", at: corner, color: .orange, fontSize: badgeSize)
-            }
+            break
         }
     }
 
@@ -2660,8 +2931,9 @@ struct MapScene: View {
                                         width: drawSize.width, height: drawSize.height))
     }
 
-    /// 事務所屋上の旗：旗の下に次の目標の進捗バー（GameStore.goal、目標ストリップと同じ値。ui-redesign §3.11）。
-    /// ミッション中・目標中は橙の旗、全達成は緑
+    /// 事務所屋上の旗。ミッション中・目標中は橙の旗、全達成は緑。
+    /// 旗の下の目標進捗バー（ui-redesign §3.11）は目標ストリップと重複するので描かない（map-declutter §3.4・D4）。
+    /// 竿と旗の位置は、バーがあった時と同じ計算で決める（建物の一部としての見た目を変えない）
     private func drawGoalFlag(_ context: GraphicsContext, roof: CGRect, decor: MapDecor, cellSize cs: CGFloat) {
         let barWidth = max(roof.width * 0.7, cs)
         let barHeight = max(cs * 0.14, 2.5)
@@ -2673,13 +2945,6 @@ struct MapScene: View {
         let flagColor: Color = decor.goalAllDone ? .green : .orange
         context.fill(Path(pole), with: .color(Self.pixelOutline))
         drawPixelBox(context, flag, fill: flagColor, edge: 1)
-        context.fill(Path(bar), with: .color(Color.black.opacity(0.45)))
-        let progress = CGFloat(min(max(decor.goalProgress, 0), 1))
-        if progress > 0 {
-            context.fill(Path(CGRect(x: bar.minX, y: bar.minY, width: bar.width * progress, height: bar.height)),
-                         with: .color(Color(red: 0.35, green: 0.8, blue: 0.45)))
-        }
-        context.stroke(Path(bar), with: .color(Self.pixelOutline), lineWidth: 1)
     }
 }
 
