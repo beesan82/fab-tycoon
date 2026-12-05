@@ -24,6 +24,8 @@ struct ToolCard: View {
     var onOpenBuild: (ProcessType?) -> Void
     /// 欠陥分析（検査工程の装置からだけ開く）。DefectCard を開く（§3.6(e) の入口の 1 つ）
     var onOpenDefect: () -> Void
+    /// 次工程アシスト（line-build U5）：この装置の次の工程のゴーストを下流の置き場の候補に出す。引数は (この装置, 次の工程)
+    var onNextProcess: (UUID, ProcessType) -> Void = { _, _ in }
 
     @State private var detent: ToolCardDetent = .compact
     @State private var showsLearnPage = false
@@ -230,15 +232,20 @@ struct ToolCard: View {
         }
     }
 
-    /// 3 行目：固定 5 ボタン（改良・移動・回転・倉庫・その他）。検査装置で異常中は先頭に欠陥分析を足す
+    /// 3 行目：固定 5 ボタン（改良・移動・回転・倉庫・その他）。検査装置で異常中は先頭に欠陥分析を足す。
+    /// ルートに次の工程がある装置は「次工程」を足す（line-build U5。⑦PKG では出さない）
     private func actionRow(_ info: ToolCardInfo) -> some View {
         let state = store.state
         let showsDefect = info.model.process == .inspection && state.activeExcursion != nil
+        let nextProcess = LinePlanner.nextProcess(after: info.model.process, state: state)
         return HStack(alignment: .top, spacing: 8) {
             if showsDefect {
                 IconButton44(systemImage: "waveform.path.ecg", label: Copy.defect, tint: .orange, isSelected: true) {
                     onOpenDefect()
                 }
+            }
+            if let nextProcess {
+                nextProcessButton(info, next: nextProcess)
             }
             upgradeButton(info)
             IconButton44(systemImage: "arrow.up.and.down.and.arrow.left.and.right", label: Copy.move) {
@@ -258,6 +265,29 @@ struct ToolCard: View {
             moreMenu(info, showsDefect: showsDefect)
         }
         .frame(maxWidth: .infinity)
+    }
+
+    /// 次工程（line-build U5・§4.2）：次の工程のアイコン＋右下に plus（44pt、工程色）。文字は出さず a11y「次工程」
+    private func nextProcessButton(_ info: ToolCardInfo, next: ProcessType) -> some View {
+        Button {
+            onNextProcess(info.tool.id, next)
+        } label: {
+            Image(systemName: next.symbolName)
+                .font(.title3)
+                .foregroundStyle(next.accent)
+                .frame(width: 44, height: 44)
+                .background(RoundedRectangle(cornerRadius: 10).fill(next.accent.opacity(0.12)))
+                .overlay(alignment: .bottomTrailing) {
+                    Image(systemName: "plus.circle.fill")
+                        .font(.caption.bold())
+                        .foregroundStyle(next.accent)
+                        .background(Circle().fill(Color(.systemBackground)))
+                        .offset(x: 3, y: 3)
+                }
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(Text(Copy.nextProcess))
     }
 
     /// 改良：prominent のアイコン、下に価格、その下にライン WPH の FromTo。最大 Lv は「MAX」で無効
@@ -527,6 +557,7 @@ struct ToolCard: View {
         static let storage = "倉庫"
         static let sell = "売却"
         static let defect = "欠陥分析"
+        static let nextProcess = "次工程"
         static let back = "戻る"
         static let cannotRotate = "回転できない"
         static let stockerFull = "ストッカー満杯"

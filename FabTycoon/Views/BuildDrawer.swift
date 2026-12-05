@@ -169,7 +169,7 @@ private struct BuildShopRow: View {
                                  isSelected: store.shopProcessFilter == nil, isBottleneck: false) {
                     store.shopProcessFilter = nil
                 }
-                ForEach(ProcessType.allCases) { process in
+                ForEach(Self.orderedProcesses(state: store.state)) { process in
                     BuildProcessChip(systemImage: process.symbolName, color: process.accent,
                                      label: process.displayName,
                                      isSelected: store.shopProcessFilter == process,
@@ -180,6 +180,20 @@ private struct BuildShopRow: View {
             }
             .padding(.horizontal, 10)
         }
+    }
+
+    /// 工程フィルタのチップの並び（line-build U7）：ルートの工程順（RouteStepOrder.ranks、①成膜 ②露光 …）。
+    /// ルートに現れない工程は後ろに ProcessType.allCases の順で置く。チップに番号は描かない（文字を増やさない）
+    static func orderedProcesses(state: GameState) -> [ProcessType] {
+        let ranks = RouteStepOrder.ranks(node: Engine.currentNode(state: state),
+                                         lithoClass: Engine.topLithoClass(state: state))
+        let all = ProcessType.allCases
+        return all.enumerated().sorted { a, b in
+            let ra = ranks[a.element] ?? Int.max
+            let rb = ranks[b.element] ?? Int.max
+            if ra != rb { return ra < rb }
+            return a.offset < b.offset
+        }.map { $0.element }
     }
 
     /// 絞り込み後の機種。「全て」の時は律速の工程の機種を先頭に並べる

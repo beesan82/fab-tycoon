@@ -10,9 +10,11 @@ import UIKit  // P5 スプライトの存在確認（UIImage）とメタデー�
 /// フロア北側の施設帯の建物（§1.3）
 enum FacilityKind: Hashable { case office, research, library }
 
-/// ゴースト配置の依頼（建設ドロワーから。購入は確定時に課金、倉庫は無料で設置）
+/// ゴースト配置の依頼（建設ドロワー・ToolCard の「次工程」から。購入は確定時に課金、倉庫は無料で設置）。
+/// fromToolId は初期位置の手がかり（line-build U5）：その装置の下流の置き場の候補にゴーストを出す。
+/// nil なら 1 つ前の工程の装置（無ければ投入口）を起点に同じ探索をする
 enum PlacementRequest: Equatable {
-    case purchase(modelId: String)
+    case purchase(modelId: String, fromToolId: UUID? = nil)
     case stored(toolId: UUID)
 }
 
@@ -175,6 +177,10 @@ struct FloorDrawData {
     let trackedLotId: UUID?
     /// 本線のセル（投入口 → 出荷口の最短経路。map-declutter §3.2）。経路が無ければ nil＝全セルを本線として描く
     let mainLine: Set<GridPoint>?
+    /// 買い足した区画の背骨の本線側／戻り側（line-build 第2段c。LinePlanner.spineSides がレイアウトから再導出する）。
+    /// 分類できない区画のセルはどちらにも入らず、mainLine の判定のまま
+    let spineMain: Set<GridPoint>
+    let spineReturn: Set<GridPoint>
 
     static let idleLamp = Color.white
 
@@ -312,11 +318,17 @@ struct FloorDrawData {
         isDeadlocked = Engine.isSimDeadlocked(state: state)
         self.trackedLotId = trackedLotId
         mainLine = MapScene.mainLineCells(layout: layout).map { Set($0) }
+        let spine = LinePlanner.spineSides(in: layout)
+        spineMain = spine.main
+        spineReturn = spine.returns
     }
 
-    /// 本線として描くセルか（本線が求まらない時は全セル）
+    /// 本線として描くセルか（本線が求まらない時は全セル）。
+    /// 背骨の分類を最短経路の判定より優先する（第2段c）：戻り側は本線にせず、本線側は最短経路に無くても本線にする
     func isMainLine(_ point: GridPoint) -> Bool {
-        mainLine?.contains(point) ?? true
+        if spineReturn.contains(point) { return false }
+        if spineMain.contains(point) { return true }
+        return mainLine?.contains(point) ?? true
     }
 }
 
@@ -326,6 +338,11 @@ struct FloorEditOverlay {
     var ghostSize: (width: Int, depth: Int) = (0, 0)
     var ghostValid = false
     var strokeCells: [GridPoint] = []
+    /// 自動レールの計画のうち、背骨の戻り側のセル（第2段c）。strokeCells には入れず、弱く描く。
+    /// 手動レールのなぞりでは常に空
+    var plannedReturnCells: [GridPoint] = []
+    /// 未開区画で、ゴーストを置くと計画が立つセル（第2段c「どこなら付くか」）。床の高さに薄く塗る
+    var attachableCells: [GridPoint] = []
     var blockedCells: [GridPoint] = []
     var eraseCells: [GridPoint] = []
     /// 売地看板を出す区画（購入済み区画に辺で接する未購入区画。常時表示）
@@ -338,6 +355,11 @@ struct FloorEditOverlay {
     var placementFlashToolId: UUID?
     /// 配置からの経過秒（描画時に毎フレーム補正する）
     var placementFlashPhase: Double = 0
+    /// ゴーストの工程と工程順の番号（line-build U4：配置中はゴーストにも番号を出す）
+    var ghostProcess: ProcessType?
+    var ghostStepRank: Int?
+    /// ゴーストが計画レール込みでもつながらない（プラグを出す。line-build U4・§4.5）
+    var ghostUnconnected = false
 }
 
 /// フロア外の飾りに使う値（施設帯のライブ表示・売地看板の値段・出荷口と投入口の表示）。state の更新ごとに作る
@@ -454,6 +476,8 @@ struct MapScene: View {
     /// レールモードの初回案内（「なぞって敷く・2本指で移動」）を出したか（UserDefaults。セーブには入れない）
     @AppStorage("railCoachShown") private var railCoachShown = false
     @State private var railCoachVisible = false
+    /// 配置バーの自動レールの入切（line-build U4。UserDefaults に保存、セーブには入れない。既定は入、§8-1）
+    @AppStorage("autoRailEnabled") private var autoRailEnabled = true
 
     @State private var zoom: CGFloat = 1
     @State private var zoomAtGestureStart: CGFloat?
@@ -698,6 +722,7 @@ struct MapScene: View {
         // R2 の点滅・脈動（未接続プラグ・ストッカー満杯・ビネット・配置フラッシュ）も止めない
         let animatingR2 = data.isDeadlocked || data.stockerLots >= data.stockerCapacity
             || data.tools.contains { $0.isUnconnected } || overlay.placementFlashToolId != nil
+            || overlay.ghostUnconnected
         // map-declutter U6：止めた動き（平常時の IN/OUT の脈動・律速の脈動・出荷口の吹き出しの上下）は条件から外し、
         // 残る動き（FOUP と本線の流れドット、研究棟の煙、ミッション中の脈動、律速が替わった直後の脈動、問題時の点滅）だけで判定する
         let bottleneckPulsing = data.bottleneckToolId != nil
@@ -1094,56 +1119,10 @@ struct MapScene: View {
 
     // MARK: レール
 
-    /// なぞったセル列から敷くセルを決める。向きは移動方向、方向が変わるセルは角。
-    /// 既存レールを壊さないよう、始点が既存レールで直交方向へ出るなら分岐、終点が既存レールなら合流として触らない、
-    /// 途中で既存レールを直交に横切るなら交差にする。同じセルを複数回なぞったら最後のものを使う。
-    /// 既存セルの向き（direction）は決して変えない：結果に含めるのは分岐・交差への kind 変換だけで、
-    /// それ以外（同軸の逆向き・通過・折れ曲がり）は触らない（無言・無償・取り消し不能の向き上書きを防ぐ）
+    /// なぞったセル列から敷くセルを決める。純粋な計画ロジックは LinePlanner.plannedRailCells へ移した
+    /// （line-build U1：自動レールと共通にし、HeadlessCheck から検証できるよう Foundation だけのファイルに置く）
     static func plannedRailCells(stroke: [GridPoint], layout: FloorLayout) -> [RailCell] {
-        guard stroke.count >= 2 else { return [] }
-        let existing = layout.railIndex
-        var result: [RailCell] = []
-        var indexByPoint: [GridPoint: Int] = [:]
-        let last = stroke.count - 1
-        for i in stroke.indices {
-            let point = stroke[i]
-            let incoming: RailDirection? = i > 0 ? RailDirection.between(stroke[i - 1], point) : nil
-            let outgoing: RailDirection? = i < last ? RailDirection.between(point, stroke[i + 1]) : incoming
-            guard let direction = outgoing else { continue }
-            var cell: RailCell
-            if let old = existing[point] {
-                cell = old
-                let perpendicular = old.direction.isVertical != direction.isVertical
-                if i == last {
-                    continue
-                } else if i == 0 {
-                    if old.direction == direction { continue }
-                    if perpendicular {
-                        // 直交方向へ出るなら分岐に変えるだけ（向きは既存のまま）
-                        cell.kind = .branch
-                    } else {
-                        // 同軸の逆方向：向きを反転させず、セル自体に触らない
-                        continue
-                    }
-                } else if perpendicular && incoming == outgoing {
-                    // 直交に横切るなら交差に変えるだけ（向きは既存のまま）
-                    cell.kind = .cross
-                } else {
-                    // 同方向・逆方向の通過や折れ曲がり：既存の向きを上書きしないよう触らない
-                    continue
-                }
-            } else {
-                let kind: RailCellKind = (incoming != nil && incoming != direction) ? .corner : .straight
-                cell = RailCell(point: point, direction: direction, kind: kind)
-            }
-            if let index = indexByPoint[point] {
-                result[index] = cell
-            } else {
-                indexByPoint[point] = result.count
-                result.append(cell)
-            }
-        }
-        return result
+        LinePlanner.plannedRailCells(stroke: stroke, layout: layout)
     }
 
     /// なぞり中のプレビュー：敷けるセル・敷けないセル・新規セル数
@@ -1280,7 +1259,7 @@ struct MapScene: View {
     private func ghostTarget() -> ToolInstance? {
         let fab = store.state.fab
         switch placement {
-        case .purchase(let modelId):
+        case .purchase(let modelId, _):
             return ToolInstance(instance: EquipmentInstance(id: Self.purchaseProbeId, modelId: modelId, level: 1))
         case .stored(let toolId):
             return fab.storedEquipment.first(where: { $0.id == toolId }).map { ToolInstance(instance: $0) }
@@ -1290,12 +1269,70 @@ struct MapScene: View {
         }
     }
 
+    /// ゴーストの中身を GameStore の建設対象に直したもの（line-build U2・U3）
+    private var buildTarget: BuildTarget? {
+        switch placement {
+        case .purchase(let modelId, _):
+            return .purchase(modelId: modelId)
+        case .stored(let toolId):
+            return .stored(toolId: toolId)
+        case nil:
+            return movingToolId.map { BuildTarget.move(toolId: $0) }
+        }
+    }
+
+    /// ゴーストをドラッグ中（掴んで動かしている・持ち上げて動かしている）。この間は計画・プレビューを作り直さない（§8-4）
+    private var isDraggingGhost: Bool {
+        switch touch?.mode {
+        case .ghost?, .lift?: return true
+        default: return false
+        }
+    }
+
+    /// ゴーストの位置に置けるか（区画・重なりだけ。資金・ロックは見ない）。計画とプレビューはこの時だけ作る
+    private func ghostFootprintPlaceable(_ ghost: GhostStatus, layout: FloorLayout) -> Bool {
+        layout.toolPlacementError(ghost.tool, origin: ghost.origin, rotation: ghostRotation,
+                                  among: store.state.fab.placed) == nil
+    }
+
+    /// 自動レールの計画（line-build U1・U4）。自動レールが切・ドラッグ中・置けない位置・つながっている位置では空
+    private func ghostRails(layout: FloorLayout, ghost: GhostStatus) -> [RailCell] {
+        guard autoRailEnabled, !isDraggingGhost, let target = buildTarget,
+              ghostFootprintPlaceable(ghost, layout: layout) else { return [] }
+        return store.detourPlan(target: target, origin: ghost.origin, rotation: ghostRotation).rails
+    }
+
+    /// 自動レールの計画が背骨の時の、戻り側のセル（第2段c）。条件は ghostRails と同じで、計画のキャッシュも共用
+    private func ghostReturnCells(layout: FloorLayout, ghost: GhostStatus) -> Set<GridPoint> {
+        guard autoRailEnabled, !isDraggingGhost, let target = buildTarget,
+              ghostFootprintPlaceable(ghost, layout: layout) else { return [] }
+        return store.detourPlanDetail(target: target, origin: ghost.origin, rotation: ghostRotation).spineReturnCells
+    }
+
+    /// 「どこなら付くか」（第2段c）：ゴーストのフットプリントが未開区画 1 つに収まる時だけ、その区画で計画が立つセル。
+    /// レールのある区画・初期フロアの区画・区画をまたぐゴースト・自動レールが切の時は空（表示を変えない）。
+    /// ゴーストの位置によらない集合なので、ドラッグ中もそのまま出す（GameStore がキャッシュする）
+    private func ghostAttachableCells(layout: FloorLayout, ghost: GhostStatus) -> Set<GridPoint> {
+        guard autoRailEnabled, let target = buildTarget else { return [] }
+        let size = FloorLayout.footprintSize(modelId: ghost.tool.modelId, rotation: ghostRotation)
+        let footprint = FloorLayout.cells(origin: ghost.origin, size: size)
+        guard let parcel = LinePlanner.untouchedParcel(of: footprint, layout: layout) else { return [] }
+        return store.attachableCells(target: target, rotation: ghostRotation, parcel: parcel)
+    }
+
+    /// ライブプレビュー（line-build U2・U4）。ドラッグ中は作り直さず、直前の値（薄く出す）を返す
+    private func ghostPreview(layout: FloorLayout, ghost: GhostStatus, rails: [RailCell]) -> (preview: BuildPreview?, stale: Bool) {
+        if isDraggingGhost { return (store.lastBuildPreview, true) }
+        guard let target = buildTarget, ghostFootprintPlaceable(ghost, layout: layout) else { return (nil, false) }
+        return (store.buildPreview(target: target, origin: ghost.origin, rotation: ghostRotation, rails: rails), false)
+    }
+
     /// ゴーストの対象装置と確定できない理由（ゴーストが無ければ nil）。
     /// 購入は資金・ロック・配置をまとめて Engine.buyBlockReason で、倉庫・移動は配置可否だけを見る
     private func ghostStatus(layout: FloorLayout) -> GhostStatus? {
         guard let origin = ghostOrigin, let tool = ghostTarget() else { return nil }
         let error: String?
-        if case .purchase(let modelId) = placement {
+        if case .purchase(let modelId, _) = placement {
             error = Engine.buyBlockReason(state: store.state, modelId: modelId, origin: origin, rotation: ghostRotation)
                 .map(Self.buyBlockText)
         } else {
@@ -1327,7 +1364,9 @@ struct MapScene: View {
                                            among: store.state.fab.placed) ?? raw
     }
 
-    /// 配置依頼が来たら画面中央のセルにゴーストを出す（§2.2）。nil になったら畳む（持ち上げ中は残す）
+    /// 配置依頼が来たらゴーストを出す。位置は置き場の候補（line-build U5：上流の装置の下流でつながる空き、
+    /// 無ければ迂回レールが付く最寄りの空き）で、候補が無ければ今までどおり画面中央のセル（§2.2）。
+    /// 候補が画面の見える範囲の外ならカメラを寄せる。nil になったら畳む（持ち上げ中は残す）
     private func beginPlacement(_ request: PlacementRequest?) {
         guard let request else {
             if movingToolId == nil {
@@ -1349,42 +1388,48 @@ struct MapScene: View {
             return
         }
         guard let layout = store.state.fab.layout, canvasSize.width > 0, let tool = ghostTarget() else { return }
+        var fromToolId: UUID?
+        if case .purchase(_, let from) = request { fromToolId = from }
+        if let suggestion = LinePlanner.suggestedPlacement(state: store.state, tool: tool, fromToolId: fromToolId) {
+            ghostRotation = suggestion.rotation
+            ghostOrigin = suggestion.origin
+            let size = FloorLayout.footprintSize(modelId: tool.modelId, rotation: suggestion.rotation)
+            let top = visibleTopEdge
+            let bottom = max(dockTopEdge, top + 1)
+            focus(origin: suggestion.origin, width: size.width, depth: size.depth,
+                  within: CGRect(x: 0, y: top, width: canvasSize.width, height: bottom - top))
+            return
+        }
         let center = FloorGridGeometry(zoom: zoom, pan: panOffset)
             .cell(at: CGPoint(x: canvasSize.width / 2, y: canvasSize.height / 2))
         let size = FloorLayout.footprintSize(modelId: tool.modelId, rotation: ghostRotation)
         updateGhost(to: GridPoint(x: center.x - size.width / 2, y: center.y - size.depth / 2), layout: layout)
     }
 
-    /// 確定ボタン（購入して置く／倉庫から置く／移動）
+    /// 確定ボタン（購入して置く／倉庫から置く／移動）。line-build U3：計画レールと装置をまとめて確定する
+    /// （GameStore.buildAndConnect。総額を先に確かめ、途中で失敗したら何も変えない）。自動レールが切なら計画レールは空で、
+    /// 従来の buyAndPlace／placeStoredTool／movePlacedTool と同じ Engine の関数だけが呼ばれる
     private func confirmPlacement(layout: FloorLayout) {
-        guard let ghost = ghostStatus(layout: layout), ghost.error == nil else {
+        guard let ghost = ghostStatus(layout: layout), ghost.error == nil, let target = buildTarget else {
             message = Copy.cannotPlace
             return
         }
-        switch placement {
-        case .purchase(let modelId):
-            if store.buyAndPlace(modelId: modelId, origin: ghost.origin, rotation: ghostRotation) {
-                let placedTool = store.state.fab.placed.last { $0.origin == ghost.origin && $0.modelId == modelId }
-                finishGhost()
-                placement = nil
-                selectedToolId = placedTool?.id
-            } else {
-                message = Copy.cannotBuy
-            }
-        case .stored(let toolId):
-            if store.placeStoredTool(toolId: toolId, origin: ghost.origin, rotation: ghostRotation) {
-                finishGhost()
+        let rails = ghostRails(layout: layout, ghost: ghost)
+        switch store.buildAndConnect(target: target, origin: ghost.origin, rotation: ghostRotation, rails: rails) {
+        case .built(let toolId):
+            let wasMove = placement == nil
+            finishGhost()
+            if !wasMove {
                 placement = nil
                 selectedToolId = toolId
-            } else {
-                message = Copy.cannotPlace
             }
-        case nil:
-            guard let toolId = movingToolId else { return }
-            if store.movePlacedTool(toolId: toolId, origin: ghost.origin, rotation: ghostRotation) {
-                finishGhost()
-            } else {
-                message = "移動できない"
+        case .insufficientCash:
+            message = Copy.noCash
+        case .failed:
+            switch target {
+            case .purchase: message = Copy.cannotBuy
+            case .stored: message = Copy.cannotPlace
+            case .move: message = "移動できない"
             }
         }
     }
@@ -1408,6 +1453,23 @@ struct MapScene: View {
             overlay.ghostOrigin = ghost.origin
             overlay.ghostSize = FloorLayout.footprintSize(modelId: ghost.tool.modelId, rotation: ghostRotation)
             overlay.ghostValid = ghost.error == nil
+            // line-build U4：ゴーストの番号、計画レール（なぞりのプレビューと同じ描き方）、未接続のプラグ
+            if let process = Catalog.model(id: ghost.tool.modelId)?.process {
+                overlay.ghostProcess = process
+                overlay.ghostStepRank = LinePlanner.stepRanks(state: store.state)[process]
+            }
+            if !store.railMode {
+                let rails = ghostRails(layout: layout, ghost: ghost)
+                // 第2段c：背骨の戻り側は strokeCells から分けて持ち、弱く描く（本線側は今までどおり）
+                let returnCells = ghostReturnCells(layout: layout, ghost: ghost)
+                overlay.strokeCells = rails.map { $0.point }.filter { !returnCells.contains($0) }
+                overlay.plannedReturnCells = rails.map { $0.point }.filter { returnCells.contains($0) }
+                // 第2段c：未開区画では、計画が立つセルを床に薄く塗る
+                overlay.attachableCells = Array(ghostAttachableCells(layout: layout, ghost: ghost))
+                if !isDraggingGhost, let preview = ghostPreview(layout: layout, ghost: ghost, rails: rails).preview {
+                    overlay.ghostUnconnected = !preview.connected
+                }
+            }
         }
         overlay.liftedToolId = placement == nil ? movingToolId : nil
         // 配置直後フラッシュ（§3.2）：配置から 1 秒以内だけ対象を渡す
@@ -1690,12 +1752,20 @@ struct MapScene: View {
                 }
                 railBar(layout: layout)
             } else if let ghost = ghostStatus(layout: layout) {
+                // line-build U4：確定ボタンは総額（装置＋計画レールの新設セル）、バーの上の 1 行はプレビュー
+                let rails = ghostRails(layout: layout, ghost: ghost)
+                let shown = ghostPreview(layout: layout, ghost: ghost, rails: rails)
+                let totalYen = placementTotalYen(rails: rails)
                 if let error = ghost.error {
                     barNotice(error, isError: true)
                 } else if let message {
                     barNotice(message, isError: true)
+                } else if totalYen > store.state.cashYen {
+                    barNotice(Copy.noCash, isError: true)
+                } else if let preview = shown.preview {
+                    previewNotice(preview, stale: shown.stale)
                 }
-                placementBar(layout: layout, ghost: ghost)
+                placementBar(layout: layout, ghost: ghost, totalYen: totalYen)
             }
         }
         .frame(width: size.width, height: barBottom)
@@ -1715,9 +1785,48 @@ struct MapScene: View {
             .transition(.opacity)
     }
 
-    /// 配置バー：キャンセル（56×52）、回転（56×52）、間隔 16、確定（残り全幅、高さ 52、prominent）
-    private func placementBar(layout: FloorLayout, ghost: GhostStatus) -> some View {
-        let canConfirm = ghost.error == nil
+    /// バーの上の 1 行（line-build U4・§4.4・§4.5）：つながる時は From→To（ライン WPH・工程歩留まり、検査なら検出率）、
+    /// つながらない時はプラグ＋「未接続」。文字は増やさずアイコン＋数値だけ。ドラッグ中は直前の値を薄く出す
+    private func previewNotice(_ preview: BuildPreview, stale: Bool) -> some View {
+        let percent: (Double) -> String = { MoneyFormat.percent($0) }
+        return Group {
+            if preview.connected {
+                HStack(spacing: 12) {
+                    FromTo(from: preview.lineWPHBefore, to: preview.lineWPHAfter, systemImage: "speedometer",
+                           label: "ライン")
+                    FromTo(from: preview.yieldBefore, to: preview.yieldAfter, systemImage: "checkmark.seal.fill",
+                           format: percent)
+                    if let before = preview.detectionBefore, let after = preview.detectionAfter {
+                        FromTo(from: before, to: after, systemImage: "magnifyingglass", format: percent)
+                    }
+                }
+            } else {
+                Label("未接続", systemImage: "powerplug")
+                    .foregroundStyle(Color.orange)
+            }
+        }
+        .font(.caption.bold())
+        .lineLimit(1)
+        .minimumScaleFactor(0.7)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(.ultraThinMaterial, in: Capsule())
+        .padding(.horizontal, 12)
+        .opacity(stale ? 0.5 : 1)
+        .transition(.opacity)
+    }
+
+    /// 確定の総額：購入は装置代、倉庫・移動は 0 に、計画レールの新設セルの敷設費を足す
+    private func placementTotalYen(rails: [RailCell]) -> Double {
+        guard let target = buildTarget else { return 0 }
+        let cost = store.buildCost(target: target, rails: rails)
+        return cost.toolYen + cost.railYen
+    }
+
+    /// 配置バー：キャンセル（56×52）、回転（56×52）、自動レールの入切（44×52、line-build U4）、
+    /// 間隔 16、確定（残り全幅、高さ 52、prominent。文字は総額）
+    private func placementBar(layout: FloorLayout, ghost: GhostStatus, totalYen: Double) -> some View {
+        let canConfirm = ghost.error == nil && totalYen <= store.state.cashYen
         return HStack(spacing: 8) {
             barIconButton("xmark", label: Copy.cancel, width: 56, height: 52) {
                 cancelGhost()
@@ -1725,13 +1834,18 @@ struct MapScene: View {
             barIconButton("rotate.right", label: "回転", width: 56, height: 52) {
                 ghostRotation = (ghostRotation + 90) % 360
             }
+            // 自動レールの入切（アイコン 1 つ。入の時は塗り。切なら装置だけ置ける＝従来どおり）
+            barIconButton("point.topleft.down.to.point.bottomright.curvepath", label: "自動レール",
+                          width: 44, height: 52, isSelected: autoRailEnabled) {
+                autoRailEnabled.toggle()
+            }
             // 確定はこのボタンだけ（β1 実機FB対応）。キャンセルとは 16pt 離す
             Button {
                 confirmPlacement(layout: layout)
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "checkmark")
-                    Text(confirmTitle)
+                    Text(confirmTitle(totalYen: totalYen))
                         .monospacedDigit()
                         .lineLimit(1)
                         .minimumScaleFactor(0.7)
@@ -1753,16 +1867,16 @@ struct MapScene: View {
         .background(.ultraThinMaterial)
     }
 
-    /// 確定ボタンの文字：購入は価格、倉庫からは「置く」、移動は「移動」（ui-redesign §3.12）
-    private var confirmTitle: String {
+    /// 確定ボタンの文字（ui-redesign §3.12、line-build U4）：購入は総額（装置＋計画レール）。
+    /// 倉庫からは「置く」、移動は「移動」で、計画レールが付く時だけその敷設費（課金前に額が見える。§5.3-1）
+    private func confirmTitle(totalYen: Double) -> String {
         switch placement {
-        case .purchase(let modelId):
-            let price = Catalog.model(id: modelId).map { Engine.purchasePriceYen(state: store.state, model: $0) } ?? 0
-            return MoneyFormat.yen(price)
+        case .purchase:
+            return MoneyFormat.yen(totalYen)
         case .stored:
-            return "置く"
+            return totalYen > 0 ? MoneyFormat.yen(totalYen) : "置く"
         case nil:
-            return "移動"
+            return totalYen > 0 ? MoneyFormat.yen(totalYen) : "移動"
         }
     }
 
@@ -1922,6 +2036,18 @@ struct MapScene: View {
                 drawForSaleTag(context, coord: coord, parcelRect: rect, layout: layout,
                                affordable: decor.cashYen >= decor.parcelCostYen, cellSize: cs)
             }
+        }
+
+        // 2.5 「どこなら付くか」（line-build 第2段c）：未開区画で、ゴーストを置くと自動レールの計画が立つセルを
+        // 床の高さに薄い緑で塗る（レール・装置・ゴースト・計画レールより下）。1 パスにまとめて 1 回の fill
+        if !overlay.attachableCells.isEmpty {
+            var attachable = Path()
+            for point in overlay.attachableCells {
+                let rect = g.rect(origin: point, width: 1, depth: 1)
+                guard rect.intersects(bounds) else { continue }
+                attachable.addRect(rect)
+            }
+            context.fill(attachable, with: .color(Color(red: 0.16, green: 0.72, blue: 0.40).opacity(0.16)))
         }
 
         // 3. レール（熱色の地色 → 土台 → 芯線 → 方向シェブロン）
@@ -2220,11 +2346,12 @@ struct MapScene: View {
             }
 
             // 工程順バッジ（左下。β1 実機FB対応）：装置を選択中は全装置に、ミッション中は常に番号を出す（E6）。
+            // 建設中（配置中・レールモード中）も全装置に出す（line-build U4・§4.5：順番は案内級）。
             // 工程名は選んだ装置と拡大時だけ（E7。旧条件 cs ≥ 20 は新しい初期ズームで全装置に出てしまうため置き換えた）
             if let step = item.stepRank, let process = item.process {
                 let br = max(cs * 0.30, 6)
                 let badgeCenter = CGPoint(x: rect.minX + br + cs * 0.05, y: rect.maxY - br - cs * 0.05)
-                let showsBadge = ctx.selectedToolId != nil || ctx.isMission
+                let showsBadge = ctx.selectedToolId != nil || ctx.isMission || ctx.isBuilding
                 if showsBadge {
                     let badge = Path(ellipseIn: CGRect(x: badgeCenter.x - br, y: badgeCenter.y - br, width: br * 2, height: br * 2))
                     context.fill(badge, with: .color(accent))
@@ -2379,10 +2506,33 @@ struct MapScene: View {
             let path = Path(roundedRect: rect.insetBy(dx: 1, dy: 1), cornerRadius: cs * 0.18)
             context.fill(path, with: .color(color.opacity(0.35)))
             context.stroke(path, with: .color(color), style: StrokeStyle(lineWidth: 2, dash: [5, 3]))
+            // 配置中はゴーストにも工程順の番号（line-build U4）。装置の工程順バッジと同じ形・位置
+            if let step = overlay.ghostStepRank, let process = overlay.ghostProcess {
+                let br = max(cs * 0.30, 6)
+                let badgeCenter = CGPoint(x: rect.minX + br + cs * 0.11, y: rect.maxY - br - cs * 0.11)
+                let badge = Path(ellipseIn: CGRect(x: badgeCenter.x - br, y: badgeCenter.y - br, width: br * 2, height: br * 2))
+                context.fill(badge, with: .color(process.accent))
+                context.stroke(badge, with: .color(Color.white), lineWidth: 1.2)
+                context.draw(Text("\(step)").font(.system(size: br * 1.02, weight: .heavy)).foregroundColor(.white),
+                             at: badgeCenter)
+            }
+            // 計画レール込みでもつながらないゴーストは、装置と同じ切断プラグを左辺中央に点滅（§4.5）
+            if overlay.ghostUnconnected, now.truncatingRemainder(dividingBy: 1) < 0.6 {
+                drawUnpluggedPlug(context, at: CGPoint(x: rect.minX, y: rect.midY), size: max(cs * 0.5, 8))
+            }
         }
         for point in overlay.strokeCells {
             let rect = g.rect(origin: point, width: 1, depth: 1).insetBy(dx: 1, dy: 1)
             context.fill(Path(rect), with: .color(Color.blue.opacity(0.3)))
+        }
+        // 背骨の戻り側の計画セル（第2段c）：本線側（青 0.3・セルいっぱい）より細く・灰色寄りに・薄く
+        if !overlay.plannedReturnCells.isEmpty {
+            var returnPlan = Path()
+            let inset = max(cs * 0.22, 1)
+            for point in overlay.plannedReturnCells {
+                returnPlan.addRect(g.rect(origin: point, width: 1, depth: 1).insetBy(dx: inset, dy: inset))
+            }
+            context.fill(returnPlan, with: .color(Color(red: 0.38, green: 0.44, blue: 0.56).opacity(0.2)))
         }
         for point in overlay.blockedCells {
             let rect = g.rect(origin: point, width: 1, depth: 1).insetBy(dx: 1, dy: 1)

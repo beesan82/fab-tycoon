@@ -28,6 +28,7 @@
 		B1000000000000000000001E /* ProblemsPopover.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000000000000000000001E /* ProblemsPopover.swift */; };
 		B1000000000000000000001F /* FacilitySheets.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000000000000000000001F /* FacilitySheets.swift */; };
 		B10000000000000000000024 /* UIModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000024 /* UIModels.swift */; };
+		B1000000000000000000002F /* LinePlanner.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000000000000000000002F /* LinePlanner.swift */; };
 		B10000000000000000000025 /* MapCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000025 /* MapCard.swift */; };
 		B10000000000000000000026 /* GoalStrip.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000026 /* GoalStrip.swift */; };
 		B10000000000000000000027 /* QuickActionChips.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000027 /* QuickActionChips.swift */; };
@@ -65,6 +66,7 @@
 		A1000000000000000000001E /* ProblemsPopover.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProblemsPopover.swift; sourceTree = "<group>"; };
 		A1000000000000000000001F /* FacilitySheets.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FacilitySheets.swift; sourceTree = "<group>"; };
 		A10000000000000000000024 /* UIModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UIModels.swift; sourceTree = "<group>"; };
+		A1000000000000000000002F /* LinePlanner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LinePlanner.swift; sourceTree = "<group>"; };
 		A10000000000000000000025 /* MapCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MapCard.swift; sourceTree = "<group>"; };
 		A10000000000000000000026 /* GoalStrip.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GoalStrip.swift; sourceTree = "<group>"; };
 		A10000000000000000000027 /* QuickActionChips.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuickActionChips.swift; sourceTree = "<group>"; };
@@ -138,6 +140,7 @@
 			children = (
 				A10000000000000000000007 /* GameStore.swift */,
 				A10000000000000000000024 /* UIModels.swift */,
+				A1000000000000000000002F /* LinePlanner.swift */,
 			);
 			path = ViewModels;
 			sourceTree = "<group>";
@@ -264,6 +267,7 @@
 				B1000000000000000000001E /* ProblemsPopover.swift in Sources */,
 				B1000000000000000000001F /* FacilitySheets.swift in Sources */,
 				B10000000000000000000024 /* UIModels.swift in Sources */,
+				B1000000000000000000002F /* LinePlanner.swift in Sources */,
 				B10000000000000000000025 /* MapCard.swift in Sources */,
 				B10000000000000000000026 /* GoalStrip.swift in Sources */,
 				B10000000000000000000027 /* QuickActionChips.swift in Sources */,

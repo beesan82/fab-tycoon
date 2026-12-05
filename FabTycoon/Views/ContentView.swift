@@ -230,7 +230,8 @@ struct ContentView: View {
                          activeFacilitySheet = .library
                      },
                      onOpenBuild: { process in openBuild(process: process) },
-                     onOpenDefect: { open(.defect) })
+                     onOpenDefect: { open(.defect) },
+                     onNextProcess: { fromToolId, process in startNextProcess(from: fromToolId, process: process) })
             .transition(.move(edge: .bottom))
         } else if store.trackedLotId != nil {
             LotCard(trackedDirection: trackedLotDirection,
@@ -358,6 +359,19 @@ struct ContentView: View {
             return
         }
         store.dismissBanner()
+    }
+
+    /// ToolCard の「次工程」（line-build U5・§4.2）：既定機種（その工程で設置台数が最多、無ければ買える最安）の
+    /// 購入ゴーストを、その装置の下流の置き場の候補に出す（位置は MapScene.beginPlacement が LinePlanner で決める）。
+    /// 既定機種が決まらない（全機種ロック中）なら、今までどおりその工程で建設ドロワーを開く
+    private func startNextProcess(from fromToolId: UUID, process: ProcessType) {
+        guard let modelId = LinePlanner.defaultModelId(state: store.state, process: process) else {
+            openBuild(process: process)
+            return
+        }
+        // ドロワーの工程フィルタも次の工程に合わせておく（別の機種にしたい時にドロワーを開けば絞り込み済み）
+        store.shopProcessFilter = process
+        placement = .purchase(modelId: modelId, fromToolId: fromToolId)
     }
 
     /// 工程を絞って建設ドロワーの「購入」を開く（ToolCard・問題・クイックチップから）

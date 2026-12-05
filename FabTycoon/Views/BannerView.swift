@@ -14,6 +14,9 @@ struct BannerView: View {
 
     static let height: CGFloat = 36
     static let displaySeconds: Double = 5
+    /// 「戻す」（line-build U6）と、戻せなかった時の 1 行（ポートのロットをストッカーへ移せない時。既存の語）
+    static let undoText = "戻す"
+    static let undoFailedText = "ストッカー満杯"
 
     var body: some View {
         let look = self.look
@@ -26,6 +29,24 @@ struct BannerView: View {
                 .lineLimit(1)
                 .truncationMode(.tail)
             Spacer(minLength: 0)
+            // 配置フィードバックに「戻す」（line-build U6）：直前の確定 1 件だけ。装置は倉庫へ、計画レールは全額返金
+            if showsUndo {
+                Button {
+                    withAnimation {
+                        if !store.undoLastBuild() {
+                            store.enqueue(.info(Self.undoFailedText, isError: true))
+                        }
+                    }
+                } label: {
+                    Label(Self.undoText, systemImage: "arrow.uturn.backward")
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                        .fixedSize()
+                        .frame(minWidth: 44, minHeight: Self.height)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+            }
         }
         .padding(.horizontal, 14)
         .frame(maxWidth: .infinity, minHeight: Self.height, maxHeight: Self.height)
@@ -38,13 +59,20 @@ struct BannerView: View {
             guard isTappable else { return }
             onTap(banner)
         }
-        .accessibilityElement(children: .combine)
+        // 「戻す」がある時は中身をまとめず、ボタンを VoiceOver で個別に押せるようにする
+        .accessibilityElement(children: showsUndo ? AccessibilityChildBehavior.contain : .combine)
         .accessibilityAddTraits(isTappable ? .isButton : [])
         .task(id: banner) {
             try? await Task.sleep(for: .seconds(Self.displaySeconds))
             guard !Task.isCancelled, store.banner == banner else { return }
             withAnimation { store.dismissBanner() }
         }
+    }
+
+    /// 配置フィードバックで、直前の確定を「戻す」ことができる
+    private var showsUndo: Bool {
+        if case .placement(let feedback) = banner { return store.canUndoBuild(toolId: feedback.toolId) }
+        return false
     }
 
     private var isTappable: Bool {
