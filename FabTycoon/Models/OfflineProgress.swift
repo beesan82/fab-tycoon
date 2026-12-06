@@ -4,7 +4,9 @@ import Foundation
 // 設計書 design/redesign-1.0.md §1.8 の方式 C。
 // (1) 上限・効率は現行どおり（Engine.offlineCapSeconds / offlineEfficiency）。
 // (2) 実効ゲーム分のうち min(予算 120,000 ステップ, 実効ゲーム分) を SimCore で本シミュレーションする
-//     （価格は market.recentAvgPriceYen で固定、異常は発生しない、研究・補助金は実時間精算のまま）。
+//     （価格は market.recentAvgPriceYen で固定、研究・補助金は実時間精算のまま）。
+//     新規の異常は発生しない。発生中の異常は反映する（原因装置の欠陥倍率。activeExcursion は書き換えない）。
+//     ノード切替の予約中（排出モード）は投入せず仕掛かりを流し切り、外挿もしない（M-3、S3）。
 // (3) 残りは、シミュレート区間の後半 50%（最低 6 ゲーム時間）の実測レートで外挿し、資金・統計・学習枚数 W にのみ加える。
 //     ロット位置・装置状態はシミュレート終了時のもの（定常ならそれが正しい末状態）。外挿のロットは実在しないので
 //     Fab.sim には入れない。
@@ -126,6 +128,17 @@ enum OfflineProgress {
         // 汚染事故中なら歩留まり倍率を掛ける。開始時点の状態でオフライン区間全体に倍率が効く近似
         // （区間の途中でイベントが終わっても倍率は外さない）
         sim.eventYieldMultiplier = Engine.contaminationActive(state: state) ? Engine.eventYieldPenaltyFactor : 1
+        // M-3（S3）：tick（Engine.tick の SimCore 準備部）と同じ設定を入れる。
+        // 発生中の異常は反映する（原因装置の欠陥倍率）。新規の異常はオフライン中に発生させない（抽選はしない）
+        if let excursion = state.activeExcursion, let spec = Catalog.excursion(id: excursion.specId) {
+            sim.excursionToolId = excursion.causeToolId
+            sim.excursionDefectMultiplier = spec.defectMultiplier
+        } else {
+            sim.excursionToolId = nil
+            sim.excursionDefectMultiplier = 1
+        }
+        // ノード切替の予約中は投入を止めて仕掛かりを流し切る（排出モード）。切替の確定は復帰後の最初の tick が行う
+        sim.releasesEnabled = state.fab.nodeSwitch.pendingNodeId == nil
 
         // 3. 本シミュレーション（整数分だけ）。計測窓は後半 50%（最低 6 ゲーム時間、区間全体が上限）
         let simSteps = max(0, Int(min(Double(max(stepBudget, 0)), effectiveGameMin)))
@@ -152,11 +165,13 @@ enum OfflineProgress {
         }
         let window = Flow(from: s1, to: s2)
         if windowLen > 0 && window.completedWafers / windowLen == 0 { jammed = true }
+        // 排出モードで仕掛かりを流し切った場合、窓のスループット 0 は詰まりではない（M-3）
+        if !sim.releasesEnabled && sim.lots.isEmpty { jammed = false }
 
-        // 5. 外挿（計測窓の分あたりレート × 残りゲーム分）
+        // 5. 外挿（計測窓の分あたりレート × 残りゲーム分）。排出中は投入が止まっているので外挿しない（M-3）
         let remaining = max(0, effectiveGameMin - simMinutes)
         var extrapolated = Flow()
-        if remaining > 0 && !jammed && windowLen > 0 {
+        if remaining > 0 && !jammed && windowLen > 0 && sim.releasesEnabled {
             extrapolated = window.scaled(remaining / windowLen)
         }
         let simulated = Flow(from: s0, to: s2)
@@ -212,7 +227,8 @@ enum OfflineProgress {
         // 末状態はシミュレーション終了時のもの（外挿分のロットは実在しない）
         state.fab.placed = sim.tools
         state.fab.sim = sim.snapshot()
-        // gameHoursElapsed・market（activeEvents の残り時間を除く）・stats.playSeconds は進めない。異常も発生させない
+        // gameHoursElapsed・market（activeEvents の残り時間を除く）・stats.playSeconds は進めない。
+        // 新規の異常は発生させない（発生中の異常は反映済み。activeExcursion は書き換えない）
         Engine.evaluateMilestones(state: &state)
 
         // 7. レポート

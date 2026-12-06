@@ -10,9 +10,12 @@ enum MissionText {
         "ピンチで全体を見る",
         "装置をタップ",
         "赤い装置をタップ",
-        "建設で装置を置く",
-        "レールでつなぐ",
+        // 改善設計 §2.2.2：段 3 は律速の工程に置いて WPH を上げる、段 4 はレールを新しく敷く
+        "律速に装置を置く",
+        "レールを延ばす",
     ]
+    /// GoalCard の段 3・4 に添える案内（改善設計 §2.2.2。ゲーム画面の句点なしの規則に合わせる）
+    static let railHint = "空き地に置くとレールも引かれる"
     /// 全達成の a11y ラベル（ストリップと GoalCard で共用）
     static let allDoneLabel = "全目標達成"
 }
@@ -135,6 +138,13 @@ struct GoalCard: View {
                         .foregroundStyle(index > step ? Color.secondary : Color.primary)
                 }
                 .frame(minHeight: 32)
+            }
+            if step == 3 || step == 4 {
+                Label(MissionText.railHint, systemImage: "point.topleft.down.to.point.bottomright.curvepath")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 4)
             }
         }
     }

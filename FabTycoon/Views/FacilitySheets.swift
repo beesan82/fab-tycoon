@@ -373,29 +373,47 @@ private struct LittleLawSection: View {
     }
 }
 
-// MARK: - ようこそカード（旧セーブ初回、§5.3）
+// MARK: - ようこそカード（新規開始の導入カード／旧セーブ初回の移行告知、§5.3・改善設計 §2.2.1）
+
+enum WelcomeCardKind: String, Identifiable {
+    /// 新規開始の初回起動に出す導入カード
+    case intro
+    /// R1 より前のセーブに 1 回だけ出す、マップ中心化の移行告知
+    case mapRebuild
+
+    var id: String { rawValue }
+}
 
 struct WelcomeCardView: View {
+    var kind: WelcomeCardKind = .mapRebuild
     var onClose: () -> Void
     @ScaledMetric(relativeTo: .largeTitle) private var iconSize: CGFloat = 40
 
     var body: some View {
         VStack(spacing: 18) {
-            Image(systemName: "map.fill")
+            Image(systemName: kind == .intro ? "building.2.fill" : "map.fill")
                 .font(.system(size: iconSize))
                 .foregroundStyle(.blue)
-            Text("マップ中心になりました")
+            Text(kind == .intro ? "第1ファブへようこそ" : "マップ中心になりました")
                 .font(.title3.bold())
                 .multilineTextAlignment(.center)
-            // ui-redesign §3.17：3 行を「タップ：情報」「長押し：移動」「建設：装置を置く」に
             VStack(alignment: .leading, spacing: 12) {
-                guideRow("hand.tap.fill", "タップ：情報")
-                guideRow("arrow.up.and.down.and.arrow.left.and.right", "長押し：移動")
-                guideRow("hammer.fill", "建設：装置を置く")
+                switch kind {
+                case .intro:
+                    // 改善設計 §2.2.1【案、本人判定】：ゲーム画面の句点なしの規則（ui-redesign §1.3-1）で各行に句点を付けない
+                    guideRow("exclamationmark.triangle.fill", "赤枠の装置がラインの速さを決める")
+                    guideRow("hammer.fill", "建設で装置を置いて流れを増やす")
+                    guideRow("magnifyingglass", "異常が出たら欠陥分析で原因を探す")
+                case .mapRebuild:
+                    // ui-redesign §3.17：3 行を「タップ：情報」「長押し：移動」「建設：装置を置く」に
+                    guideRow("hand.tap.fill", "タップ：情報")
+                    guideRow("arrow.up.and.down.and.arrow.left.and.right", "長押し：移動")
+                    guideRow("hammer.fill", "建設：装置を置く")
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             Button(action: onClose) {
-                Text("見て回る")
+                Text(kind == .intro ? "始める" : "見て回る")
                     .font(.headline)
                     .frame(maxWidth: .infinity)
             }

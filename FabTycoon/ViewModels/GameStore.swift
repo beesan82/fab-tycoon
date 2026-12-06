@@ -180,15 +180,23 @@ final class GameStore: ObservableObject {
         if let saved {
             loaded = saved
             // 研究・補助金の審査は実時間で進むので、不在中に期限が来た分を先に精算する
-            Engine.settleResearchIfDue(state: &loaded, now: now)
+            let settledResearchId = Engine.settleResearchIfDue(state: &loaded, now: now)
             Engine.settleSubsidyIfDue(state: &loaded, now: now)
             let elapsed = now.timeIntervalSince(saved.lastSavedAt)
             if elapsed > Self.offlineThreshold {
                 report = Self.advanceOffline(state: &loaded, elapsedRealSeconds: elapsed)
+                // S3：不在中に完了した研究をおかえりシートに出す
+                report?.completedResearchId = settledResearchId
+            }
+            if settledResearchId != nil {
+                NotificationScheduler.cancelResearchCompletion()
             }
         } else {
             loaded = GameState.initial(now: now)
         }
+        // S2：段 3・4 の途中でアップデートした既存セーブは基準値の記録が無いので、この時点の値で取り直す
+        // （そこから改めて達成が必要。段 5 以後・段 0〜2 のセーブには触らない）
+        Engine.ensureTutorialBaselineForLoadedSave(state: &loaded)
         state = loaded
         derived = Engine.derived(state: loaded)
         offlineReport = report
@@ -197,6 +205,10 @@ final class GameStore: ObservableObject {
         hadLineBreak = Self.containsLineBreak(Engine.layoutProblems(state: loaded))
         knownMilestoneIds = Set(loaded.stats.achievedMilestones.keys)
         knownResearchIds = loaded.research.completedIds
+        // S3：起動した＝戻ってきたので放置上限の通知は消す（起動時は scenePhase の .active が来ないため、ここでも消す）。
+        // 研究が進行中なら完了通知を予約し直す
+        NotificationScheduler.cancelOfflineCap()
+        rescheduleResearchNotification()
         start()
     }
 
@@ -227,7 +239,10 @@ final class GameStore: ObservableObject {
         guard dt > 0 else { return }
         let eventsBefore = activeMarketEventIds
         Engine.tick(state: &state, dtRealSeconds: dt)
-        Engine.settleResearchIfDue(state: &state, now: now)
+        if Engine.settleResearchIfDue(state: &state, now: now) != nil {
+            // 起動中の完了は既存のバナーで伝わるので、通知は予約中・配信済みとも消す（S3）
+            NotificationScheduler.cancelResearchCompletion()
+        }
         refresh()
         evaluateR2AfterTick()
         detectMarketEventChanges(before: eventsBefore)
@@ -242,11 +257,19 @@ final class GameStore: ObservableObject {
             let now = Date()
             let gap = now.timeIntervalSince(lastTick)
             // 不在中に期限が来た研究・補助金を、オフライン進行より先に精算する
-            Engine.settleResearchIfDue(state: &state, now: now)
+            let settledResearchId = Engine.settleResearchIfDue(state: &state, now: now)
             Engine.settleSubsidyIfDue(state: &state, now: now)
+            // S3：戻ってきたので放置上限の通知は消す。研究の精算があれば完了通知も消す
+            NotificationScheduler.cancelOfflineCap()
+            if settledResearchId != nil {
+                NotificationScheduler.cancelResearchCompletion()
+            }
             let eventsBefore = activeMarketEventIds
             if gap > Self.offlineThreshold {
-                offlineReport = Self.advanceOffline(state: &state, elapsedRealSeconds: gap)
+                var report = Self.advanceOffline(state: &state, elapsedRealSeconds: gap)
+                // S3：不在中に完了した研究をおかえりシートに出す
+                report.completedResearchId = settledResearchId
+                offlineReport = report
             } else if gap > 0 {
                 // 短い中断は通常速度でそのまま追いつく
                 Engine.tick(state: &state, dtRealSeconds: gap)
@@ -259,6 +282,10 @@ final class GameStore: ObservableObject {
         case .background:
             stop()
             save()
+            // S3：ラインが動いている時だけ、放置上限に達する時刻で通知を予約する
+            if NotificationScheduler.isEnabled && derived.lineWPH > 0 {
+                NotificationScheduler.scheduleOfflineCap(at: Date().addingTimeInterval(Engine.offlineCapSeconds(state: state)))
+            }
         case .inactive:
             break
         @unknown default:
@@ -471,18 +498,23 @@ final class GameStore: ObservableObject {
         }
     }
 
-    /// オフライン進行（§1.8 のハイブリッド方式）。結果を OfflineReportSheet 用の OfflineReport に詰め替える
+    /// オフライン進行（§1.8 のハイブリッド方式）。詰め替えは Engine.offlineProgress の 1 か所にまとめた（S3）
     private static func advanceOffline(state: inout GameState, elapsedRealSeconds: Double) -> OfflineReport {
-        // OfflineProgress は fab.sim をそのまま使うので、先に配置と整合させておく
-        state.fab.sim = Engine.reconciledSnapshot(state: &state)
-        let report = OfflineProgress.advance(state: &state, elapsedRealSeconds: elapsedRealSeconds)
-        return OfflineReport(
-            elapsedSeconds: report.elapsedRealSeconds,
-            effectiveSeconds: report.effectiveRealSeconds,
-            producedWafers: report.releasedWafers,
-            goodChips: report.goodChips,
-            revenueYen: report.netYen
-        )
+        Engine.offlineProgress(state: &state, elapsedRealSeconds: elapsedRealSeconds)
+    }
+
+    // MARK: ローカル通知（S3、design §2.3.1）
+
+    /// 進行中の研究の完了通知を予約し直す（設定で通知がオンの時だけ）。研究は実時間で進むので、
+    /// 開始時刻＋所要時間がそのまま完了時刻。進行中が無ければ何もしない（取り消しは精算・新規開始で行う）
+    func rescheduleResearchNotification() {
+        guard NotificationScheduler.isEnabled,
+              let id = state.research.inProgressId,
+              let spec = Catalog.research(id: id),
+              let startedAt = state.research.inProgressStartedAt
+        else { return }
+        NotificationScheduler.scheduleResearchCompletion(name: spec.name,
+                                                         at: startedAt.addingTimeInterval(spec.durationSeconds))
     }
 
     // MARK: ライン状態
@@ -983,6 +1015,9 @@ final class GameStore: ObservableObject {
     func startResearch(_ researchId: String) -> Bool {
         let ok = Engine.startResearch(state: &state, researchId: researchId, now: Date())
         refresh()
+        if ok {
+            rescheduleResearchNotification()
+        }
         return ok
     }
 
@@ -1022,10 +1057,14 @@ final class GameStore: ObservableObject {
     }
 
     /// ガイド付きミッションを UI イベントで 1 段進める（段 0〜2：眺める／タップ／律速を見つける）。
-    /// 段 3・4（増やす／つなぐ）は状態判定で evaluateR2AfterTick が自動で進めるので、ここでは進めない
+    /// 段 3・4（律速に装置を置く／レールを延ばす）は状態判定で evaluateR2AfterTick が自動で進めるので、ここでは進めない。
+    /// 段 2 → 3 に進めた直後に、段 3・4 の基準値（ライン WPH・設備投資額・敷設セル数）を記録する
     func advanceTutorial() {
         guard (0...2).contains(state.stats.tutorialStep) else { return }
         state.stats.tutorialStep += 1
+        if state.stats.tutorialStep == 3 {
+            Engine.recordTutorialBaseline(state: &state)
+        }
     }
 
     // MARK: 旧セーブ告知・新規開始
@@ -1041,13 +1080,28 @@ final class GameStore: ObservableObject {
         save()
     }
 
-    /// 旧セーブを読み込み、マップ中心化のようこそカードをまだ閉じていない
+    /// R1（マップ中心化）より前のセーブを読み込み、マップ中心化の移行告知をまだ閉じていない。
+    /// 新旧はセーブに didShowMapRebuildNotice キーがあるかで分ける（GameState.init(from:)）。
+    /// loadedOriginalVersion は新規プレイヤーの 2 回目の起動でも入るので、この判定には使わない
     var shouldShowWelcomeCard: Bool {
-        loadedOriginalVersion != nil && !state.didShowMapRebuildNotice
+        state.needsMapRebuildNotice && !state.didShowMapRebuildNotice
     }
 
+    /// 移行告知を閉じる。立てるのは移行告知のフラグだけ（導入カードのフラグには触らない）
     func dismissWelcomeCard() {
         state.didShowMapRebuildNotice = true
+        state.needsMapRebuildNotice = false
+        save()
+    }
+
+    /// 新規開始の導入カードをまだ閉じていない（キーの無い既存セーブは didShowIntroCard が true で出ない）
+    var shouldShowIntroCard: Bool {
+        !state.didShowIntroCard
+    }
+
+    /// 導入カードを閉じる。立てるのは導入カードのフラグだけ
+    func dismissIntroCard() {
+        state.didShowIntroCard = true
         save()
     }
 
@@ -1058,6 +1112,8 @@ final class GameStore: ObservableObject {
         refresh()
         offlineReport = nil
         loadedOriginalVersion = nil
+        // S3：前のゲームの研究完了・放置上限の通知は全部消す
+        NotificationScheduler.cancelAll()
         // R2 の実行時状態も戻す。古い追跡・ノート・寸断状態が残ると誤った「ライン成立」トースト等が出るため
         trackedLotId = nil
         activeCard = nil

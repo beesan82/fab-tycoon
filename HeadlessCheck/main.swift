@@ -406,9 +406,20 @@ func completeResearch(_ s: inout GameState, _ researchId: String, startAt start:
 
 print("== 0.4.0. 研究カタログ ==")
 let unlockCount = Catalog.research.filter { if case .unlock = $0.effect { return true } else { return false } }.count
-check(Catalog.research.count == 10, "研究は10項目")
-check(Catalog.research.count - unlockCount == 7, "効果系の研究は7項目")
-check(unlockCount == 3, "解放系の研究は3項目")
+// S1（K-1）：7nm 世代の研究 7 件の追加に合わせて 10・7・3 → 17・12・5。費用・所要時間の合計は設計 §2.1.4 の総量表
+// S3（K-1）：オフライン研究 4 件の追加に合わせて 17・12・5 → 21・16・5。費用・所要時間の合計は設計 §2.3.3 の表
+// （1,143億円・55,980秒 → 1,653億円・84,780秒）
+check(Catalog.research.count == 21, "研究は21項目")
+check(Catalog.research.count - unlockCount == 16, "効果系の研究は16項目")
+check(unlockCount == 5, "解放系の研究は5項目")
+let researchCostTotal = Catalog.research.reduce(0.0) { $0 + $1.costYen }
+let researchDurationTotal = Catalog.research.reduce(0.0) { $0 + $1.durationSeconds }
+print("  研究の費用合計: \(num(researchCostTotal, 0))円  所要時間合計: \(num(researchDurationTotal, 0))秒")
+check(researchCostTotal == 165_300_000_000, "S3: 研究の費用合計は 1,653億円")
+check(researchDurationTotal == 84_780, "S3: 研究の所要時間合計は 84,780秒")
+check(Set(Catalog.research.map { $0.id }).count == Catalog.research.count, "S1: 研究の id に重複がない")
+check(Catalog.research.allSatisfy { spec in spec.prerequisiteId.map { Catalog.research(id: $0) != nil } ?? true },
+      "S1: すべての研究の前提がカタログにある")
 
 print("== 0.4.0. 研究の開始 ==")
 var researchState = GameState.initial()
@@ -496,7 +507,8 @@ if case .locked? = Engine.buyBlockReason(state: unlockState, modelId: "L2") {
 check(Engine.isResearchUnlocked(state: unlockState, key: "L2"), "解放キー L2 が有効")
 let l3Reasons = Engine.lockReasons(model: modelL3, state: unlockState)
 print("  L3: \(l3Reasons.joined(separator: " / "))")
-check(l3Reasons.contains { $0.contains("準備中") }, "研究未実装の L3 は「準備中」のまま")
+// S1（K-2）：L3 に解放研究 unlock_euv が付いたため、「準備中」から研究の理由に置き換え
+check(l3Reasons.contains { $0.contains("研究「EUV露光」が必要") }, "研究前の L3 は「研究「EUV露光」が必要」と案内される")
 
 print("== 0.4.0. 補助金の実時間化 ==")
 var realtimeSubsidy = GameState.initial()
@@ -1172,12 +1184,17 @@ print("P2 定常（レール搬送）: ストッカー最大 \(p2MaxStocker) / �
 // 伸びる分、定常は 7.4 台に移る（運転点 59 での実測。WIP 45 に固定すると 6.73 で、−10% を割り込む。
 // 詳細は design/template-serpentine-log.md）
 // 追記：トラックLINE（一直線型・運転点 53）でも長期ラン（200,000 step）で凍結せず帯内だった（定常 7.688 WPH）。詳細は design/template-straight-log.md
-check(p2Throughput >= 7.917 * 0.90 && p2Throughput <= 7.917 * 1.03,
-      "P2: テンプレートの定常スループット \(String(format: "%.3f", p2Throughput)) WPH（リング実測 7.917 の −10%〜+3%。実レール搬送では律速・成膜の稼働率が上限、付録 C.5 参照）")
-check(p2ReleaseRate >= 7.917 * 0.90 && p2ReleaseRate <= 7.917 * 1.03,
-      "P2: 学習 W の加算 \(String(format: "%.3f", p2ReleaseRate)) 枚/時（リング実測 7.917 の −10%〜+3%。実レール搬送では律速・成膜の稼働率が上限、付録 C.5 参照）")
-check(p2WindowLots > 0 && abs(p2MeanDetection - 0.7783) <= 0.005,
-      "P2: 定常検出率 \(String(format: "%.4f", p2MeanDetection))（77.83% ±0.5pt、完了 \(p2WindowLots) ロット）")
+// 追記（2026-12-06、デッドロック修正トラック 案B、design/deadlock-fix-plan-2026-12-06.md §6・§7）：レール搬送をフロー型に
+// 差し替えたため帯を付け替えた。スループットと投入は 8.500 の −3%〜+1%：フロー型では先頭詰まりが消えて律速（成膜）の
+// 稼働率がほぼ 100% になり、定常は成膜 D1×2 の容量上限 8.50 WPH に着地する（実測 8.500）。旧基準 7.917 はブロッキング
+// 搬送の実測だった。検出率は中心を 0.7783 → 0.7738 に移し幅 ±0.005 は維持：スループット上昇で検査 Q1 の稼働率が上がり、
+// 定常検出率の着地点が下がった（実測 0.7738、408 ロット平均）。
+check(p2Throughput >= 8.500 * 0.97 && p2Throughput <= 8.500 * 1.01,
+      "P2: テンプレートの定常スループット \(String(format: "%.3f", p2Throughput)) WPH（成膜の容量上限 8.500 の −3%〜+1%。フロー型搬送では律速・成膜がほぼ常時稼働）")
+check(p2ReleaseRate >= 8.500 * 0.97 && p2ReleaseRate <= 8.500 * 1.01,
+      "P2: 学習 W の加算 \(String(format: "%.3f", p2ReleaseRate)) 枚/時（成膜の容量上限 8.500 の −3%〜+1%。フロー型搬送では律速・成膜がほぼ常時稼働）")
+check(p2WindowLots > 0 && abs(p2MeanDetection - 0.7738) <= 0.005,
+      "P2: 定常検出率 \(String(format: "%.4f", p2MeanDetection))（77.38% ±0.5pt、完了 \(p2WindowLots) ロット）")
 check(p2MaxLots <= 200, "P2: 計測中の WIP は常に 200 ロット以下（最大 \(p2MaxLots)）")
 check(!p2EverDeadlocked, "P2: テンプレート定常運転（2100 ゲーム時間）を通してデッドロックなし")
 
@@ -1306,8 +1323,11 @@ check(abs(p3Long30kReport.extrapolatedGameMinutes - 99_600) <= 1, "P3: 予算 30
 // 設計エンベロープ内の別パターン：テンプレートに D1 を 1 台追加した 12 台構成で、WIP 上限 45 で 300 ゲーム時間回した定常 state。
 // 追加の D1 は戻りレーン東柱（x=15）に接する空き地 (13,12) に明示配置する（starter16 の貪欲配置に任せると (0,0) に置かれて
 // レール未接続になり、実質不参加の台になってしまうため。一直線型では (1,4) はテンプレートの D1 が占有している）
-// 西柱に接する (1,12) や底辺に接する (5,13) では成膜のキューが戻り交通を塞いで長期ランが凍結する（実測：(1,12) は復元直後に
-// デッドロック、(5,13) は 15,323 step で凍結）。東柱側の (13,12) は凍結せず、純収入・外挿差（実測 −0.492%）とも条件を満たす
+// 旧方式（ブロッキング搬送）では、西柱に接する (1,12) や底辺に接する (5,13) に置くと成膜のキューが戻り交通を塞いで長期ランが
+// 凍結した（旧方式での実測：(1,12) は復元直後にデッドロック、(5,13) は 15,323 step で凍結）。東柱側の (13,12) は凍結せず、
+// 純収入・外挿差（実測 −0.492%）とも条件を満たしたため、ここでは (13,12) を使っている。
+// 2026-12-06 のフロー型搬送（デッドロック修正トラック 案B）では、(1,12)・(5,13)・(13,12) の 3 通りとも凍結しないことを
+// 末尾の DL-1(c) で確かめている
 var p3AltInitial = GameState.initial()
 let p3AltExtraD1 = EquipmentInstance(modelId: "D1", level: 1, purchasedAt: t0)
 p3AltInitial.fab.equipment.append(p3AltExtraD1)
@@ -1516,14 +1536,17 @@ let p4MeanDetection = p4WindowLots > 0
 let p4LearnDelta = (p4State.learningWafers["n28"] ?? 0) - p4LearnBefore
 // 設計書 付録 C.7 に転記する実測値（判定より先に出力する）
 print("P4 定常（tick 駆動）: スループット \(num(p4Throughput, 3)) WPH / 投入 \(num(p4ReleaseRate, 3)) 枚/時 / 検出率 \(num(p4MeanDetection, 4)) / 完了 \(p4WindowLots) ロット")
-check(p4Throughput >= 7.917 * 0.90 && p4Throughput <= 7.917 * 1.03,
-      "P4: tick 駆動の定常スループット \(num(p4Throughput, 3)) WPH（P2 と同じ帯 リング実測 7.917 の −10%〜+3%）")
-check(p4WindowLots > 0 && abs(p4MeanDetection - 0.7783) <= 0.005,
-      "P4: tick 駆動の平均検出率 \(num(p4MeanDetection, 4))（0.7783 ±0.005、完了 \(p4WindowLots) ロット）")
+// 2026-12-06、デッドロック修正トラック 案B（フロー型搬送）、design/deadlock-fix-plan-2026-12-06.md §6・§7：
+// P2 と同じ実測（スループット・投入 8.500、検出率 0.7738、408 ロット）に帯を付け替えた。スループットと投入は
+// 旧基準のリング実測 7.917 の −10%〜+3% → 成膜の容量上限 8.500 の −3%〜+1%、検出率は中心 0.7783 → 0.7738（幅 ±0.005 は維持）。
+check(p4Throughput >= 8.500 * 0.97 && p4Throughput <= 8.500 * 1.01,
+      "P4: tick 駆動の定常スループット \(num(p4Throughput, 3)) WPH（P2 と同じ帯 成膜の容量上限 8.500 の −3%〜+1%。フロー型搬送では律速・成膜がほぼ常時稼働）")
+check(p4WindowLots > 0 && abs(p4MeanDetection - 0.7738) <= 0.005,
+      "P4: tick 駆動の平均検出率 \(num(p4MeanDetection, 4))（0.7738 ±0.005、P2 と同じ実測、完了 \(p4WindowLots) ロット）")
 check(p4ReleasedDelta > 0 && p4LearnDelta == p4ReleasedDelta,
       "P4: learningWafers[n28] の増分 \(num(p4LearnDelta, 0)) が sim の投入増分 \(num(p4ReleasedDelta, 0)) と一致")
-check(p4ReleaseRate >= 7.917 * 0.90 && p4ReleaseRate <= 7.917 * 1.03,
-      "P4: tick 駆動の投入レート \(num(p4ReleaseRate, 3)) 枚/時（リング実測 7.917 の −10%〜+3%）")
+check(p4ReleaseRate >= 8.500 * 0.97 && p4ReleaseRate <= 8.500 * 1.01,
+      "P4: tick 駆動の投入レート \(num(p4ReleaseRate, 3)) 枚/時（P2 と同じ帯 成膜の容量上限 8.500 の −3%〜+1%。フロー型搬送では律速・成膜がほぼ常時稼働）")
 let p4Derived = Engine.derived(state: p4State)
 print("P4 derived 実測: スループット \(num(p4Derived.measuredThroughputWPH, 3)) WPH / 検出率 \(num(p4Derived.measuredDetectionRate, 4)) / 収入/分 \(num(p4Derived.measuredIncomePerMinuteYen, 0)) 円")
 // P6先行分で帯を +3% → +15% に広げた：throughputEMA は時定数 1,440 分の端点推定で、
@@ -2360,8 +2383,26 @@ for step in 0...2 {
     check(!Engine.tutorialStepSatisfied(state: r2Initial, step: step), "R2: 段 \(step) は初期状態で false（UI イベントで進む）")
 }
 check(!Engine.tutorialStepSatisfied(state: r2Initial, step: 3), "R2: 段 3 は初期状態（totalInvestedYen 0）で false")
-check(Engine.tutorialStepSatisfied(state: r2Bought, step: 3), "R2: 段 3 は buyAndPlace 後に true")
-check(Engine.tutorialStepSatisfied(state: r2Initial, step: 4), "R2: 段 4 は初期状態（ライン成立）で true")
+// K-4（improvement-log のコーディネーター判断）：段 3 は「律速の購入で真・律速でない購入で偽」の 2 本に分ける。
+// 基準値は GameStore.advanceTutorial が段 2 → 3 で記録する。GameStore は HeadlessCheck で動かせないので Engine の同じ関数で記録する
+var r2TutBase = r2Initial
+Engine.recordTutorialBaseline(state: &r2TutBase)
+guard let r2BottleneckModel = Catalog.equipment
+    .filter({ $0.process == r2BottleneckProcess && Engine.buyBlockReason(state: r2TutBase, modelId: $0.id) == nil })
+    .min(by: { ($0.priceYen, $0.id) < ($1.priceYen, $1.id) })
+else { fail("R2: 律速工程で購入可能なモデルが無い") }
+var r2TutBottleneck = r2TutBase
+check(Engine.buy(state: &r2TutBottleneck, modelId: r2BottleneckModel.id, now: t0)
+        && r2TutBottleneck.fab.storedEquipment.isEmpty,
+      "R2: 律速工程の \(r2BottleneckModel.id) を購入し、自動配置される")
+print("  段 3：基準 WPH \(num(Engine.derived(state: r2TutBase).lineWPH)) → 律速の購入後 \(num(Engine.derived(state: r2TutBottleneck).lineWPH))")
+check(Engine.tutorialStepSatisfied(state: r2TutBottleneck, step: 3), "R2: 段 3 は律速工程の購入（WPH 上昇）で true")
+var r2TutOther = r2TutBase
+check(Engine.buyAndPlace(state: &r2TutOther, modelId: r2OtherModel.id, origin: r2BuyOrigin, rotation: r2BuyRotation, now: t0),
+      "R2: 基準記録後に律速以外の \(r2OtherModel.id) を buyAndPlace できる")
+check(!Engine.tutorialStepSatisfied(state: r2TutOther, step: 3), "R2: 段 3 は律速でない工程の購入（WPH が上がらない）では false")
+// K-3：旧期待値（初期状態で true）はレビュー指摘の不具合そのものだったため、偽に改める
+check(!Engine.tutorialStepSatisfied(state: r2Initial, step: 4), "R2: 段 4 は初期状態（新しいレールなし）で false")
 
 // R2. 図鑑の新解放条件
 print("== R2. 図鑑の解放（現場ノート既読） ==")
@@ -2746,5 +2787,961 @@ check(p6Tick.stats.plGrossYen > 0, "P6: tick で実際に売上が立ってい�
 
 // 13. 乱数源を既定へ戻す
 Engine.eventRandomUnit = { Double.random(in: 0..<1) }
+
+// S1. コンテンツの天井拡張（設計 §2.1.7）。7nm・EUV の解放、研究 7 件、未来モデルの理由表示
+print("== S1. 稼働ノードと追加研究 ==")
+check(Catalog.isPlayable(nodeId: "n7"), "S1: 7nm はプレイ可能")
+check(!Catalog.isPlayable(nodeId: "n5"), "S1: 5nm はまだプレイできない")
+let s1N5Reason = Engine.nodeSwitchBlockReason(state: GameState.initial(), toNodeId: "n5")
+print("  5nm: \(s1N5Reason ?? "-")")
+check(s1N5Reason == "5nmは次のアップデートで解放されます", "S1: 5nm の移行理由は「5nmは次のアップデートで解放されます」")
+/// 設計 §2.1.4 の表：id・費用・所要時間・前提・効果
+let s1ResearchTable: [(id: String, cost: Double, duration: Double, prerequisite: String, effect: ResearchEffect)] = [
+    ("unlock_7nm", 15_000_000_000, 7_200, "unlock_14nm", .unlock("node7")),
+    ("unlock_euv", 25_000_000_000, 10_800, "unlock_7nm", .unlock("L3")),
+    ("throughput_3", 8_000_000_000, 3_600, "throughput_2", .throughput(multiplier: 1.10)),
+    ("uptime_2", 5_000_000_000, 2_400, "uptime_1", .uptime(addition: 0.02)),
+    ("ramp_up_1", 6_000_000_000, 2_700, "throughput_2", .learnWafers(multiplier: 0.8)),
+    ("spc", 10_000_000_000, 5_400, "cleaning", .yieldDefect(multiplier: 0.95)),
+    ("defect_map", 30_000_000_000, 10_800, "spc", .yieldDefect(multiplier: 0.93)),
+]
+for row in s1ResearchTable {
+    guard let spec = Catalog.research(id: row.id) else { fail("S1: 研究 \(row.id) がカタログに無い") }
+    check(spec.costYen == row.cost && spec.durationSeconds == row.duration
+            && spec.prerequisiteId == row.prerequisite && spec.effect == row.effect,
+          "S1: 研究 \(row.id) の費用・所要時間・前提・効果が設計 §2.1.4 の値")
+}
+check(Catalog.model(id: "L3")?.unlockResearchId == "unlock_euv", "S1: L3 の解放研究は unlock_euv")
+
+print("== S1. 7nm への到達 ==")
+var s1State = GameState.initial()
+s1State.cashYen = 1_000_000_000_000
+let s1ImmersionDone = completeResearch(&s1State, "unlock_immersion", startAt: t0)
+let s1Node14Done = completeResearch(&s1State, "unlock_14nm", startAt: s1ImmersionDone)
+check(Engine.switchNode(state: &s1State, toNodeId: "n14"), "S1: 14nm へ移行できた")
+check(Engine.buy(state: &s1State, modelId: "L2", now: s1Node14Done), "S1: 14nm で L2 を購入できた")
+s1State.learningWafers["n14"] = 100_000
+let s1Income14 = Engine.derived(state: s1State).incomePerMinuteYen
+check(s1Income14 > 0, "S1: 14nm のラインで収入が出ている")
+check(!Set(Engine.eligibleMarketEvents(state: s1State).map { $0.id }).contains("ev.ai_boom"),
+      "S1: 14nm では AIブームは発生しない")
+let s1GateReason = Engine.nodeSwitchBlockReason(state: s1State, toNodeId: "n7")
+print("  7nm（研究前）: \(s1GateReason ?? "-")")
+check(!Engine.canSwitchNode(state: s1State, toNodeId: "n7"), "S1: 研究前は 7nm へ移行できない")
+check(s1GateReason == "研究「7nmプロセス」が必要です", "S1: 研究前の理由は「研究「7nmプロセス」が必要です」")
+let s1Node7Done = completeResearch(&s1State, "unlock_7nm", startAt: s1Node14Done)
+check(Engine.isNodeUnlocked(state: s1State, nodeId: "n7"), "S1: unlock_7nm 完了で 7nm が解放される")
+check(Engine.canSwitchNode(state: s1State, toNodeId: "n7"), "S1: unlock_7nm 完了後は 7nm へ移行できる")
+guard let s1ModelL3 = Catalog.model(id: "L3") else { fail("S1: L3 がカタログに無い") }
+// EUV 研究を 14nm 稼働中に終えた場合（別の写し）：L3 は「7nm で稼働」と案内される
+var s1EuvAt14 = s1State
+completeResearch(&s1EuvAt14, "unlock_euv", startAt: s1Node7Done)
+let s1L3At14 = Engine.lockReasons(model: s1ModelL3, state: s1EuvAt14)
+print("  L3（EUV研究後・14nm）: \(s1L3At14.joined(separator: " / "))")
+check(s1L3At14 == ["7nm で稼働"], "S1: EUV 研究後・14nm 稼働中の L3 は「7nm で稼働」だけ")
+
+check(Engine.switchNode(state: &s1State, toNodeId: "n7"), "S1: 7nm へ移行できた")
+check(s1State.fab.currentNodeId == "n7", "S1: 現在のノードが n7")
+let s1Stopped = Engine.stoppedProcesses(state: s1State, atNode: "n7")
+print("  7nm で止まる工程: \(s1Stopped.map { $0.rawValue }.joined(separator: ", "))")
+// 7nm で動かない装置（L1・D1・E1・Q1・P1）を倉庫へ外して場所を空ける
+let s1StandbyIds = s1State.fab.placed.filter { Engine.isStandby($0, state: s1State) }.map { $0.id }
+for id in s1StandbyIds {
+    check(Engine.detachEquipment(state: &s1State, instanceId: id), "S1: 7nm で待機中の装置を倉庫へ外せる")
+}
+let s1EbDone = completeResearch(&s1State, "unlock_eb", startAt: s1Node7Done)
+/// 購入して、倉庫ではなくフロアに置かれたことを確かめる
+func s1BuyPlaced(_ s: inout GameState, _ modelId: String) {
+    let placedBefore = s.fab.placed.filter { $0.modelId == modelId }.count
+    check(Engine.buy(state: &s, modelId: modelId, now: s1EbDone), "S1: 7nm で \(modelId) を購入できた")
+    check(s.fab.placed.filter { $0.modelId == modelId }.count == placedBefore + 1, "S1: \(modelId) がフロアに配置された")
+}
+for modelId in ["D2", "E2", "Q2", "P2"] {
+    s1BuyPlaced(&s1State, modelId)
+}
+check(Engine.stoppedProcesses(state: s1State, atNode: "n7").isEmpty, "S1: 7nm で全工程に稼働装置がある（DUV のみ）")
+let s1DuvDerived = Engine.derived(state: s1State)
+check(s1DuvDerived.lithoPasses == 70, "S1: DUV（L2）だけの 7nm の露光パスは 70")
+check(RouteBuilder.routeSteps(node: Engine.currentNode(state: s1State),
+                              lithoClass: Engine.topLithoClass(state: s1State)).count == 279,
+      "S1: DUV だけの 7nm のルートは 279 ステップ")
+let s1IncomeRatio0 = s1DuvDerived.incomePerMinuteYen / s1Income14
+print("  7nm（DUV・移行直後）: ラインWPH \(num(s1DuvDerived.lineWPH, 3))  収入比（7nm/14nm）\(num(s1IncomeRatio0, 3))")
+check(s1DuvDerived.lineWPH > 0, "S1: DUV だけでも 7nm のラインが流れる")
+check(!Engine.canSelectProduct(state: s1State, productId: "highperf"), "S1: L3 が無い 7nm では高性能チップを選べない")
+
+print("== S1. EUV の導入 ==")
+let s1L3Before = Engine.lockReasons(model: s1ModelL3, state: s1State)
+print("  L3（EUV研究前・7nm）: \(s1L3Before.joined(separator: " / "))")
+check(s1L3Before.count == 1 && s1L3Before.contains { $0.contains("研究「EUV露光」が必要") },
+      "S1: 7nm 稼働中・研究前の L3 の理由は「研究「EUV露光」が必要」だけ")
+check(!Engine.canBuy(state: s1State, modelId: "L3"), "S1: 研究前は L3 を購入できない")
+completeResearch(&s1State, "unlock_euv", startAt: s1EbDone)
+check(Engine.lockReasons(model: s1ModelL3, state: s1State).isEmpty, "S1: EUV 研究後・7nm 稼働中の L3 は理由なし")
+check(Engine.canBuy(state: s1State, modelId: "L3"), "S1: EUV 研究後・7nm では L3 を購入できる")
+s1BuyPlaced(&s1State, "L3")
+check(Engine.topLithoClass(state: s1State) == .euv, "S1: L3 導入で最上位の露光が EUV になる")
+let s1EuvDerived = Engine.derived(state: s1State)
+check(s1EuvDerived.lithoPasses == 35, "S1: EUV 込みの 7nm の露光パスは 35")
+check(RouteBuilder.routeSteps(node: Engine.currentNode(state: s1State),
+                              lithoClass: Engine.topLithoClass(state: s1State)).count == 244,
+      "S1: EUV 込みの 7nm のルートは 244 ステップ")
+print("  7nm（EUV）: ラインWPH \(num(s1EuvDerived.lineWPH, 3))  収入比（7nm/14nm）\(num(s1EuvDerived.incomePerMinuteYen / s1Income14, 3))")
+var s1Learned = s1State
+s1Learned.learningWafers["n7"] = 2_000
+print("  7nm（EUV・学習2,000枚）: 収入比（7nm/14nm）\(num(Engine.derived(state: s1Learned).incomePerMinuteYen / s1Income14, 3))")
+
+print("== S1. 高性能チップと AIブーム ==")
+check(Engine.activeCount(state: s1State, modelIds: ["L3", "L4"]) >= 1
+        && Engine.activeCount(state: s1State, modelIds: ["Q2", "Q3"]) >= 1,
+      "S1: 7nm で L3 と Q2 が稼働している")
+check(Engine.canSelectProduct(state: s1State, productId: "highperf"), "S1: 7nm で L3＋Q2 なら高性能チップを選べる")
+check(Engine.switchProduct(state: &s1State, productId: "highperf"), "S1: 高性能チップへ切り替えられた")
+let s1EligibleN7 = Set(Engine.eligibleMarketEvents(state: s1State).map { $0.id })
+check(s1EligibleN7.contains("ev.ai_boom") && !s1EligibleN7.contains("ev.smartphone"),
+      "S1: 実際に 7nm へ移行すると AIブームが抽選対象に入り、スマホ新機種は入らない")
+var s1Back14 = s1State
+check(Engine.switchNode(state: &s1Back14, toNodeId: "n14"), "S1: 7nm から 14nm へ戻せる")
+check(!Set(Engine.eligibleMarketEvents(state: s1Back14).map { $0.id }).contains("ev.ai_boom"),
+      "S1: 14nm へ戻すと AIブームは抽選対象から外れる")
+
+print("== S1. 次のアップデートの装置 ==")
+let s1FutureIds = Set(Catalog.equipment.filter { Catalog.isFutureModel($0) }.map { $0.id })
+print("  未来モデル: \(s1FutureIds.sorted().joined(separator: ", "))")
+check(s1FutureIds == ["L4", "D3", "E3", "Q3", "P3"], "S1: 未来モデルは L4・D3・E3・Q3・P3 の 5 機種だけ")
+check(Catalog.equipment.count - s1FutureIds.count == 15, "S1: 使える装置は 15 機種")
+for s1LockState in [GameState.initial(), s1State] {
+    for model in Catalog.equipment where s1FutureIds.contains(model.id) {
+        check(Engine.lockReasons(model: model, state: s1LockState) == ["次のアップデートで追加"],
+              "S1: \(model.id)（\(s1LockState.fab.currentNodeId)）の理由は「次のアップデートで追加」の 1 行")
+    }
+}
+check(Catalog.equipment.allSatisfy { model in
+          !Engine.lockReasons(model: model, state: GameState.initial()).contains { $0.contains("準備中") }
+      }, "S1: 「準備中」の理由が出る装置は無い")
+
+print("== S1. v4 セーブ互換 ==")
+check(r1FixtureState.research.completedIds.isEmpty, "S1: fixture-v4 の completedIds は空")
+check(r1FixtureState.fab.currentNodeId == "n28", "S1: fixture-v4 の現ノードは n28")
+check(Engine.nodeSwitchBlockReason(state: r1FixtureState, toNodeId: "n7") == "研究「7nmプロセス」が必要です",
+      "S1: fixture-v4 から 7nm への移行理由は「研究「7nmプロセス」が必要です」")
+
+// MARK: - S2: 新規プレイヤー導入（design/improvement-plan-2026-12-06.md §2.2）
+
+/// GameStore.shouldShowIntroCard／shouldShowWelcomeCard と同じ式（GameStore は SwiftUI を読むので HeadlessCheck で動かせない）
+func s2Cards(_ s: GameState) -> (intro: Bool, mapRebuild: Bool) {
+    (intro: !s.didShowIntroCard, mapRebuild: s.needsMapRebuildNotice && !s.didShowMapRebuildNotice)
+}
+/// GameStore.dismissIntroCard／dismissWelcomeCard と同じ書き換え
+func s2DismissIntro(_ s: inout GameState) { s.didShowIntroCard = true }
+func s2DismissMapRebuild(_ s: inout GameState) {
+    s.didShowMapRebuildNotice = true
+    s.needsMapRebuildNotice = false
+}
+let s2Encoder = JSONEncoder()
+s2Encoder.dateEncodingStrategy = .iso8601
+let s2Decoder = JSONDecoder()
+s2Decoder.dateDecodingStrategy = .iso8601
+/// encode → （指定キーを JSON から外して）→ decode。セーブの往復と、古い版のセーブの再現に使う
+func s2RoundTrip(_ s: GameState, removingKeys keys: [String] = []) -> GameState {
+    do {
+        let data = try s2Encoder.encode(s)
+        // キーを外さない時は JSONSerialization を通さない（Double の桁を変えないため）
+        if keys.isEmpty { return try s2Decoder.decode(GameState.self, from: data) }
+        guard var object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            fail("S2: GameState の JSON がオブジェクトでない")
+        }
+        for key in keys { object.removeValue(forKey: key) }
+        return try s2Decoder.decode(GameState.self, from: JSONSerialization.data(withJSONObject: object))
+    } catch {
+        fail("S2: GameState の往復で例外 \(error)")
+    }
+}
+
+print("== S2. ようこそカードの出し分け（セーブ移行 4 通り） ==")
+// (1) 新規開始
+let s2New = GameState.initial(now: t0)
+check(!s2New.needsMapRebuildNotice && !s2New.didShowIntroCard, "S2: GameState.initial() は needsMapRebuildNotice・didShowIntroCard とも false")
+check(s2Cards(s2New) == (intro: true, mapRebuild: false), "S2: 新規の初回起動は導入カードだけが出る")
+let s2NewReloaded = s2RoundTrip(s2New)
+check(!s2NewReloaded.needsMapRebuildNotice && !s2NewReloaded.didShowIntroCard,
+      "S2: GameState.initial() を encode → decode しても両方 false のまま")
+check(s2Cards(s2NewReloaded).mapRebuild == false, "S2: 新規プレイヤーの 2 回目の起動で移行告知は出ない")
+var s2NewDismissed = s2NewReloaded
+s2DismissIntro(&s2NewDismissed)
+check(s2NewDismissed.didShowMapRebuildNotice == s2NewReloaded.didShowMapRebuildNotice
+        && s2NewDismissed.needsMapRebuildNotice == s2NewReloaded.needsMapRebuildNotice,
+      "S2: 導入カードを閉じても移行告知のフラグは変わらない")
+check(s2Cards(s2RoundTrip(s2NewDismissed)) == (intro: false, mapRebuild: false), "S2: 導入カードを閉じた後の起動では何も出ない")
+
+// (2) R1 より前のセーブ（fixture-v4：didShowMapRebuildNotice キーなし）
+check(r1FixtureState.needsMapRebuildNotice, "S2: fixture-v4（キーなし）は needsMapRebuildNotice == true")
+check(r1FixtureState.didShowIntroCard, "S2: fixture-v4（キーなし）は didShowIntroCard == true")
+check(r1FixtureState.didShowMapRebuildNotice == false, "S2: fixture-v4 の didShowMapRebuildNotice は false のまま")
+check(s2Cards(r1FixtureState) == (intro: false, mapRebuild: true), "S2: R1 より前のセーブは移行告知だけが出る")
+var s2FixtureDismissed = r1FixtureState
+s2DismissMapRebuild(&s2FixtureDismissed)
+check(s2FixtureDismissed.didShowIntroCard == r1FixtureState.didShowIntroCard, "S2: 移行告知を閉じても導入カードのフラグは変わらない")
+check(s2Cards(s2RoundTrip(s2FixtureDismissed)) == (intro: false, mapRebuild: false), "S2: 移行告知を閉じた後の起動では何も出ない")
+
+// (3) R1〜(25) のセーブ（didShowMapRebuildNotice キーあり、S2 の 2 キーなし）。告知を閉じていない・閉じた の両方
+for s2Shown in [false, true] {
+    var s2R1Save = GameState.initial(now: t0)
+    s2R1Save.didShowMapRebuildNotice = s2Shown
+    let s2R1Loaded = s2RoundTrip(s2R1Save, removingKeys: ["needsMapRebuildNotice", "didShowIntroCard"])
+    check(!s2R1Loaded.needsMapRebuildNotice && s2R1Loaded.didShowIntroCard,
+          "S2: R1〜(25) のセーブ（didShowMapRebuildNotice=\(s2Shown)）は needsMapRebuildNotice false・didShowIntroCard true")
+    check(s2Cards(s2R1Loaded) == (intro: false, mapRebuild: false),
+          "S2: R1〜(25) のセーブ（didShowMapRebuildNotice=\(s2Shown)）では何も出ない")
+}
+
+// (4) 告知表示済み：didShowMapRebuildNotice: true を持ち needsMapRebuildNotice キーの無いセーブ
+var s2ShownSave = r1FixtureState
+s2ShownSave.didShowMapRebuildNotice = true
+let s2ShownLoaded = s2RoundTrip(s2ShownSave, removingKeys: ["needsMapRebuildNotice", "didShowIntroCard"])
+check(!s2ShownLoaded.needsMapRebuildNotice, "S2: didShowMapRebuildNotice: true・needsMapRebuildNotice キーなしは needsMapRebuildNotice == false")
+check(s2Cards(s2ShownLoaded) == (intro: false, mapRebuild: false), "S2: 告知表示済みのセーブでは何も出ない")
+
+print("== S2. ミッション段 3・4 の基準値と達成判定 ==")
+// 基準値の記録（GameStore.advanceTutorial の段 2 → 3 と同じ関数）
+var s2Tut = GameState.initial(now: t0)
+s2Tut.stats.tutorialStep = 3
+check(!Engine.hasTutorialBaseline(state: s2Tut), "S2: 記録前は基準値が無い")
+check(!Engine.tutorialStepSatisfied(state: s2Tut, step: 3) && !Engine.tutorialStepSatisfied(state: s2Tut, step: 4),
+      "S2: 基準値が無ければ段 3・4 とも false")
+Engine.recordTutorialBaseline(state: &s2Tut)
+let s2TutMemo = s2Tut.stats.noteTriggerMemo
+check(s2TutMemo[Engine.tutorialBaseWPHMemoKey] == Engine.derived(state: s2Tut).lineWPH
+        && s2TutMemo[Engine.tutorialBaseInvestMemoKey] == s2Tut.subsidy.totalInvestedYen
+        && s2TutMemo[Engine.tutorialBaseRailMemoKey] == Double(s2Tut.stats.railCellsBuilt),
+      "S2: 基準値 tut.base.wph／invest／rail に現在のライン WPH・設備投資額・敷設セル数が入る")
+check(Engine.tutorialBaseWPHMemoKey == "tut.base.wph" && Engine.tutorialBaseInvestMemoKey == "tut.base.invest"
+        && Engine.tutorialBaseRailMemoKey == "tut.base.rail",
+      "S2: 基準値のキーは設計どおり tut.base.wph・tut.base.invest・tut.base.rail")
+check(!Engine.tutorialStepSatisfied(state: s2Tut, step: 3), "S2: 段 3 は基準記録の直後（何も買っていない）では false")
+check(!Engine.tutorialStepSatisfied(state: s2Tut, step: 4), "S2: 段 4 は基準記録後、初期ライン（接続済み）のままでは false")
+// 基準値は noteTriggerMemo に入るだけで、保存形式は変わらない（往復しても残る）
+check(s2RoundTrip(s2Tut).stats.noteTriggerMemo == s2TutMemo, "S2: 基準値はセーブの往復で保たれる")
+
+// 段 3：WPH の上昇だけでは足りない（設備投資額も増えること）
+var s2WphOnly = s2Tut
+s2WphOnly.stats.noteTriggerMemo[Engine.tutorialBaseWPHMemoKey] = Engine.derived(state: s2Tut).lineWPH - 1
+check(!Engine.tutorialStepSatisfied(state: s2WphOnly, step: 3), "S2: 段 3 は WPH が基準より高くても設備投資額が増えていなければ false")
+
+// 段 3：律速の購入で真（既存レールに接する自動配置なのでレールは増えず、段 4 は残る）
+var s2TutBought = s2Tut
+check(Engine.buy(state: &s2TutBought, modelId: r2BottleneckModel.id, now: t0), "S2: 基準記録後に律速工程の \(r2BottleneckModel.id) を購入できる")
+check(Engine.tutorialStepSatisfied(state: s2TutBought, step: 3), "S2: 段 3 は律速の購入で WPH が 0.05 以上上がると true")
+check(s2TutBought.stats.railCellsBuilt == s2Tut.stats.railCellsBuilt && !Engine.tutorialStepSatisfied(state: s2TutBought, step: 4),
+      "S2: レールが増えない置き方では段 4 は false のまま")
+
+// 段 4：Engine.setRail で 1 セル敷き、問題が出なければ true
+guard let s2Layout = s2Tut.fab.layout else { fail("S2: 初期状態にレイアウトが無い") }
+let s2Width = ((s2Layout.parcels.map { $0.x }.max() ?? 0) + 1) * FloorLayout.parcelSize
+let s2Height = ((s2Layout.parcels.map { $0.y }.max() ?? 0) + 1) * FloorLayout.parcelSize
+/// base の上で、空きセルに 1 セル敷けて accept を満たす最初の状態（y → x、向き east → south）
+func s2FirstRail(on base: GameState, accept: (GameState) -> Bool) -> GameState? {
+    for y in 0..<s2Height {
+        for x in 0..<s2Width {
+            let point = GridPoint(x: x, y: y)
+            guard base.fab.layout?.railIndex[point] == nil else { continue }
+            for direction in [RailDirection.east, .south] {
+                var trial = base
+                guard Engine.setRail(state: &trial, cell: RailCell(point: point, direction: direction, kind: .straight)),
+                      trial.stats.railCellsBuilt == base.stats.railCellsBuilt + 1 else { continue }
+                if accept(trial) { return trial }
+            }
+        }
+    }
+    return nil
+}
+guard let s2Railed = s2FirstRail(on: s2Tut, accept: { Engine.layoutProblems(state: $0).isEmpty }) else {
+    fail("S2: 問題を出さずに 1 セル敷ける空きセルが無い")
+}
+check(Engine.tutorialStepSatisfied(state: s2Railed, step: 4), "S2: 段 4 は基準記録後に 1 セル敷き、寸断・未接続が無ければ true")
+
+// 段 4：未接続の装置が残っていれば false（R2 の未接続の配置を使う）
+if let spot = r2UnconnectedSpot {
+    var s2Unconnected = s2Tut
+    check(Engine.buyAndPlace(state: &s2Unconnected, modelId: spot.modelId, origin: spot.origin, rotation: spot.rotation, now: t0),
+          "S2: 基準記録後にレールに接しない位置へ \(spot.modelId) を置ける")
+    let s2UnconnectedTool = s2Unconnected.fab.placed.last?.id
+    let s2StillUnconnected: (GameState) -> Bool = { s in
+        s2UnconnectedTool.map { r2HasUnconnected(s, toolId: $0) } ?? false
+    }
+    guard let s2UnconnectedRailed = s2FirstRail(on: s2Unconnected, accept: s2StillUnconnected) else {
+        fail("S2: 未接続を残したまま 1 セル敷ける空きセルが無い")
+    }
+    check(!Engine.tutorialStepSatisfied(state: s2UnconnectedRailed, step: 4), "S2: 段 4 は 1 セル敷いても未接続の装置が残っていれば false")
+} else {
+    print("  未接続になる配置が見つからないため、段 4 の未接続の check は省く")
+}
+
+print("== S2. 既存セーブ（段 3・4 の途中）の基準取り直し ==")
+for s2Step in [3, 4] {
+    // 旧判定で段 3 を満たしていた状態（律速を購入済み）でも、基準を取り直すと改めて達成が必要になる
+    var s2Mid = r2TutBottleneck
+    s2Mid.stats.tutorialStep = s2Step
+    for key in [Engine.tutorialBaseWPHMemoKey, Engine.tutorialBaseInvestMemoKey, Engine.tutorialBaseRailMemoKey] {
+        s2Mid.stats.noteTriggerMemo.removeValue(forKey: key)
+    }
+    let s2MidLoaded = s2RoundTrip(s2Mid)
+    var s2MidFixed = s2MidLoaded
+    check(Engine.ensureTutorialBaselineForLoadedSave(state: &s2MidFixed), "S2: 段 \(s2Step) の途中で基準値の無いセーブは起動時に基準を取り直す")
+    check(s2MidFixed.stats.noteTriggerMemo[Engine.tutorialBaseWPHMemoKey] == Engine.derived(state: s2MidLoaded).lineWPH
+            && s2MidFixed.stats.noteTriggerMemo[Engine.tutorialBaseInvestMemoKey] == s2MidLoaded.subsidy.totalInvestedYen
+            && s2MidFixed.stats.noteTriggerMemo[Engine.tutorialBaseRailMemoKey] == Double(s2MidLoaded.stats.railCellsBuilt),
+          "S2: 段 \(s2Step) の取り直しは起動時点の値で記録する")
+    check(!Engine.tutorialStepSatisfied(state: s2MidFixed, step: s2Step), "S2: 取り直した直後は段 \(s2Step) は false（改めて達成が必要）")
+    var s2Again = s2MidFixed
+    check(!Engine.ensureTutorialBaselineForLoadedSave(state: &s2Again) && s2Again == s2MidFixed,
+          "S2: 段 \(s2Step) で基準値が記録済みなら取り直さない")
+}
+for s2Step in [0, 2, 5] {
+    var s2Other = GameState.initial(now: t0)
+    s2Other.stats.tutorialStep = s2Step
+    let s2OtherBefore = s2Other
+    check(!Engine.ensureTutorialBaselineForLoadedSave(state: &s2Other) && s2Other == s2OtherBefore,
+          "S2: 段 \(s2Step) のセーブには基準取り直しで触らない")
+}
+var s2FixtureBaseline = r1FixtureState
+check(!Engine.ensureTutorialBaselineForLoadedSave(state: &s2FixtureBaseline) && s2FixtureBaseline.stats.noteTriggerMemo.isEmpty,
+      "S2: fixture-v4（番兵の段 5）には基準取り直しで触らない")
+
+// LinePlanner を呼ぶので、コンパイル対象に FabTycoon/ViewModels/LinePlanner.swift が要る（Foundation だけで書かれている）。
+// 見つからない時に fail で止まっても他の S2 チェックを隠さないよう、S2 の最後に置く
+print("== S2. 律速を空き地に置いて自動レールを引く（LinePlanner、§2.2.5） ==")
+// 建設ドロワーで律速機種を空き地に置いたときの GameStore.buildAndConnect と同じ手順：LinePlanner.plan の計画レールを
+// Engine.setRail で敷き（既存セルは向き・種類だけ描き替え）、装置を Engine.buyAndPlace で置く
+let s2Installed = Engine.installedTools(state: s2Tut)
+let s2Litho = Engine.topLithoClass(state: s2Tut) ?? .duvDry
+var s2PlanSpot: (origin: GridPoint, rotation: Int, rails: [RailCell])? = nil
+s2PlanScan: for y in 0..<s2Height {
+    for x in 0..<s2Width {
+        for rotation in [0, 90] {
+            let origin = GridPoint(x: x, y: y)
+            guard Engine.buyBlockReason(state: s2Tut, modelId: r2BottleneckModel.id, origin: origin, rotation: rotation) == nil,
+                  let ghost = s2Layout.placed(ToolInstance(instance: EquipmentInstance(modelId: r2BottleneckModel.id)),
+                                              origin: origin, rotation: rotation, among: s2Installed)
+            else { continue }
+            let plan = LinePlanner.plan(tool: ghost, layout: s2Layout, others: s2Installed,
+                                        nodeId: s2Tut.fab.currentNodeId, lithoClass: s2Litho)
+            if case .planned(let cells) = plan, cells.contains(where: { s2Layout.railIndex[$0.point] == nil }) {
+                s2PlanSpot = (origin: origin, rotation: rotation, rails: cells)
+                break s2PlanScan
+            }
+        }
+    }
+}
+guard let s2Plan = s2PlanSpot else { fail("S2: 初期床に、律速の \(r2BottleneckModel.id) を空き地に置いて自動レールが引ける場所が無い") }
+let s2PlanNewCells = s2Plan.rails.filter { s2Layout.railIndex[$0.point] == nil }.count
+print("  律速 \(r2BottleneckModel.id) の空き地: 原点 (\(s2Plan.origin.x),\(s2Plan.origin.y)) 回転 \(s2Plan.rotation)  計画 \(s2Plan.rails.count) セル（新設 \(s2PlanNewCells)）")
+check(true, "S2: 初期床に、律速の \(r2BottleneckModel.id) を空き地に置いて自動レールが引ける場所が 1 か所以上ある")
+var s2Built = s2Tut
+var s2RailFailures = 0
+for planned in s2Plan.rails {
+    var cell = planned
+    if let old = s2Built.fab.layout?.railIndex[planned.point] {
+        // 既存セルは向き・種類だけを描き替える（buildAndConnect と同じ）
+        cell = old
+        cell.direction = planned.direction
+        cell.kind = planned.kind
+    }
+    if !Engine.setRail(state: &s2Built, cell: cell) { s2RailFailures += 1 }
+}
+check(s2RailFailures == 0, "S2: 計画レールを全セル敷ける（失敗 \(s2RailFailures) セル）")
+check(Engine.buyAndPlace(state: &s2Built, modelId: r2BottleneckModel.id, origin: s2Plan.origin, rotation: s2Plan.rotation, now: t0),
+      "S2: 計画レールを敷いた後に律速の \(r2BottleneckModel.id) を置ける")
+print("  ライン WPH \(num(Engine.derived(state: s2Tut).lineWPH)) → \(num(Engine.derived(state: s2Built).lineWPH))  敷設セル \(s2Tut.stats.railCellsBuilt) → \(s2Built.stats.railCellsBuilt)")
+check(Engine.tutorialStepSatisfied(state: s2Built, step: 3) && Engine.tutorialStepSatisfied(state: s2Built, step: 4),
+      "S2: 律速を空き地に置く 1 回の建設で段 3・段 4 が両方 true になる")
+
+// MARK: - S3: リテンション最低限（design/improvement-plan-2026-12-06.md §2.3.9）
+
+print("== S3. オフライン研究 4 件 ==")
+/// 設計 §2.3.3 の表：id・費用・所要時間・前提・効果（系統はすべて「運用」）
+let s3ResearchTable: [(id: String, cost: Double, duration: Double, prerequisite: String, effect: ResearchEffect)] = [
+    ("night_shift", 5_000_000_000, 3_600, "transport", .offlineEfficiency(addition: 0.20)),
+    ("lights_out", 20_000_000_000, 10_800, "night_shift", .offlineEfficiency(addition: 0.20)),
+    ("offline_cap_2", 6_000_000_000, 3_600, "offline_cap_1", .offlineCap(additionalSeconds: 10_800)),
+    ("offline_cap_3", 20_000_000_000, 10_800, "offline_cap_2", .offlineCap(additionalSeconds: 10_800)),
+]
+for row in s3ResearchTable {
+    guard let spec = Catalog.research(id: row.id) else { fail("S3: 研究 \(row.id) がカタログに無い") }
+    check(spec.costYen == row.cost && spec.durationSeconds == row.duration
+            && spec.prerequisiteId == row.prerequisite && spec.effect == row.effect && spec.branch == .operations,
+          "S3: 研究 \(row.id) の費用・所要時間・前提・効果・系統が設計 §2.3.3 の値")
+}
+check(Engine.baseOfflineCapSeconds == 14_400 && Engine.baseOfflineEfficiency == 0.5,
+      "S3: オフラインの基礎値（上限 14,400秒・効率 0.5）は変えていない")
+check(Catalog.research(id: "transport")?.effect == .offlineEfficiency(addition: 0.10)
+        && Catalog.research(id: "offline_cap_1")?.effect == .offlineCap(additionalSeconds: 7_200),
+      "S3: 既存 2 件（transport +0.10・offline_cap_1 +7,200秒）の数値は変えていない")
+
+print("== S3. オフライン上限・効率の段階値 ==")
+var s3Offline = GameState.initial()
+s3Offline.cashYen = 1_000_000_000_000
+let s3TransportDone = completeResearch(&s3Offline, "transport", startAt: t0)
+let s3Cap1Done = completeResearch(&s3Offline, "offline_cap_1", startAt: s3TransportDone)
+print("  既存 2 件: 効率 \(num(Engine.offlineEfficiency(state: s3Offline), 3))  上限 \(num(Engine.offlineCapSeconds(state: s3Offline), 0))秒")
+check(Engine.offlineEfficiency(state: s3Offline) == 0.6 && Engine.offlineCapSeconds(state: s3Offline) == 21_600,
+      "S3: 既存 2 件だけなら効率 0.6・上限 21,600秒のまま")
+let s3NightDone = completeResearch(&s3Offline, "night_shift", startAt: s3Cap1Done)
+let s3Cap2Done = completeResearch(&s3Offline, "offline_cap_2", startAt: s3NightDone)
+print("  ＋night_shift・offline_cap_2: 効率 \(num(Engine.offlineEfficiency(state: s3Offline), 3))  上限 \(num(Engine.offlineCapSeconds(state: s3Offline), 0))秒")
+check(abs(Engine.offlineEfficiency(state: s3Offline) - 0.8) < 1e-9 && Engine.offlineCapSeconds(state: s3Offline) == 32_400,
+      "S3: night_shift・offline_cap_2 まで終えると効率 0.8・上限 32,400秒")
+let s3LightsDone = completeResearch(&s3Offline, "lights_out", startAt: s3Cap2Done)
+completeResearch(&s3Offline, "offline_cap_3", startAt: s3LightsDone)
+print("  S3 の 4 件まで: 効率 \(Engine.offlineEfficiency(state: s3Offline))  上限 \(num(Engine.offlineCapSeconds(state: s3Offline), 0))秒")
+// 0.5 + 0.1 + 0.2 + 0.2 は浮動小数の足し算なので 1e-9 の誤差を許す
+check(abs(Engine.offlineEfficiency(state: s3Offline) - 1.0) < 1e-9, "S3: 研究 6 件を全部終えると効率 1.0（100%）")
+check(Engine.offlineCapSeconds(state: s3Offline) == 43_200, "S3: 研究 6 件を全部終えると上限 43,200秒（12時間）")
+var s3OfflineRun = s3Offline
+let s3CapReport = Engine.offlineProgress(state: &s3OfflineRun, elapsedRealSeconds: 50_000)
+print("  50,000秒の不在: 上限適用後 \(num(s3CapReport.elapsedSeconds, 0))秒  効率適用後 \(num(s3CapReport.effectiveSeconds, 1))秒")
+check(s3CapReport.elapsedSeconds == 43_200, "S3: 50,000秒の不在は 43,200秒で頭打ち")
+check(abs(s3CapReport.effectiveSeconds - 43_200) < 1e-6, "S3: 効率 100% では効率適用後も 43,200秒")
+
+print("== S3. おかえり報告の新フィールド ==")
+// 定常ライン（P3 の base）：Engine.offlineProgress の lineJammed は SimOfflineReport と一致して false
+var s3Steady = p3Base
+let s3SteadyReport = Engine.offlineProgress(state: &s3Steady, elapsedRealSeconds: 3_600)
+var s3SteadyRaw = p3Base
+s3SteadyRaw.fab.sim = Engine.reconciledSnapshot(state: &s3SteadyRaw)
+let s3SteadyRawReport = OfflineProgress.advance(state: &s3SteadyRaw, elapsedRealSeconds: 3_600)
+check(!s3SteadyReport.lineJammed && s3SteadyReport.lineJammed == s3SteadyRawReport.lineJammed,
+      "S3: 定常ラインでは OfflineReport.lineJammed が false で SimOfflineReport と一致")
+check(s3SteadyReport.producedWafers == s3SteadyRawReport.releasedWafers && s3SteadyReport.revenueYen == s3SteadyRawReport.netYen,
+      "S3: OfflineReport の投入・純収入は SimOfflineReport と一致（詰め替えは Engine.offlineProgress の 1 か所）")
+check(s3SteadyReport.completedResearchId == nil, "S3: Engine.offlineProgress は completedResearchId を入れない（GameStore が入れる）")
+// 寸断したライン（P3 と同じ作り方）：lineJammed は true で SimOfflineReport と一致
+var s3Broken = p3Base
+s3Broken.fab.layout = p3BrokenLayout
+s3Broken.fab.placed = p3TemplateFresh.placed
+s3Broken.fab.sim = SimCore.freshSnapshot(state: s3Broken, tools: p3TemplateFresh.placed, layout: p3BrokenLayout)
+var s3BrokenRaw = s3Broken
+let s3BrokenReport = Engine.offlineProgress(state: &s3Broken, elapsedRealSeconds: 3_600)
+s3BrokenRaw.fab.sim = Engine.reconciledSnapshot(state: &s3BrokenRaw)
+let s3BrokenRawReport = OfflineProgress.advance(state: &s3BrokenRaw, elapsedRealSeconds: 3_600)
+check(s3BrokenReport.lineJammed && s3BrokenRawReport.lineJammed,
+      "S3: 寸断したラインでは OfflineReport.lineJammed が true で SimOfflineReport と一致")
+// 学習が進む状態（新規ゲーム）：歩留まりの前後は derived.lineYield で、後 ≥ 前
+var s3Learn = GameState.initial()
+let s3LearnBefore = Engine.derived(state: s3Learn)
+let s3LearnReport = Engine.offlineProgress(state: &s3Learn, elapsedRealSeconds: 3_600)
+print("  新規ゲームで 3,600秒の不在: 歩留まり \(num(s3LearnReport.yieldBefore * 100, 2))% → \(num(s3LearnReport.yieldAfter * 100, 2))%")
+check(s3LearnBefore.isLearning, "S3: 新規ゲームは学習中")
+check(abs(s3LearnReport.yieldBefore - s3LearnBefore.lineYield) < 1e-9, "S3: yieldBefore は不在前の derived.lineYield")
+check(s3LearnReport.yieldAfter == Engine.derived(state: s3Learn).lineYield, "S3: yieldAfter は不在後の derived.lineYield")
+check(s3LearnReport.yieldAfter >= s3LearnReport.yieldBefore, "S3: 学習が進む状態では yieldAfter ≥ yieldBefore")
+
+print("== S3. M-3：排出モードのオフライン ==")
+var s3Drain = readyFor14nm()
+p4Tick(&s3Drain, times: 30)
+check(s3Drain.fab.sim?.lots.isEmpty == false, "S3: 排出前に仕掛かりがある（\(s3Drain.fab.sim?.lots.count ?? 0) ロット）")
+check(Engine.requestNodeSwitch(state: &s3Drain, toNodeId: "n14", mode: .drain), "S3: 排出モードで 14nm への切替を予約できた")
+var s3DrainRaw = s3Drain
+s3DrainRaw.fab.sim = Engine.reconciledSnapshot(state: &s3DrainRaw)
+// 予算を 30,000 ステップに絞り、外挿区間（72,000 − 30,000 ＝ 42,000 ゲーム分）がある条件で外挿の止まり方を見る
+// （P4 の排出は 8,400 ゲーム分前後で流し切るので、30,000 ステップで足りる）
+let s3DrainRawReport = OfflineProgress.advance(state: &s3DrainRaw, elapsedRealSeconds: 14_400, stepBudget: 30_000)
+print("  排出中の 14,400秒の不在（予算 30,000）: 投入 \(num(s3DrainRawReport.releasedWafers, 1))  完了 \(s3DrainRawReport.completedLots) ロット  外挿 \(num(s3DrainRawReport.extrapolatedGameMinutes, 0)) 分・\(num(s3DrainRawReport.extrapolatedNetYen, 0)) 円  残りロット \(s3DrainRaw.fab.sim?.lots.count ?? -1)")
+check(s3DrainRawReport.extrapolatedGameMinutes > 0, "S3: 予算 30,000 では外挿区間がある（外挿の条件を確かめる前提）")
+check(s3DrainRawReport.releasedWafers == 0, "S3: 排出予約中のオフラインでは投入が増えない（releasedWafers == 0）")
+check(s3DrainRaw.fab.sim?.lots.isEmpty == true, "S3: 排出予約中のオフラインで仕掛かりが流し切られる")
+check(!s3DrainRawReport.lineJammed, "S3: 流し切った排出は詰まり扱いしない（lineJammed == false）")
+check(s3DrainRawReport.extrapolatedNetYen == 0 && s3DrainRawReport.completedLots > 0,
+      "S3: 排出中は外挿しない（完了は流し切った分だけ）")
+let s3DrainReport = Engine.offlineProgress(state: &s3Drain, elapsedRealSeconds: 14_400)
+check(s3DrainReport.producedWafers == 0 && !s3DrainReport.lineJammed, "S3: Engine.offlineProgress でも投入 0・lineJammed false")
+check(s3Drain.fab.currentNodeId == "n28" && s3Drain.fab.nodeSwitch.pendingNodeId == "n14",
+      "S3: オフライン中は切替を確定しない（まだ n28・予約は n14）")
+Engine.tick(state: &s3Drain, dtRealSeconds: 0.25)
+check(s3Drain.fab.currentNodeId == "n14" && s3Drain.fab.nodeSwitch.pendingNodeId == nil,
+      "S3: 復帰後の 1 tick で 14nm への移行が確定する")
+
+print("== S3. M-3：発生中の異常をオフラインに反映 ==")
+var s3ExBase = GameState.initial()
+p4Tick(&s3ExBase, times: 10)
+var s3WithEx = s3ExBase
+check(Engine.forceStartExcursion(state: &s3WithEx, causeProcess: .etching), "S3: エッチングに異常を発生できた")
+let s3ExBefore = s3WithEx.activeExcursion
+var s3NoEx = s3ExBase
+let s3WithExReport = Engine.offlineProgress(state: &s3WithEx, elapsedRealSeconds: 3_600)
+let s3NoExReport = Engine.offlineProgress(state: &s3NoEx, elapsedRealSeconds: 3_600)
+print("  3,600秒の不在: 異常なし 純収入 \(num(s3NoExReport.revenueYen, 0)) 円・良品 \(num(s3NoExReport.goodChips, 0))  異常あり 純収入 \(num(s3WithExReport.revenueYen, 0)) 円・良品 \(num(s3WithExReport.goodChips, 0))")
+check(s3WithExReport.revenueYen < s3NoExReport.revenueYen, "S3: 異常発生中のオフラインは、異常なしの同じ状態より純収入が少ない")
+check(s3WithExReport.goodChips < s3NoExReport.goodChips, "S3: 異常発生中のオフラインは良品チップも少ない")
+check(s3WithEx.activeExcursion == s3ExBefore, "S3: オフラインの前後で activeExcursion は変わらない")
+check(s3NoEx.activeExcursion == nil, "S3: 異常なしの状態はオフラインでも新規に発生しない")
+
+print("== S3. M-4：切替時に精算単価を置き直す ==")
+var s3Node = readyFor14nm()
+check(Engine.switchNode(state: &s3Node, toNodeId: "n14"), "S3: 14nm へ切り替えた")
+print("  14nm 切替直後: recentAvgPriceYen \(num(s3Node.market.recentAvgPriceYen, 2))  currentPriceYen \(num(Engine.derived(state: s3Node).currentPriceYen, 2))")
+check(s3Node.market.recentAvgPriceYen == Engine.derived(state: s3Node).currentPriceYen,
+      "S3: 14nm へ切り替えた直後の recentAvgPriceYen が derived.currentPriceYen と一致")
+var s3Product = GameState.initial()
+check(Engine.switchProduct(state: &s3Product, productId: "power"), "S3: パワー／アナログ系へ切り替えた")
+print("  製品切替直後: recentAvgPriceYen \(num(s3Product.market.recentAvgPriceYen, 2))  currentPriceYen \(num(Engine.derived(state: s3Product).currentPriceYen, 2))")
+check(s3Product.market.recentAvgPriceYen == Engine.derived(state: s3Product).currentPriceYen,
+      "S3: 製品を切り替えた直後の recentAvgPriceYen が derived.currentPriceYen と一致")
+var s3Drained = readyFor14nm()
+p4Tick(&s3Drained, times: 30)
+check(Engine.requestNodeSwitch(state: &s3Drained, toNodeId: "n14", mode: .drain), "S3: 排出モードで 14nm への切替を予約できた（M-4）")
+var s3DrainedTicks = 0
+while s3Drained.fab.currentNodeId != "n14" && s3DrainedTicks < 400 {
+    Engine.tick(state: &s3Drained, dtRealSeconds: 30)
+    s3DrainedTicks += 1
+}
+check(s3Drained.fab.currentNodeId == "n14", "S3: 排出の完了で 14nm に切り替わった（\(s3DrainedTicks) tick）")
+check(s3Drained.market.recentAvgPriceYen == Engine.derived(state: s3Drained).currentPriceYen,
+      "S3: 排出で切り替わった直後の recentAvgPriceYen が derived.currentPriceYen と一致")
+
+print("== S3. 未来モデルとノードは変わらない ==")
+var s3AllResearch = GameState.initial()
+s3AllResearch.cashYen = 10_000_000_000_000
+var s3ResearchClock = t0
+for spec in Catalog.research {
+    s3ResearchClock = completeResearch(&s3AllResearch, spec.id, startAt: s3ResearchClock)
+}
+check(s3AllResearch.research.completedIds.count == 21, "S3: 21 件の研究を全部完了できる（カタログ順で前提が先に来る）")
+check(Catalog.equipment.filter { Catalog.isFutureModel($0) }.map { $0.id }.sorted() == ["D3", "E3", "L4", "P3", "Q3"],
+      "S3: 未来モデルは L4・D3・E3・Q3・P3 の 5 機種のまま")
+for model in Catalog.equipment where Catalog.isFutureModel(model) {
+    check(Engine.lockReasons(model: model, state: s3AllResearch) == ["次のアップデートで追加"],
+          "S3: 研究を全部終えても \(model.id) の理由は「次のアップデートで追加」の 1 行")
+}
+check(!Catalog.isPlayable(nodeId: "n5"), "S3: 5nm はまだプレイできない")
+
+// MARK: - S4: 歩留まりの戦いを遊びに（設計 §2.4）
+
+// この節は異常の通常抽選と市場イベントが当たらない値に固定して回し、最後に戻す
+let s4SavedEventRandom = Engine.eventRandomUnit
+Engine.excursionRandomUnit = { 0.999_999 }
+Engine.eventRandomUnit = { 0.999_999 }
+
+print("== S4. 異常の頻度の定数 ==")
+check(Engine.excursionMeanIntervalGameHours == 900, "S4: 異常の発生間隔の期待値は 900 ゲーム時間（実 1.5 時間）")
+check(Engine.excursionCooldownGameHours == 600, "S4: 解決後のクールダウンは 600 ゲーム時間（実 1 時間）")
+check(Engine.excursionGraceGameHours == 240, "S4: 新規開始の猶予は 240 ゲーム時間のまま")
+check(Engine.guidedExcursionEarliestGameHours == 60 && Engine.guidedExcursionFallbackGameHours == 200,
+      "S4: 導入の異常は 60 ゲーム時間（ミッション完了後）・200 ゲーム時間（途中の救済）")
+
+print("== S4. 導入の異常（確定発生） ==")
+check(GameState.initial().stats.guidedExcursionDone == false, "S4: 新規ゲームの guidedExcursionDone は false")
+check(s2RoundTrip(GameState.initial(now: t0)).stats.guidedExcursionDone == false, "S4: 新規ゲームを encode → decode しても false のまま")
+check(r1FixtureState.stats.guidedExcursionDone == true, "S4: fixture-v4（キーなし）の guidedExcursionDone は true")
+check(r1FixtureState.fab.sim?.lots.allSatisfy { $0.excursionGoodFraction == 1 } ?? true,
+      "S4: fixture-v4 のロットの excursionGoodFraction は 1（\(r1FixtureState.fab.sim?.lots.count ?? 0) ロット）")
+
+/// dt 6 秒（= 1 ゲーム時間）の tick を count 回進める
+func s4TickHours(_ s: inout GameState, _ count: Int) {
+    for _ in 0..<count { Engine.tick(state: &s, dtRealSeconds: 6) }
+}
+/// stats から guidedExcursionDone のキーを外して decode し直す（S4 より前のセーブの再現）
+func s4StripGuidedKey(_ s: GameState) -> GameState {
+    var object = encodedObject(s)
+    guard var statsObject = object["stats"] as? [String: Any] else { fail("S4: stats が辞書でない") }
+    statsObject.removeValue(forKey: "guidedExcursionDone")
+    object["stats"] = statsObject
+    do {
+        return try s2Decoder.decode(GameState.self, from: JSONSerialization.data(withJSONObject: object))
+    } catch {
+        fail("S4: guidedExcursionDone を外したセーブを decode できない: \(error)")
+    }
+}
+
+// ミッション完了（段 5）：59 ゲーム時間では起きず、60 ゲーム時間で起きる
+var s4Guided5 = GameState.initial()
+s4Guided5.stats.tutorialStep = 5
+s4TickHours(&s4Guided5, 59)
+print("  段 5：\(num(s4Guided5.gameHoursElapsed, 2)) ゲーム時間で異常 \(s4Guided5.activeExcursion == nil ? "なし" : "あり")")
+check(s4Guided5.activeExcursion == nil && !s4Guided5.stats.guidedExcursionDone,
+      "S4: 段 5 でも 59 ゲーム時間では導入の異常は起きない")
+s4TickHours(&s4Guided5, 3)
+check(s4Guided5.activeExcursion != nil && s4Guided5.stats.guidedExcursionDone,
+      "S4: 段 5 で 60 ゲーム時間を過ぎると、抽選が当たらない乱数でも導入の異常が起きる")
+check(s4Guided5.activeExcursion.map { abs($0.startedAtGameHours - 60) < 1e-9 } == true,
+      "S4: 導入の異常の発生時刻は 60 ゲーム時間（\(num(s4Guided5.activeExcursion?.startedAtGameHours ?? -1, 2))）")
+check(s4Guided5.activeExcursion?.causeToolId != nil, "S4: 導入の異常にも原因装置が紐づく")
+check(s4Guided5.nextExcursionEarliestGameHours == Engine.excursionGraceGameHours,
+      "S4: 導入の異常はグレース（240）を待たずに起きる")
+// 解いた後は二度と確定発生しない
+s4Guided5.activeExcursion = nil
+s4TickHours(&s4Guided5, 100)
+check(s4Guided5.activeExcursion == nil && s4Guided5.stats.guidedExcursionDone,
+      "S4: 導入の異常は 1 回だけ（解消後 100 ゲーム時間でも再発しない）")
+
+// ミッション途中（段 1）：199 では起きず、200 を過ぎると起きる
+var s4Guided1 = GameState.initial()
+s4Guided1.stats.tutorialStep = 1
+s4TickHours(&s4Guided1, 199)
+check(s4Guided1.activeExcursion == nil, "S4: 段 1 では 199 ゲーム時間まで導入の異常は起きない")
+s4TickHours(&s4Guided1, 2)
+check(s4Guided1.activeExcursion != nil && s4Guided1.stats.guidedExcursionDone,
+      "S4: 段 1 でも 200 ゲーム時間を過ぎると導入の異常が起きる（実 24 分より前）")
+
+// 段 0（既存チェックの状態）：300 ゲーム時間でも起きない
+var s4Guided0 = GameState.initial()
+p4Tick(&s4Guided0, times: 60)
+print("  段 0：\(num(s4Guided0.gameHoursElapsed, 1)) ゲーム時間で異常 \(s4Guided0.activeExcursion == nil ? "なし" : "あり")")
+check(s4Guided0.gameHoursElapsed >= 300 && s4Guided0.activeExcursion == nil && !s4Guided0.stats.guidedExcursionDone,
+      "S4: 段 0（ミッション未着手）では 300 ゲーム時間でも導入の異常は起きない")
+
+// キーの無いセーブ（既存プレイヤー）：段 5・100 ゲーム時間でも起きない
+var s4OldSave = GameState.initial()
+s4OldSave.stats.tutorialStep = 5
+s4OldSave = s4StripGuidedKey(s4OldSave)
+check(s4OldSave.stats.guidedExcursionDone, "S4: guidedExcursionDone キーの無いセーブは true で読まれる")
+s4TickHours(&s4OldSave, 100)
+check(s4OldSave.activeExcursion == nil, "S4: キーの無いセーブでは段 5・100 ゲーム時間でも確定発生しない")
+
+print("== S4. L-4：候補の窓（固定シード） ==")
+/// cause に異常を起こし、発生時刻を hours に置いた状態
+func s4ExcursionState(_ cause: ProcessType, hours: Double) -> GameState? {
+    var s = GameState.initial()
+    guard Engine.forceStartExcursion(state: &s, causeProcess: cause) else { return nil }
+    s.activeExcursion?.startedAtGameHours = hours
+    return s
+}
+var s4CausePositions3 = Set<Int>()
+var s4CausePositions2 = Set<Int>()
+var s4NestedOK = true
+var s4NestedDetail = ""
+var s4Cases = 0
+for cause in ProcessType.allCases {
+    for h in 0..<12 {
+        guard var s = s4ExcursionState(cause, hours: Double(h) * 37) else {
+            s4NestedOK = false
+            s4NestedDetail = "\(cause.displayName) に異常を起こせない"
+            continue
+        }
+        var previous = Engine.excursionCandidates(state: s)
+        var counts = [previous.count]
+        for stage in 1...3 {
+            s.activeExcursion?.hintsRevealed = stage
+            let current = Engine.excursionCandidates(state: s)
+            counts.append(current.count)
+            if !current.contains(cause) || !Set(current).isSubset(of: Set(previous)) {
+                s4NestedOK = false
+                s4NestedDetail = "\(cause.displayName) h=\(h * 37) 段 \(stage): \(current.map { $0.displayName })"
+            }
+            if stage == 1, let i = current.firstIndex(of: cause) { s4CausePositions3.insert(i) }
+            if stage == 2, let i = current.firstIndex(of: cause) { s4CausePositions2.insert(i) }
+            previous = current
+        }
+        if counts != [7, 3, 2, 1] {
+            s4NestedOK = false
+            s4NestedDetail = "\(cause.displayName) h=\(h * 37) 件数 \(counts)"
+        }
+        s4Cases += 1
+    }
+}
+print("  3 候補での原因の位置: \(s4CausePositions3.sorted())  2 候補での位置: \(s4CausePositions2.sorted())（\(s4Cases) 通り）")
+check(s4NestedOK && s4Cases == ProcessType.allCases.count * 12,
+      "S4: どの原因・発生時刻でも候補は 7→3→2→1 で、前の段の部分集合かつ原因を含む \(s4NestedDetail)")
+check(s4CausePositions3.contains(0) && s4CausePositions3.contains(2),
+      "S4: 3 候補のとき、原因は真ん中以外（左端・右端）にもなる")
+check(s4CausePositions2 == [0, 1], "S4: 2 候補のとき、原因は上流側・下流側のどちらにもなる")
+// 同じ異常なら同じ候補（シードはセーブ内の値だけで決まる）
+guard var s4Seeded = s4ExcursionState(.etching, hours: 123.4) else { fail("S4: エッチングに異常を起こせない") }
+s4Seeded.activeExcursion?.hintsRevealed = 1
+let s4SeededCand = Engine.excursionCandidates(state: s4Seeded)
+let s4SeededReloaded = s2RoundTrip(s4Seeded)
+check(Engine.excursionCandidates(state: s4SeededReloaded) == s4SeededCand,
+      "S4: ヒント 1 段の候補がセーブ往復の前後で一致（\(s4SeededCand.map { $0.displayName }.joined(separator: "・"))）")
+check(s4SeededReloaded.activeExcursion.map(Engine.excursionCandidateSeed) == s4Seeded.activeExcursion.map(Engine.excursionCandidateSeed)
+      && Engine.excursionCandidates(state: s4Seeded) == s4SeededCand,
+      "S4: シードはセーブ往復・再計算で変わらない")
+check(s4Seeded.activeExcursion.map(Engine.excursionCandidateSeed)
+        == 123 + Int(s4Seeded.activeExcursion?.causeToolId?.uuid.0 ?? 0),
+      "S4: シードは発生時刻（四捨五入）＋原因装置 id の先頭バイト")
+
+print("== S4. L-5：未接続の検査装置はグレードに数えない ==")
+var s4Q2 = readyFor14nm()
+completeResearch(&s4Q2, "unlock_eb", startAt: t0)
+check(Engine.switchNode(state: &s4Q2, toNodeId: "n14"), "S4: 14nm へ移行できた")
+check(Engine.bestInspectionGrade(state: s4Q2) == 1, "S4: Q2 購入前のグレードは 1")
+guard let s4Q2Layout = s4Q2.fab.layout else { fail("S4: レイアウトが無い") }
+let s4Q2Width = ((s4Q2Layout.parcels.map { $0.x }.max() ?? 0) + 1) * FloorLayout.parcelSize
+let s4Q2Height = ((s4Q2Layout.parcels.map { $0.y }.max() ?? 0) + 1) * FloorLayout.parcelSize
+var s4Q2Unconnected: GameState? = nil
+s4Q2Scan: for y in 0..<s4Q2Height {
+    for x in 0..<s4Q2Width {
+        for rotation in [0, 90] {
+            var trial = s4Q2
+            guard Engine.buyAndPlace(state: &trial, modelId: "Q2", origin: GridPoint(x: x, y: y), rotation: rotation, now: t0),
+                  let tool = trial.fab.placed.last, tool.modelId == "Q2" else { continue }
+            if r2HasUnconnected(trial, toolId: tool.id) {
+                s4Q2Unconnected = trial
+                break s4Q2Scan
+            }
+        }
+    }
+}
+if let s4Q2U = s4Q2Unconnected {
+    check(s4Q2U.fab.placed.contains { $0.modelId == "Q2" }, "S4: 未接続の位置に Q2 を置いた")
+    check(Engine.bestInspectionGrade(state: s4Q2U) == 1, "S4: 未接続の Q2 だけではグレードは 1 のまま（L-5）")
+} else {
+    print("  S4: 未接続になる Q2 の置き場所が見つからず、L-5 の未接続チェックは省いた")
+}
+var s4Q2Connected = s4Q2
+check(Engine.buy(state: &s4Q2Connected, modelId: "Q2"), "S4: Q2 を自動配置（接続済み）で購入できた")
+check(Engine.bestInspectionGrade(state: s4Q2Connected) == 2, "S4: 接続済みの Q2 ではグレード 2")
+
+print("== S4. M-2：影響表示と精算の整合 ==")
+// 学習を進めたライン（W = 30,000、学習スケール約 0.17）で成膜に異常を起こし、対照と同じ tick を回す。
+// 異常はラインWPH を変えないので、計測窓の平均歩留まりの差が異常の実損になる
+var s4M2Exc = GameState.initial()
+s4M2Exc.learningWafers["n28"] = 30_000
+var s4M2Ctl = s4M2Exc
+check(Engine.forceStartExcursion(state: &s4M2Exc, causeProcess: .deposition), "S4: 学習済みラインの成膜に異常を起こせた")
+let s4M2DerivedLossStart = Engine.derived(state: s4M2Exc).excursionYieldLoss
+p4Tick(&s4M2Exc, times: 100)   // 30,000 ゲーム分：プリシードと異常前の仕掛かりを流し切る
+p4Tick(&s4M2Ctl, times: 100)
+let s4M2ExcBefore = p4SimStats(s4M2Exc)
+let s4M2CtlBefore = p4SimStats(s4M2Ctl)
+p4Tick(&s4M2Exc, times: 160)   // 計測 48,000 ゲーム分
+p4Tick(&s4M2Ctl, times: 160)
+let s4M2ExcAfter = p4SimStats(s4M2Exc)
+let s4M2CtlAfter = p4SimStats(s4M2Ctl)
+let s4M2ExcLots = s4M2ExcAfter.completedLots - s4M2ExcBefore.completedLots
+let s4M2CtlLots = s4M2CtlAfter.completedLots - s4M2CtlBefore.completedLots
+let s4M2ExcMean = s4M2ExcLots > 0 ? (s4M2ExcAfter.sumLotYield - s4M2ExcBefore.sumLotYield) / Double(s4M2ExcLots) : 0
+let s4M2CtlMean = s4M2CtlLots > 0 ? (s4M2CtlAfter.sumLotYield - s4M2CtlBefore.sumLotYield) / Double(s4M2CtlLots) : 0
+let s4M2MeasuredLoss = s4M2CtlMean - s4M2ExcMean
+let s4M2DerivedLoss = Engine.derived(state: s4M2Exc).excursionYieldLoss
+let s4M2Node = Catalog.node(id: "n28") ?? Catalog.defaultNode
+let s4M2W = s4M2Exc.learningWafers["n28"] ?? 0
+let s4M2Scale = (1 - (s4M2Node.yieldMax - (s4M2Node.yieldMax - s4M2Node.yieldInit) * exp(-s4M2W / s4M2Node.learnWafers)))
+    / (1 - s4M2Node.yieldInit)
+let s4M2Ratio = s4M2DerivedLoss > 0 ? s4M2MeasuredLoss / s4M2DerivedLoss : 0
+print("  M-2 実測：完了 \(s4M2ExcLots)／\(s4M2CtlLots) ロット  平均歩留まり 異常あり \(num(s4M2ExcMean, 4))・対照 \(num(s4M2CtlMean, 4))  実損 \(num(s4M2MeasuredLoss * 100, 3))pt")
+print("  M-2 派生値：excursionYieldLoss 開始 \(num(s4M2DerivedLossStart * 100, 3))pt・終了 \(num(s4M2DerivedLoss * 100, 3))pt  実損／派生値 \(num(s4M2Ratio, 3))  （W \(num(s4M2W, 0))・学習スケール \(num(s4M2Scale, 3))、旧精算式なら実損はおよそ派生値 × スケール）")
+check(s4M2ExcLots > 0 && s4M2CtlLots > 0, "S4: 異常あり・対照とも計測窓に完了ロットがある（\(s4M2ExcLots)／\(s4M2CtlLots)）")
+// 許容幅は暫定（実測を見て決める）：旧式では比が学習スケール（約 0.17）近くまで下がるので、0.75〜1.25 で区別できる
+check(s4M2Ratio >= 0.75 && s4M2Ratio <= 1.25,
+      "S4: 学習済みラインで、異常による完了ロットの平均歩留まりの低下が派生値の excursionYieldLoss に近い（比 \(num(s4M2Ratio, 3))、暫定帯 0.75〜1.25）")
+check(s4M2Ctl.fab.sim?.lots.allSatisfy { $0.excursionGoodFraction == 1 } == true,
+      "S4: 異常なしのラインでは仕掛かりロットの excursionGoodFraction は全部 1（精算は従来の式と同値）")
+let s4M2HitLots = s4M2Exc.fab.sim?.lots.filter { $0.excursionHits > 0 } ?? []
+let s4M2MissLots = s4M2Exc.fab.sim?.lots.filter { $0.excursionHits == 0 } ?? []
+check(!s4M2HitLots.isEmpty && s4M2HitLots.allSatisfy { $0.excursionGoodFraction < 1 }
+      && s4M2MissLots.allSatisfy { $0.excursionGoodFraction == 1 },
+      "S4: 原因装置を通ったロットだけ excursionGoodFraction < 1（\(s4M2HitLots.count) ロット）")
+// 品質帯・ロットカードの良品率は、分けた 2 つの積で見る
+if let s4M2Lot = s4M2HitLots.first, let progress = Engine.lotProgress(state: s4M2Exc, lotId: s4M2Lot.id) {
+    check(abs(progress.expectedGoodFraction - s4M2Lot.goodFraction * s4M2Lot.excursionGoodFraction) < 1e-12,
+          "S4: LotProgress の良品率は goodFraction × excursionGoodFraction")
+    if let rate = progress.lastInspectionDefectRate {
+        let expected = (1 - s4M2Lot.goodFraction * s4M2Lot.excursionGoodFraction) * Engine.derived(state: s4M2Exc).detectionRate
+        check(abs(rate - expected) < 1e-12, "S4: 推定不良率は (1 − goodFraction × excursionGoodFraction) × 検出率")
+    }
+}
+
+print("== S4. Lot の decode 互換 ==")
+guard var s4Lot = GameState.initial().fab.sim?.lots.first else { fail("S4: 新規ゲームにロットが無い") }
+s4Lot.excursionGoodFraction = 0.8
+let s4LotEncoder = JSONEncoder()
+guard let s4LotData = try? s4LotEncoder.encode(s4Lot),
+      var s4LotObject = (try? JSONSerialization.jsonObject(with: s4LotData)) as? [String: Any]
+else { fail("S4: Lot を辞書化できない") }
+check((try? JSONDecoder().decode(Lot.self, from: s4LotData)) == s4Lot, "S4: Lot は encode → decode で一致（excursionGoodFraction 0.8 も保持）")
+s4LotObject.removeValue(forKey: "excursionGoodFraction")
+let s4LotOld = (try? JSONSerialization.data(withJSONObject: s4LotObject)).flatMap { try? JSONDecoder().decode(Lot.self, from: $0) }
+check(s4LotOld?.excursionGoodFraction == 1.0 && s4LotOld?.id == s4Lot.id && s4LotOld?.goodFraction == s4Lot.goodFraction,
+      "S4: excursionGoodFraction キーの無いロットは 1.0 で読める（ほかの値は保持）")
+
+Engine.excursionRandomUnit = { 0.999_999 }
+Engine.eventRandomUnit = s4SavedEventRandom
+
+// MARK: - DL: デッドロック修正（案B・フロー型搬送、design/deadlock-fix-plan-2026-12-06.md §8.2）
+
+// この節も異常の通常抽選と市場イベントが当たらない値に固定して回し、最後に戻す（結果を決定的にするため）
+let dlSavedEventRandom = Engine.eventRandomUnit
+let dlSavedExcursionRandom = Engine.excursionRandomUnit
+Engine.excursionRandomUnit = { 0.999_999 }
+Engine.eventRandomUnit = { 0.999_999 }
+let dlStart = Date()
+
+/// diag2・diag5 と同じ律速増設：Engine.derived の律速工程について、買える最安機種のうち
+/// Engine.lineWPHAfterAdding が今のラインWPH を上回るものを Engine.buy で 1 台買う（自動配置）。
+/// 買った装置（配置されたもの）を返す。買えなければ nil
+func dlBuyBottleneck(_ s: inout GameState) -> ToolInstance? {
+    let derived = Engine.derived(state: s)
+    guard let process = derived.bottleneck else { return nil }
+    let beforeIds = Set(s.fab.placed.map { $0.id })
+    let candidates = Catalog.equipment
+        .filter { $0.process == process && Engine.buyBlockReason(state: s, modelId: $0.id) == nil }
+        .map { (model: $0, price: Engine.purchasePriceYen(state: s, model: $0)) }
+        .sorted { $0.price < $1.price }
+    for candidate in candidates where Engine.lineWPHAfterAdding(state: s, modelId: candidate.model.id) > derived.lineWPH {
+        guard Engine.buy(state: &s, modelId: candidate.model.id) else { return nil }
+        return s.fab.placed.first { !beforeIds.contains($0.id) }
+    }
+    return nil
+}
+
+func dlCompletedLots(_ s: GameState) -> Int { s.stats.completedLots }
+
+print("== DL-1. デッドロック再現テスト（自動配置・30 分セッション×10、diag5） ==")
+var dl1State = GameState.initial()
+guard let dl1Bought = dlBuyBottleneck(&dl1State) else { fail("DL-1: 律速工程の増設（自動配置）ができない") }
+print("  増設: \(dl1Bought.modelId) を (\(dl1Bought.origin.x),\(dl1Bought.origin.y)) に自動配置  ラインWPH \(num(Engine.derived(state: dl1State).lineWPH, 3))")
+var dl1Deltas: [Int] = []
+var dl1DeadlockedSessions: [Int] = []
+for session in 1...10 {
+    let before = dlCompletedLots(dl1State)
+    for _ in 0..<1_800 { Engine.tick(state: &dl1State, dtRealSeconds: 1.0) }
+    dl1Deltas.append(dlCompletedLots(dl1State) - before)
+    if Engine.isSimDeadlocked(state: dl1State) { dl1DeadlockedSessions.append(session) }
+}
+print("  セッションごとの完了増分: \(dl1Deltas.map(String.init).joined(separator: ", "))")
+check(dl1Deltas.allSatisfy { $0 > 0 },
+      "DL-1(a): 律速増設後の 30 分セッション 10 回すべてで完了ロットが増える（増分 \(dl1Deltas.map(String.init).joined(separator: "・"))）")
+check(dl1DeadlockedSessions.isEmpty,
+      "DL-1(a): どのセッションの終わりでも isSimDeadlocked が偽（真になったセッション \(dl1DeadlockedSessions.map(String.init).joined(separator: "・"))）")
+
+print("== DL-1. デッドロック再現テスト（オフライン 4.5 時間を挟む、diag2） ==")
+var dl1OffState = GameState.initial()
+guard dlBuyBottleneck(&dl1OffState) != nil else { fail("DL-1: 律速工程の増設（自動配置）ができない（オフライン版）") }
+let dl1OffFirstBefore = dlCompletedLots(dl1OffState)
+for _ in 0..<1_800 { Engine.tick(state: &dl1OffState, dtRealSeconds: 1.0) }
+let dl1OffFirstDelta = dlCompletedLots(dl1OffState) - dl1OffFirstBefore
+let dl1OffReport = Engine.offlineProgress(state: &dl1OffState, elapsedRealSeconds: 4.5 * 3_600)
+let dl1OffSecondBefore = dlCompletedLots(dl1OffState)
+for _ in 0..<1_800 { Engine.tick(state: &dl1OffState, dtRealSeconds: 1.0) }
+let dl1OffSecondDelta = dlCompletedLots(dl1OffState) - dl1OffSecondBefore
+print("  プレイ 30 分: 完了 +\(dl1OffFirstDelta) / オフライン 4.5 時間: 売上 \(num(dl1OffReport.revenueYen, 0)) 円 / プレイ 30 分（2 回目）: 完了 +\(dl1OffSecondDelta)")
+check(dl1OffSecondDelta > 0,
+      "DL-1(b): プレイ 30 分 → オフライン 4.5 時間 → プレイ 30 分の 2 回目のプレイで完了ロットが増える（+\(dl1OffSecondDelta)）")
+
+print("== DL-1. デッドロック再現テスト（追加 D1 の明示配置 3 通り） ==")
+// P3 別ライン節と同じ作り方：テンプレート（starter16）に D1 を 1 台足し、layout.placed で明示配置する。
+// 旧方式（ブロッキング搬送）では (1,12) は復元直後に、(5,13) は 15,323 step で凍結していた
+for origin in [GridPoint(x: 1, y: 12), GridPoint(x: 5, y: 13), GridPoint(x: 13, y: 12)] {
+    let label = "(\(origin.x),\(origin.y))"
+    var initial = GameState.initial()
+    let extraD1 = EquipmentInstance(modelId: "D1", level: 1, purchasedAt: t0)
+    initial.fab.equipment.append(extraD1)
+    let template = LayoutTemplate.starter16(equipment: GameState.initial().fab.equipment)
+    guard let placedD1 = template.layout.placed(ToolInstance(instance: extraD1), origin: origin, rotation: 0,
+                                                among: template.placed)
+    else { fail("DL-1(c): 追加 D1 を \(label) に配置できない") }
+    var sim = SimCore(state: initial, tools: template.placed + [placedD1], layout: template.layout)
+    sim.wipCap = SimCore.operatingWipCap(layout: template.layout)
+    var windowDeltas: [Int] = []
+    var firstDeadlockStep: Int? = nil
+    var stepCount = 0
+    for _ in 0..<5 {
+        let before = sim.stats.completedLots
+        for _ in 0..<6_000 {
+            sim.step()
+            stepCount += 1
+            if firstDeadlockStep == nil && sim.isDeadlocked { firstDeadlockStep = stepCount }
+        }
+        windowDeltas.append(sim.stats.completedLots - before)
+    }
+    print("  追加 D1 \(label): 窓（6,000 step）ごとの完了増分 \(windowDeltas.map(String.init).joined(separator: ", ")) / 最大 WIP \(sim.wipCap)")
+    check(windowDeltas.allSatisfy { $0 > 0 },
+          "DL-1(c): 追加 D1 \(label) の 30,000 step で、6,000 step の窓すべてで完了ロットが増える（\(windowDeltas.map(String.init).joined(separator: "・"))）")
+    check(firstDeadlockStep == nil,
+          "DL-1(c): 追加 D1 \(label) の 30,000 step を通して isDeadlocked が真にならない（最初に真になった step \(firstDeadlockStep.map(String.init) ?? "なし")）")
+}
+
+print("== DL-2. 不変条件（設計 §3.5、テンプレート 20,000 step） ==")
+/// 不変条件 I-1・I-2・I-4・I-6 を確かめ、崩れていればその内容を返す（崩れていなければ nil）
+func dlInvariantViolation(_ sim: SimCore) -> String? {
+    for id in sim.lotReleaseOrder {
+        guard let lot = sim.lots[id] else { continue }
+        switch lot.location {
+        case .rail(let cellIndex, let progress):
+            let lastIndex = lot.path.count - 1
+            if cellIndex < lastIndex && progress >= 0.999 {
+                return "I-1: 途中のセルで止まっているロット \(lot.id)（cellIndex \(cellIndex)／最終 \(lastIndex)、progress \(progress)）"
+            }
+            if progress >= 0.999 && cellIndex != lastIndex {
+                return "I-2: progress \(progress) のロット \(lot.id) が最終セルにいない（cellIndex \(cellIndex)／最終 \(lastIndex)）"
+            }
+        case .port(let toolId, let portIndex):
+            guard let tool = sim.tools.first(where: { $0.id == toolId }) else {
+                return "I-4: ロット \(lot.id) のポートの装置 \(toolId) が無い"
+            }
+            guard portIndex >= 0 && portIndex < tool.ports.count else {
+                return "I-4: ロット \(lot.id) のポート番号 \(portIndex) が装置 \(tool.modelId) の範囲外（ポート \(tool.ports.count) 個）"
+            }
+            if tool.ports[portIndex].lotId != lot.id {
+                return "I-4: ロット \(lot.id) は \(tool.modelId) のポート \(portIndex) にいるはずが、ポート側は \(tool.ports[portIndex].lotId.map { "\($0)" } ?? "空")"
+            }
+        default:
+            break
+        }
+    }
+    for tool in sim.tools {
+        for (portIndex, port) in tool.ports.enumerated() {
+            guard let lotId = port.lotId else { continue }
+            guard let lot = sim.lots[lotId] else {
+                return "I-4: \(tool.modelId) のポート \(portIndex) のロット \(lotId) が sim に無い"
+            }
+            if lot.location != .port(toolId: tool.id, portIndex: portIndex) {
+                return "I-4: \(tool.modelId) のポート \(portIndex) のロット \(lotId) の location が \(lot.location)"
+            }
+        }
+    }
+    if sim.lots.count > sim.wipCap {
+        return "I-6: ロット数 \(sim.lots.count) が WIP 上限 \(sim.wipCap) を超えた"
+    }
+    return nil
+}
+let dl2State = GameState.initial()
+let dl2Template = LayoutTemplate.starter16(equipment: dl2State.fab.equipment)
+var dl2Sim = SimCore(state: dl2State, tools: dl2Template.placed, layout: dl2Template.layout)
+dl2Sim.wipCap = SimCore.operatingWipCap(layout: dl2Template.layout)
+var dl2MaxLots = 0
+for step in 1...20_000 {
+    dl2Sim.step()
+    if let violation = dlInvariantViolation(dl2Sim) {
+        fail("DL-2: step \(step) で不変条件が崩れた: \(violation)")
+    }
+    if dl2Sim.isDeadlocked {
+        fail("DL-2: step \(step) で isDeadlocked が真になった（WIP \(dl2Sim.lots.count)、停止セル \(dl2Sim.deadlockCells.count)）")
+    }
+    dl2MaxLots = max(dl2MaxLots, dl2Sim.lots.count)
+}
+print("  20,000 step: 完了 \(dl2Sim.stats.completedLots) ロット / 最大 WIP \(dl2MaxLots)（上限 \(dl2Sim.wipCap)）")
+check(dl2Sim.stats.completedLots > 0, "DL-2: テンプレートの 20,000 step でロットが完了している（\(dl2Sim.stats.completedLots) ロット）")
+check(true, "DL-2: 20,000 step の毎 step で I-1（途中のセルの progress < 0.999）・I-2（progress ≥ 0.999 は最終セル）・I-4（ポートとロットの 1 対 1）・I-6（ロット数 ≤ WIP 上限）が成り立つ")
+check(true, "DL-2: 20,000 step を通して isDeadlocked が偽")
+
+print("== DL-3. 旧セーブ（fixture-v4）の回復 ==")
+// R1 節でデコードした fixture-v4.json（旧方式で保存した凍結中のセーブ）を、そのまま Engine.tick で進める
+var dl3State = r1FixtureState
+guard let dl3Snapshot = dl3State.fab.sim else { fail("DL-3: fixture-v4 に sim が無い") }
+let dl3CompletedBefore = dl3Snapshot.stats.completedLots
+// 途中のセルに progress 1 でいたロット（旧方式の停止状態）
+var dl3Stuck: [UUID: LotLocation] = [:]
+for lot in dl3Snapshot.lots {
+    if case .rail(let cellIndex, let progress) = lot.location, progress >= 0.999, cellIndex < lot.path.count - 1 {
+        dl3Stuck[lot.id] = lot.location
+    }
+}
+print("  読み込み直後: ロット \(dl3Snapshot.lots.count) / 完了 \(dl3CompletedBefore) / 途中のセルに progress 1 でいるロット \(dl3Stuck.count) 件")
+check(!dl3Stuck.isEmpty, "DL-3: fixture-v4 に途中のセルで progress 1 のロットがある（\(dl3Stuck.count) 件）")
+for _ in 0..<400 { Engine.tick(state: &dl3State, dtRealSeconds: 30) }
+guard let dl3After = dl3State.fab.sim else { fail("DL-3: tick 後に sim が無い") }
+let dl3AfterLots = Dictionary(uniqueKeysWithValues: dl3After.lots.map { ($0.id, $0) })
+let dl3StillStuck = dl3Stuck.filter { id, location in dl3AfterLots[id]?.location == location }
+let dl3Gone = dl3Stuck.keys.filter { dl3AfterLots[$0] == nil }.count
+print("  tick 400 回（dt 30）後: 完了 \(dl3After.stats.completedLots) / 対象ロットのうち sim から消えた（出荷済み） \(dl3Gone) 件・位置が変わった \(dl3Stuck.count - dl3Gone - dl3StillStuck.count) 件・動いていない \(dl3StillStuck.count) 件")
+check(dl3After.stats.completedLots > dl3CompletedBefore,
+      "DL-3: fixture-v4 を読み込んで tick を回すと sim の完了ロット数が増える（\(dl3CompletedBefore) → \(dl3After.stats.completedLots)）")
+check(dl3StillStuck.isEmpty,
+      "DL-3: 途中のセルに progress 1 でいたロット \(dl3Stuck.count) 件がすべて動いた（位置が変わった、または完了した。動いていない \(dl3StillStuck.count) 件）")
+
+print("  DL 節の所要時間: \(num(Date().timeIntervalSince(dlStart), 1)) 秒")
+Engine.excursionRandomUnit = dlSavedExcursionRandom
+Engine.eventRandomUnit = dlSavedEventRandom
 
 print("HEADLESS CHECK PASSED")

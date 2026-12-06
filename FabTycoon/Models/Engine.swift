@@ -126,6 +126,13 @@ struct OfflineReport: Identifiable, Equatable {
     var producedWafers: Double
     var goodChips: Double
     var revenueYen: Double
+    /// 不在中にラインが止まっていた（寸断・デッドロック・スループット0。SimOfflineReport.lineJammed と同じ）。S3
+    var lineJammed: Bool = false
+    /// 不在の前後のライン歩留まり（理論値、derived.lineYield。HUD と同じ物差し）。S3
+    var yieldBefore: Double = 0
+    var yieldAfter: Double = 0
+    /// 不在中に完了した研究（研究は同時 1 本なので多くて 1 件。GameStore が研究の精算結果から入れる）。S3
+    var completedResearchId: String? = nil
 }
 
 enum BuyBlockReason: Equatable {
@@ -194,10 +201,14 @@ enum Engine {
     static let expansionSlotCount = 4
     /// 歩留まり異常：新規開始から発生しない期間（ゲーム内時間。実24分相当）
     static let excursionGraceGameHours = 240.0
-    /// 歩留まり異常：発生間隔の期待値（ゲーム内時間。実2.5時間相当）
-    static let excursionMeanIntervalGameHours = 1_500.0
-    /// 歩留まり異常：解決後、次が発生するまでの最短間隔（ゲーム内時間。実1.5時間相当）
-    static let excursionCooldownGameHours = 900.0
+    /// 歩留まり異常：発生間隔の期待値（ゲーム内時間。実1.5時間相当。S4 で 1,500 → 900）
+    static let excursionMeanIntervalGameHours = 900.0
+    /// 歩留まり異常：解決後、次が発生するまでの最短間隔（ゲーム内時間。実1時間相当。S4 で 900 → 600）
+    static let excursionCooldownGameHours = 600.0
+    /// 導入の異常：ミッション完了（tutorialStep >= 5）後に確定で起こす最早時刻（ゲーム内時間。実6分相当）
+    static let guidedExcursionEarliestGameHours = 60.0
+    /// 導入の異常：ミッション途中（tutorialStep >= 1）でも確定で起こす救済時刻（ゲーム内時間。実20分相当）
+    static let guidedExcursionFallbackGameHours = 200.0
     /// 歩留まり異常：対策費用の下限
     static let excursionMinimumCostYen = 5_000_000.0
     /// 歩留まり異常の発生抽選用の乱数源（0以上1未満）。テストで差し替え可能
@@ -785,17 +796,22 @@ enum Engine {
         baseOfflineEfficiency + researchEffects(state: state).offlineEfficiencyAddition
     }
 
-    /// オフライン進行（§1.8 のハイブリッド方式）。OfflineProgress.advance の結果を OfflineReport に詰め替える
+    /// オフライン進行（§1.8 のハイブリッド方式）。OfflineProgress.advance の結果を OfflineReport に詰め替える。
+    /// 詰め替えはここ 1 か所（GameStore もこれを呼ぶ。S3）。完了した研究は呼び出し側が completedResearchId に入れる
     static func offlineProgress(state: inout GameState, elapsedRealSeconds: Double) -> OfflineReport {
         // OfflineProgress は fab.sim をそのまま使うので、先に配置と整合させておく
         state.fab.sim = reconciledSnapshot(state: &state)
+        let yieldBefore = derived(state: state).lineYield
         let report = OfflineProgress.advance(state: &state, elapsedRealSeconds: elapsedRealSeconds)
         return OfflineReport(
             elapsedSeconds: report.elapsedRealSeconds,
             effectiveSeconds: report.effectiveRealSeconds,
             producedWafers: report.releasedWafers,
             goodChips: report.goodChips,
-            revenueYen: report.netYen
+            revenueYen: report.netYen,
+            lineJammed: report.lineJammed,
+            yieldBefore: yieldBefore,
+            yieldAfter: derived(state: state).lineYield
         )
     }
 
@@ -955,6 +971,8 @@ enum Engine {
 
     /// 購入できない理由（対応ノード外・研究が必要）
     static func lockReasons(model: EquipmentModel, state: GameState) -> [String] {
+        // 対応ノードが1つも稼働できない装置は、ノード・研究の理由を出さずに1行だけ返す（設計 §2.1.3）
+        if Catalog.isFutureModel(model) { return ["次のアップデートで追加"] }
         let nodeId = state.fab.currentNodeId
         // 解放研究があり、完了済みか
         let researchDone = model.unlockResearchId.map { state.research.completedIds.contains($0) } ?? false
@@ -1413,6 +1431,8 @@ enum Engine {
             sellInventory(state: &state, priceYen: derived(state: state).currentPriceYen)
         }
         state.currentProductId = productId
+        // M-4：精算単価（オフラインの固定価格）を新しい製品の価格に置き直す（tick の 0.1 ずつの寄せを待たない）
+        state.market.recentAvgPriceYen = derived(state: state).currentPriceYen
         return true
     }
 
@@ -1446,7 +1466,7 @@ enum Engine {
     // MARK: ノード切替
 
     /// ノードの解放に必要な研究の解放キー（キーが無いノードは研究不要）
-    private static let nodeUnlockKeys: [String: String] = ["n14": "node14"]
+    private static let nodeUnlockKeys: [String: String] = ["n14": "node14", "n7": "node7"]
 
     /// ノードを解放する研究（研究不要・未実装なら nil）
     static func nodeUnlockResearch(nodeId: String) -> ResearchSpec? {
@@ -1464,7 +1484,7 @@ enum Engine {
     static func nodeSwitchBlockReason(state: GameState, toNodeId: String) -> String? {
         guard let node = Catalog.node(id: toNodeId) else { return "不明なノードです" }
         if toNodeId == state.fab.currentNodeId { return "現在のノードです" }
-        guard Catalog.isPlayable(nodeId: toNodeId) else { return "\(node.displayName)は今後のアップデートで解放されます" }
+        guard Catalog.isPlayable(nodeId: toNodeId) else { return "\(node.displayName)は次のアップデートで解放されます" }
         if !isNodeUnlocked(state: state, nodeId: toNodeId) {
             let researchName = nodeUnlockResearch(nodeId: toNodeId)?.name ?? "\(node.displayName)プロセス"
             return "研究「\(researchName)」が必要です"
@@ -1586,6 +1606,8 @@ enum Engine {
         state.fab.placed = tools
         state.fab.sim = SimCore.freshSnapshot(state: state, tools: tools, layout: state.fab.layout)
         evaluateMilestones(state: &state)
+        // M-4：精算単価（オフラインの固定価格）を新しいノード・製品の価格に置き直す（tick の 0.1 ずつの寄せを待たない）
+        state.market.recentAvgPriceYen = derived(state: state).currentPriceYen
     }
 
     // MARK: 国庫補助金
@@ -1894,10 +1916,13 @@ enum Engine {
         return Catalog.excursion(id: excursion.specId)
     }
 
-    /// 稼働中の検査装置の最良グレード（Q1=1、Q2=2、Q3=3、検査なし=0）
+    /// 稼働中の検査装置の最良グレード（Q1=1、Q2=2、Q3=3、検査なし=0）。
+    /// レイアウト上で未接続の装置は数えない（L-5。excursionCauseTools と同じ除き方）
     static func bestInspectionGrade(state: GameState) -> Int {
         let nodeId = state.fab.currentNodeId
+        let excluded = unconnectedToolIds(state: state)
         let best = installedTools(state: state)
+            .filter { !excluded.contains($0.id) }
             .compactMap { Catalog.model(id: $0.modelId) }
             .filter { $0.process == .inspection && isActive($0, nodeId: nodeId) }
             .map { $0.detectionBase }
@@ -1916,6 +1941,9 @@ enum Engine {
         // 稼働中装置のある工程。原因工程は装置を売っていても候補から外さない
         var pool = ProcessType.allCases.filter { d.units($0) > 0 }
         if !pool.contains(cause) { pool.append(cause) }
+        pool.sort { $0.order < $1.order }
+        let n = pool.count
+        guard let ci = pool.firstIndex(of: cause) else { return [] }
 
         let gradeCount: Int
         switch bestInspectionGrade(state: state) {
@@ -1923,21 +1951,42 @@ enum Engine {
         case 2: gradeCount = 2
         default: gradeCount = 3
         }
-        let count: Int
-        switch excursion.hintsRevealed {
-        case ...0: count = pool.count
-        case 1: count = gradeCount
-        case 2: count = max(1, gradeCount - 1)
-        default: count = 1
+        // ヒント段階ごとの件数（0 段＝全工程）
+        func stageCount(_ stage: Int) -> Int {
+            switch stage {
+            case ...0: return n
+            case 1: return min(gradeCount, n)
+            case 2: return min(max(1, gradeCount - 1), n)
+            default: return 1
+            }
         }
 
-        // 原因工程に近い工程から順に残す（同点は上流側を優先）
-        let ranked = pool.sorted { a, b in
-            let da = abs(a.order - cause.order)
-            let db = abs(b.order - cause.order)
-            return da != db ? da < db : a.order < b.order
+        // L-4（設計 §2.4.3）：原因を含む連続窓を、異常ごとの固定シードでずらす。
+        // 段が進んで件数が減る時は、前の段の窓の内側に収める（前の段に無かった工程は後から出ない）
+        let seed = excursionCandidateSeed(excursion)
+        var start = 0
+        var count = n
+        let lastStage = min(max(excursion.hintsRevealed, 0), 3)
+        if lastStage >= 1 {
+            for stage in 1...lastStage {
+                let next = stageCount(stage)
+                guard next < count else { continue }
+                let lo = max(start, ci - next + 1)
+                let hi = min(ci, start + count - next)
+                start = hi >= lo ? lo + seed % (hi - lo + 1) : min(max(lo, 0), n - next)
+                count = next
+            }
         }
-        return ranked.prefix(count).sorted { $0.order < $1.order }
+        return Array(pool[start..<(start + count)])
+    }
+
+    /// 候補の窓をずらすシード。セーブ内の値（発生時刻・原因装置 id の先頭バイト）だけから決め、
+    /// 保存・再読込で変わらない（hashValue・Hasher はプロセスごとに値が変わるので使わない）
+    static func excursionCandidateSeed(_ excursion: ActiveExcursion) -> Int {
+        let hours = excursion.startedAtGameHours.isFinite ? excursion.startedAtGameHours.rounded() : 0
+        let hourPart = Int(min(max(hours, 0), 1_000_000_000))
+        let toolPart = Int(excursion.causeToolId?.uuid.0 ?? 0)
+        return hourPart + toolPart
     }
 
     /// 対策費用
@@ -2010,23 +2059,49 @@ enum Engine {
 
     /// 発生抽選。発生間隔の期待値どおりになるよう、経過時間に比例した確率で発生させる
     private static func maybeStartExcursion(state: inout GameState, dtGameHours: Double, derived: DerivedState) {
+        if startGuidedExcursionIfDue(state: &state, derived: derived) { return }
         guard state.activeExcursion == nil,
               state.gameHoursElapsed >= state.nextExcursionEarliestGameHours,
               derived.lineWPH > 0
         else { return }
         let p = min(dtGameHours / excursionMeanIntervalGameHours, 1)
         guard excursionRandomUnit() < p else { return }
+        startExcursionUniformly(state: &state, derived: derived)
+    }
+
+    /// 導入の異常（設計 §2.4.2）：新規ゲームの序盤に1回だけ、抽選を経ずに確定で起こす。
+    /// ミッション完了（tutorialStep >= 5）なら 60 ゲーム時間、途中（tutorialStep >= 1）でも 200 ゲーム時間で起こす。
+    /// tutorialStep == 0（ミッション未着手）では起こさない。グレース（nextExcursionEarliestGameHours）は見ない
+    @discardableResult
+    private static func startGuidedExcursionIfDue(state: inout GameState, derived: DerivedState) -> Bool {
+        guard !state.stats.guidedExcursionDone,
+              state.activeExcursion == nil,
+              derived.lineWPH > 0
+        else { return false }
+        let step = state.stats.tutorialStep
+        let hours = state.gameHoursElapsed
+        let due = (step >= 5 && hours >= guidedExcursionEarliestGameHours)
+            || (step >= 1 && hours >= guidedExcursionFallbackGameHours)
+        guard due, startExcursionUniformly(state: &state, derived: derived) else { return false }
+        state.stats.guidedExcursionDone = true
+        return true
+    }
+
+    /// 原因工程・原因装置を一様に選んで異常を発生させる。候補が無ければ false
+    @discardableResult
+    private static func startExcursionUniformly(state: inout GameState, derived: DerivedState) -> Bool {
         // 原因工程は稼働中装置のある工程から一様に選ぶ（原因装置の候補が無い工程は除く）
         let causeTools = excursionCauseTools(state: state)
         let candidates = ProcessType.allCases.filter { derived.units($0) > 0 && !(causeTools[$0] ?? []).isEmpty }
-        guard !candidates.isEmpty else { return }
+        guard !candidates.isEmpty else { return false }
         let index = min(max(Int(excursionRandomUnit() * Double(candidates.count)), 0), candidates.count - 1)
         guard let spec = Catalog.excursion(for: candidates[index]),
-              let tools = causeTools[candidates[index]] else { return }
+              let tools = causeTools[candidates[index]] else { return false }
         // 原因装置は工程内の候補から一様に選ぶ（§4・§9-7）
         let toolIndex = min(max(Int(excursionRandomUnit() * Double(tools.count)), 0), tools.count - 1)
         state.activeExcursion = ActiveExcursion(specId: spec.id, startedAtGameHours: state.gameHoursElapsed,
                                                 causeToolId: tools[toolIndex].id)
+        return true
     }
 
     // MARK: プレビュー
@@ -2541,9 +2616,9 @@ struct LotProgress: Equatable {
     /// 投入からの経過ゲーム分
     var elapsedGameMin: Double
     var waitedGameMin: Double
-    /// 期待良品率（Lot.goodFraction）
+    /// 期待良品率（Lot.goodFraction × Lot.excursionGoodFraction）
     var expectedGoodFraction: Double
-    /// 検査ステップ通過済みの場合の推定不良率 = (1 − goodFraction) × 検出率。未検査なら nil
+    /// 検査ステップ通過済みの場合の推定不良率 = (1 − goodFraction × excursionGoodFraction) × 検出率。未検査なら nil
     var lastInspectionDefectRate: Double?
     var qualityBand: LotQualityBand
 }
@@ -2563,7 +2638,8 @@ extension Engine {
     private static func lotInspectionDefectRate(state: GameState, lot: Lot, steps: [ProcessType]) -> Double? {
         let passed = steps.prefix(max(0, min(lot.stepIndex, steps.count)))
         guard passed.contains(.inspection) else { return nil }
-        return (1 - lot.goodFraction) * derived(state: state).detectionRate
+        // M-2：異常の上乗せ分（excursionGoodFraction）も品質帯に乗せる（分離前の goodFraction と同じ値）
+        return (1 - lot.goodFraction * lot.excursionGoodFraction) * derived(state: state).detectionRate
     }
 
     /// 推定不良率から品質帯を決める（未検査は none、0.10〜0.25 の中間も none）
@@ -2613,24 +2689,61 @@ extension Engine {
             destinationToolId: destinationToolId,
             elapsedGameMin: sim.currentGameMin - lot.releasedAtGameMin,
             waitedGameMin: lot.waitedGameMin,
-            expectedGoodFraction: lot.goodFraction,
+            expectedGoodFraction: lot.goodFraction * lot.excursionGoodFraction,
             lastInspectionDefectRate: defectRate,
             qualityBand: lotQualityBand(defectRate: defectRate)
         )
     }
 
+    /// 装置前の列の表示位置（deadlock-fix-plan §5.1）：列にいるロットの id → 描くセル。
+    /// 列のロット = location が .rail で最終セル（cellIndex == path.count - 1）にいて progress >= 0.999、
+    /// destination が .tool のロット。装置ごとに列のロットを sim.lots の並び（投入の古い順）に並べ、
+    /// 列のロットの中で最も長い path を 1 本選ぶ（同じ長さなら投入の最も古いロットの path）。
+    /// k 番目（0 始まり）をその path を後ろから k セル戻ったセル（path[count - 1 - k]）に置く。足りなければ先頭セル。
+    /// 列にいないロットは含めない。並びは sim.lots の順と path だけで決まり（決定的）、sim が無ければ空
+    static func railQueueSlots(state: GameState) -> [UUID: GridPoint] {
+        guard let sim = state.fab.sim else { return [:] }
+        // 装置の並びは初出順の配列で持ち、Set・辞書の反復順を使わない
+        var toolOrder: [UUID] = []
+        var queues: [UUID: [Lot]] = [:]
+        for lot in sim.lots {
+            guard case .rail(let cellIndex, let progress) = lot.location, progress >= 0.999,
+                  !lot.path.isEmpty, cellIndex == lot.path.count - 1,
+                  case .tool(let toolId)? = lot.destination else { continue }
+            if queues[toolId] == nil { toolOrder.append(toolId) }
+            queues[toolId, default: []].append(lot)
+        }
+        var result: [UUID: GridPoint] = [:]
+        for toolId in toolOrder {
+            guard let queue = queues[toolId], let first = queue.first else { continue }
+            // 最も長い path（厳密に長い時だけ更新するので、同点は投入の最も古いロットが残る）
+            var basePath = first.path
+            for lot in queue.dropFirst() where lot.path.count > basePath.count {
+                basePath = lot.path
+            }
+            let last = basePath.count - 1
+            for (k, lot) in queue.enumerated() {
+                result[lot.id] = basePath[max(0, last - k)]
+            }
+        }
+        return result
+    }
+
     /// レール滞留（§3.1 の熱色）：停止セル → そのセルが属する連続停止区間の長さ。
-    /// 停止ロット = location が .rail で progress >= 0.999 のロット（セルは lot.path[cellIndex]、範囲外は無視）。
+    /// 停止ロット = location が .rail で progress >= 0.999 のロット（範囲外の cellIndex は無視）。
+    /// 置くセルは、装置前の列のロットなら railQueueSlots のセル、それ以外（途中のセルで止まったロット＝旧セーブ・
+    /// テスト、ストッカー・出荷口行きの最終セル）は lot.path[cellIndex]。熱色はこれで列の長さを表す（deadlock-fix-plan §5.1）。
     /// 区間の定義：RailGraph の exits で隣り合う停止セル同士を向きを問わず（双方向に）結んだ連結成分。
     /// 分岐・合流で複数方向に続く場合も、辿れる停止セルはすべて同じ1区間として数える。
     /// 長さは区間内の停止セルの数（同一セルの重複は1つと数える）。sim・layout が無ければ空
     static func railCongestion(state: GameState) -> [GridPoint: Int] {
         guard let sim = state.fab.sim, let layout = state.fab.layout else { return [:] }
+        let queueSlots = railQueueSlots(state: state)
         var stopped = Set<GridPoint>()
         for lot in sim.lots {
             guard case .rail(let cellIndex, let progress) = lot.location, progress >= 0.999,
                   lot.path.indices.contains(cellIndex) else { continue }
-            stopped.insert(lot.path[cellIndex])
+            stopped.insert(queueSlots[lot.id] ?? lot.path[cellIndex])
         }
         guard !stopped.isEmpty else { return [:] }
 
@@ -2795,13 +2908,58 @@ extension Engine {
             // GameStore.advanceTutorial がイベントを受けて進める
             return false
         case 3:
-            // 増やす
-            return state.subsidy.totalInvestedYen > 0
+            // 律速に装置を置く：段 3 に入った時点からライン WPH が 0.05 以上上がり、設備投資額も増えた。
+            // 基準値は GameStore.advanceTutorial（段 2 → 3）が記録する。記録が無ければ偽
+            let memo = state.stats.noteTriggerMemo
+            guard let baseWPH = memo[tutorialBaseWPHMemoKey],
+                  let baseInvest = memo[tutorialBaseInvestMemoKey] else { return false }
+            return derived(state: state).lineWPH >= baseWPH + tutorialWPHGainThreshold
+                && state.subsidy.totalInvestedYen > baseInvest
         case 4:
-            // つなぐ（寸断が無く、ラインが流れている）
-            return isLineConnected(state: state, derived: derived(state: state))
+            // レールを延ばす：段 3 に入った時点からレールを 1 セル以上新しく敷き、
+            // 寸断が無く、ラインが流れていて、未接続の装置が無い
+            guard let baseRail = state.stats.noteTriggerMemo[tutorialBaseRailMemoKey] else { return false }
+            guard Double(state.stats.railCellsBuilt) >= baseRail + 1 else { return false }
+            let problems = layoutProblems(state: state)
+            let hasBlockingProblem = problems.contains { problem in
+                switch problem {
+                case .lineBreak, .unconnectedInput, .unconnectedOutput: return true
+                }
+            }
+            return !hasBlockingProblem && derived(state: state).lineWPH > 0
         default:
             return false
         }
+    }
+
+    /// ミッション段 3・4 の基準値（段 3 に入った時点の値）を置く noteTriggerMemo のキー
+    static let tutorialBaseWPHMemoKey = "tut.base.wph"
+    static let tutorialBaseInvestMemoKey = "tut.base.invest"
+    static let tutorialBaseRailMemoKey = "tut.base.rail"
+    /// 段 3 の達成に要るライン WPH の上昇幅
+    static let tutorialWPHGainThreshold = 0.05
+
+    /// 段 3・4 の基準値が記録済みか
+    static func hasTutorialBaseline(state: GameState) -> Bool {
+        let memo = state.stats.noteTriggerMemo
+        return memo[tutorialBaseWPHMemoKey] != nil
+            && memo[tutorialBaseInvestMemoKey] != nil
+            && memo[tutorialBaseRailMemoKey] != nil
+    }
+
+    /// 段 3・4 の基準値を現在の状態で記録する（呼ぶのは GameStore。Engine の判定は読むだけ）
+    static func recordTutorialBaseline(state: inout GameState) {
+        state.stats.noteTriggerMemo[tutorialBaseWPHMemoKey] = derived(state: state).lineWPH
+        state.stats.noteTriggerMemo[tutorialBaseInvestMemoKey] = state.subsidy.totalInvestedYen
+        state.stats.noteTriggerMemo[tutorialBaseRailMemoKey] = Double(state.stats.railCellsBuilt)
+    }
+
+    /// 起動時の基準取り直し：段 3・4 の途中で基準値の記録が無いセーブ（S2 より前のセーブ）だけ、現在値で記録する。
+    /// 段 0〜2・段 5 以後、記録済みのセーブには触らない。記録したら true
+    @discardableResult
+    static func ensureTutorialBaselineForLoadedSave(state: inout GameState) -> Bool {
+        guard (3...4).contains(state.stats.tutorialStep), !hasTutorialBaseline(state: state) else { return false }
+        recordTutorialBaseline(state: &state)
+        return true
     }
 }

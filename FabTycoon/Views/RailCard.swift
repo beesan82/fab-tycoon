@@ -80,22 +80,29 @@ struct RailCard: View {
     }
 
     /// 行列の先頭ロット。
-    /// 先頭の定義：タップしたセルが属する停止区間（railCongestion と同じ連結成分＝停止セルを RailGraph の exits で
-    /// 向きを問わず結んだもの）にいる停止ロットのうち、「停止区間の下流端に最も近い」もの。
-    /// 近さは、そのロット自身の経路（lot.path）を現在セルから進行方向へ辿って区間の外へ出るまでに通る区間内セルの数で測り、
-    /// 最小のものを先頭とする（0 ＝次のセルがもう区間外＝下流端にいる）。
-    /// 分岐・合流で下流端が複数あって同数になったら、待ち時間（waitedGameMin）が長い方、さらに id 順で決める。
+    /// 停止ロットの置き場所は Engine.railCongestion と同じ（装置前の列のロットは railQueueSlots のセル、
+    /// それ以外は lot.path[cellIndex]）。タップしたセルが属する停止区間（railCongestion と同じ連結成分＝停止セルを
+    /// RailGraph の exits で向きを問わず結んだもの）を求めてから、先頭を次のように決める。
+    /// - 区間に装置前の列のロットがいれば、その装置の列の先頭＝投入の最も古いロット（sim.lots の並びで最初。
+    ///   railQueueSlots の k = 0、次にポートへ入るロット）。装置は、タップしたセルに列のロットがいればその装置、
+    ///   いなければ区間内で投入の最も古い列のロットの装置（deadlock-fix-plan §5.1）。
+    /// - 列のロットがいない区間（途中のセルで止まったロット＝旧セーブ・テスト等）は従来どおり、
+    ///   「停止区間の下流端に最も近い」もの。近さは、そのロット自身の経路（lot.path）を現在セルから進行方向へ辿って
+    ///   区間の外へ出るまでに通る区間内セルの数で測り、最小のものを先頭とする（0 ＝次のセルがもう区間外＝下流端にいる）。
+    ///   分岐・合流で下流端が複数あって同数になったら、待ち時間（waitedGameMin）が長い方、さらに id 順で決める。
     static func headLot(state: GameState, cell: GridPoint) -> Lot? {
         guard let sim = state.fab.sim, let layout = state.fab.layout else { return nil }
+        let queueSlots = Engine.railQueueSlots(state: state)
 
-        // 停止ロットとそのセル（Engine.railCongestion と同じ判定）
-        var stoppedLots: [(lot: Lot, cellIndex: Int)] = []
+        // 停止ロットとそのセル（Engine.railCongestion と同じ判定・同じ置き場所）
+        var stoppedLots: [(lot: Lot, cellIndex: Int, point: GridPoint)] = []
         var stopped = Set<GridPoint>()
         for lot in sim.lots {
             guard case .rail(let cellIndex, let progress) = lot.location, progress >= 0.999,
                   lot.path.indices.contains(cellIndex) else { continue }
-            stoppedLots.append((lot, cellIndex))
-            stopped.insert(lot.path[cellIndex])
+            let point = queueSlots[lot.id] ?? lot.path[cellIndex]
+            stoppedLots.append((lot, cellIndex, point))
+            stopped.insert(point)
         }
         guard stopped.contains(cell) else { return nil }
 
@@ -120,9 +127,28 @@ struct RailCard: View {
             }
         }
 
-        // 下流端までの距離が最小の停止ロット
+        // 装置前の列：区間にいる列のロットの装置を決め、その装置の列で投入の最も古いロットを先頭にする
+        // （stoppedLots は sim.lots の並び＝投入の古い順。railQueueSlots と同じく destination の装置で列を分ける）
+        func queueToolId(of entry: (lot: Lot, cellIndex: Int, point: GridPoint)) -> UUID? {
+            guard queueSlots[entry.lot.id] != nil, case .tool(let toolId)? = entry.lot.destination else { return nil }
+            return toolId
+        }
+        var headToolId: UUID?
+        for entry in stoppedLots where entry.point == cell {
+            if let toolId = queueToolId(of: entry) { headToolId = toolId; break }
+        }
+        if headToolId == nil {
+            for entry in stoppedLots where component.contains(entry.point) {
+                if let toolId = queueToolId(of: entry) { headToolId = toolId; break }
+            }
+        }
+        if let headToolId {
+            return stoppedLots.first(where: { queueToolId(of: $0) == headToolId })?.lot
+        }
+
+        // 列でない場合：下流端までの距離が最小の停止ロット
         var best: (lot: Lot, distance: Int)?
-        for (lot, cellIndex) in stoppedLots where component.contains(lot.path[cellIndex]) {
+        for (lot, cellIndex, point) in stoppedLots where component.contains(point) {
             var distance = 0
             var index = cellIndex + 1
             while index < lot.path.count, component.contains(lot.path[index]) {

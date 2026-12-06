@@ -22,6 +22,10 @@ struct GameState: Codable, Equatable {
     var didShowScaleChangeNotice: Bool = false
     /// マップ再構築の告知を表示済みか（旧セーブ向け）
     var didShowMapRebuildNotice: Bool = false
+    /// マップ再構築の告知を出すべきか。R1 より前のセーブ（didShowMapRebuildNotice キーが無い）だけ true
+    var needsMapRebuildNotice: Bool = false
+    /// 新規開始の導入カードを表示済みか。キーの無い既存セーブは true（導入カードを出さない）
+    var didShowIntroCard: Bool = false
     /// 研究の進行状況
     var research: ResearchState = ResearchState()
     /// 発生中の歩留まり異常（なければ nil）
@@ -43,6 +47,8 @@ struct GameState: Codable, Equatable {
         case subsidy
         case didShowScaleChangeNotice
         case didShowMapRebuildNotice
+        case needsMapRebuildNotice
+        case didShowIntroCard
         case research
         case activeExcursion
         case nextExcursionEarliestGameHours
@@ -122,6 +128,11 @@ extension GameState {
             ?? SubsidyState(totalInvestedYen: GameState.equipmentPurchaseTotalYen(fab.equipment))
         didShowScaleChangeNotice = try container.decodeIfPresent(Bool.self, forKey: .didShowScaleChangeNotice) ?? false
         didShowMapRebuildNotice = try container.decodeIfPresent(Bool.self, forKey: .didShowMapRebuildNotice) ?? false
+        // S2：didShowMapRebuildNotice キーの有無で R1（マップ中心化）より前のセーブかを判定する
+        needsMapRebuildNotice = try container.decodeIfPresent(Bool.self, forKey: .needsMapRebuildNotice)
+            ?? !container.contains(.didShowMapRebuildNotice)
+        // S2：キーの無い既存セーブには導入カードを出さない（tutorialStep の番兵 5 と同じ作法）
+        didShowIntroCard = try container.decodeIfPresent(Bool.self, forKey: .didShowIntroCard) ?? true
         research = try container.decodeIfPresent(ResearchState.self, forKey: .research) ?? ResearchState()
         activeExcursion = try container.decodeIfPresent(ActiveExcursion.self, forKey: .activeExcursion) ?? nil
         nextExcursionEarliestGameHours = try container.decodeIfPresent(Double.self, forKey: .nextExcursionEarliestGameHours) ?? 240
@@ -420,6 +431,9 @@ struct Stats: Codable, Equatable {
     var plPrevPenaltyYen: Double = 0
     /// 前期間の粗利
     var plPrevNetYen: Double = 0
+    /// 導入の異常（序盤に1回だけ確定で起こす歩留まり異常）を起こし済みか（S4 で追加）。
+    /// 新規は false。キーの無い既存セーブは true（既存プレイヤーには起こさない）
+    var guidedExcursionDone: Bool = false
 
     enum CodingKeys: String, CodingKey {
         case totalRevenueYen
@@ -452,6 +466,7 @@ struct Stats: Codable, Equatable {
         case plPrevCogsYen
         case plPrevPenaltyYen
         case plPrevNetYen
+        case guidedExcursionDone
     }
 }
 
@@ -492,5 +507,7 @@ extension Stats {
         plPrevCogsYen = try container.decodeIfPresent(Double.self, forKey: .plPrevCogsYen) ?? defaults.plPrevCogsYen
         plPrevPenaltyYen = try container.decodeIfPresent(Double.self, forKey: .plPrevPenaltyYen) ?? defaults.plPrevPenaltyYen
         plPrevNetYen = try container.decodeIfPresent(Double.self, forKey: .plPrevNetYen) ?? defaults.plPrevNetYen
+        // 番兵：キーが無い＝S4 以前のセーブ。導入の異常は新規ゲーム専用なので、起こし済み（true）とみなす
+        guidedExcursionDone = try container.decodeIfPresent(Bool.self, forKey: .guidedExcursionDone) ?? true
     }
 }

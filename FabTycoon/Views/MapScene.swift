@@ -158,6 +158,8 @@ struct FloorDrawData {
     let bottleneckToolId: UUID?
     /// レールセルごとの混雑度（熱色レール用）
     let congestion: [GridPoint: Int]
+    /// 装置前の列にいるロット → 描くセル（Engine.railQueueSlots。deadlock-fix-plan §5.1）
+    let queueSlots: [UUID: GridPoint]
     /// レール上ロットの品質帯（FOUP の赤帯／緑帯用）
     let lotBands: [UUID: LotQualityBand]
     let stockerCapacity: Int
@@ -295,6 +297,7 @@ struct FloorDrawData {
         gameMin = sim?.currentGameMin ?? 0
 
         congestion = Engine.railCongestion(state: state)
+        queueSlots = Engine.railQueueSlots(state: state)
         var lotBands: [UUID: LotQualityBand] = [:]
         for lot in railLots {
             lotBands[lot.id] = Engine.lotQualityBand(state: state, lot: lot)
@@ -1038,10 +1041,12 @@ struct MapScene: View {
             selectedToolId = hitTool.id
             return
         }
-        // FOUP：レール上ロットのいるセル → LotCard（追跡、§4.5）
+        // FOUP：レール上ロットのいるセル → LotCard（追跡、§4.5）。
+        // 装置前の列のロットは、列の位置（railQueueSlots のセル）でも当たる（deadlock-fix-plan §5.1）
+        let queueSlots = Engine.railQueueSlots(state: store.state)
         if let lot = store.state.fab.sim?.lots.first(where: { lot in
             guard case .rail(let cellIndex, _) = lot.location, lot.path.indices.contains(cellIndex) else { return false }
-            return lot.path[cellIndex] == cell
+            return lot.path[cellIndex] == cell || queueSlots[lot.id] == cell
         }) {
             selectedToolId = nil
             onTrackLot(lot.id)
@@ -1696,12 +1701,14 @@ struct MapScene: View {
         return Self.directionArrows[(sector % 8 + 8) % 8]
     }
 
-    /// ロットの代表セル：レール上は path[cellIndex]、ポート内は装置の原点、ストッカー／投入口はそのエリアの原点
+    /// ロットの代表セル：レール上は path[cellIndex]（装置前の列のロットは railQueueSlots のセル）、
+    /// ポート内は装置の原点、ストッカー／投入口はそのエリアの原点
     static func lotAnchorCell(state: GameState, layout: FloorLayout, lotId: UUID) -> GridPoint? {
         guard let lot = state.fab.sim?.lots.first(where: { $0.id == lotId }) else { return nil }
         switch lot.location {
         case .rail(let cellIndex, _):
-            return lot.path.indices.contains(cellIndex) ? lot.path[cellIndex] : nil
+            guard lot.path.indices.contains(cellIndex) else { return nil }
+            return Engine.railQueueSlots(state: state)[lot.id] ?? lot.path[cellIndex]
         case .port(let toolId, _):
             return state.fab.placed.first(where: { $0.id == toolId })?.origin
         case .stocker:
@@ -2439,13 +2446,19 @@ struct MapScene: View {
         for lot in data.railLots {
             guard budget > 0 else { break }
             guard case .rail(let index, let progress) = lot.location, index >= 0, index < lot.path.count else { continue }
-            let a = g.center(lot.path[index])
-            let b = index + 1 < lot.path.count ? g.center(lot.path[index + 1]) : a
             let stopped = progress >= 0.999
-            // 補間は次セルの手前（0.95）まで。停止中は動かさない
-            let shown = stopped ? 1 : min(progress + advance, max(progress, 0.95))
-            let t = CGFloat(min(max(shown, 0), 1))
-            let center = CGPoint(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t)
+            let center: CGPoint
+            if let slot = data.queueSlots[lot.id] {
+                // 装置前の列のロットは、最終セルに重ねず列の位置（railQueueSlots のセル）に描く（deadlock-fix-plan §5.1）
+                center = g.center(slot)
+            } else {
+                let a = g.center(lot.path[index])
+                let b = index + 1 < lot.path.count ? g.center(lot.path[index + 1]) : a
+                // 補間は次セルの手前（0.95）まで。停止中は動かさない
+                let shown = stopped ? 1 : min(progress + advance, max(progress, 0.95))
+                let t = CGFloat(min(max(shown, 0), 1))
+                center = CGPoint(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t)
+            }
             guard bounds.insetBy(dx: -cs, dy: -cs).contains(center) else { continue }
             budget -= 1
             drawFOUP(context, center: center, width: lotWidth, height: lotHeight)

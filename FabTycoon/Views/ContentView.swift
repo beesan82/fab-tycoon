@@ -18,7 +18,8 @@ struct ContentView: View {
     @State private var libraryNoteId: String?
     /// 123 オーバーレイ（UserDefaults に保存、セーブには入れない。切替は経営カード）
     @AppStorage("showNumbersOverlay") private var showNumbers = false
-    @State private var welcomePresented = false
+    /// 表示中のようこそカード（導入カード／移行告知。同時に 1 枚）
+    @State private var welcomeKind: WelcomeCardKind?
     @State private var settingsPresented = false
     @State private var focusNonce = 0
     /// 追跡中の FOUP が画面外にあるときの方向矢印（MapScene から。画面内・追跡なしは nil）
@@ -116,7 +117,8 @@ struct ContentView: View {
             FacilitySheetView(kind: kind, glossaryTargetId: glossaryTargetId, expandNoteId: libraryNoteId)
                 .environmentObject(store)
         }
-        .sheet(isPresented: $settingsPresented) {
+        // 設定から新規開始した後は、設定を閉じたところで導入カードを出す（設計 §2.2.1 の表「設定から新規開始」）
+        .sheet(isPresented: $settingsPresented, onDismiss: presentWelcomeIfNeeded) {
             SettingsView()
                 .environmentObject(store)
         }
@@ -130,10 +132,14 @@ struct ContentView: View {
                                })
             .environmentObject(store)
         }
-        .sheet(isPresented: $welcomePresented) {
-            WelcomeCardView {
-                store.dismissWelcomeCard()
-                welcomePresented = false
+        // 導入カード → 移行告知の順に 1 枚ずつ。閉じたら次の 1 枚を確かめる
+        .sheet(item: $welcomeKind, onDismiss: presentWelcomeIfNeeded) { kind in
+            WelcomeCardView(kind: kind) {
+                switch kind {
+                case .intro: store.dismissIntroCard()
+                case .mapRebuild: store.dismissWelcomeCard()
+                }
+                welcomeKind = nil
             }
             .environmentObject(store)
         }
@@ -428,11 +434,20 @@ struct ContentView: View {
         }
     }
 
+    /// 次に出すようこそカード：導入カードが先、移行告知が後
+    private var pendingWelcomeKind: WelcomeCardKind? {
+        if store.shouldShowIntroCard { return .intro }
+        if store.shouldShowWelcomeCard { return .mapRebuild }
+        return nil
+    }
+
     private func presentWelcomeIfNeeded() {
-        guard store.shouldShowWelcomeCard else { return }
+        guard welcomeKind == nil, pendingWelcomeKind != nil else { return }
         // 直前のシートが閉じ切ってから出す
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-            if store.shouldShowWelcomeCard { welcomePresented = true }
+            if welcomeKind == nil, store.offlineReport == nil, let kind = pendingWelcomeKind {
+                welcomeKind = kind
+            }
         }
     }
 
@@ -473,6 +488,10 @@ struct SettingsView: View {
 
     @State private var showingFirstConfirm = false
     @State private var showingSecondConfirm = false
+    /// S3：通知のオン／オフ（セーブには入れない。GameStore は NotificationScheduler.isEnabled で読む）
+    @AppStorage("notificationsEnabled") private var notificationsEnabled = false
+    /// 許可を求めて断られた（脚注で iOS の設定アプリへ案内する）
+    @State private var notificationDenied = false
 
     private var versionText: String {
         let info = Bundle.main.infoDictionary
@@ -487,6 +506,19 @@ struct SettingsView: View {
                 Section {
                     Text(versionText)
                         .monospacedDigit()
+                }
+
+                // S3（design §2.3.1）：許可ダイアログはトグルをオンにした時だけ出す
+                Section {
+                    Toggle("研究完了・放置上限を知らせる",
+                           isOn: Binding(get: { notificationsEnabled }, set: { setNotifications($0) }))
+                } header: {
+                    Text("通知")
+                } footer: {
+                    if notificationDenied {
+                        // 脚注は 1 文・句点なし（ui-redesign §3.17）
+                        Text("iOS の設定アプリで通知を許可してください")
+                    }
                 }
 
                 Section {
@@ -528,6 +560,24 @@ struct SettingsView: View {
                 Button("キャンセル", role: .cancel) {}
             } message: {
                 Text("この操作は取り消せません")
+            }
+        }
+    }
+
+    /// 通知のトグル。オンにした時だけ許可を求め、許可されなければオフに戻す。オフにしたら予約・配信済みを全部消す
+    private func setNotifications(_ on: Bool) {
+        guard on else {
+            notificationsEnabled = false
+            NotificationScheduler.cancelAll()
+            return
+        }
+        notificationsEnabled = true
+        NotificationScheduler.requestAuthorization { granted in
+            notificationsEnabled = granted
+            notificationDenied = !granted
+            if granted {
+                // 進行中の研究があれば、その完了時刻で予約する
+                store.rescheduleResearchNotification()
             }
         }
     }
@@ -573,7 +623,9 @@ extension MarketCondition {
 
 // MARK: - おかえりシート（ui-redesign §3.17）
 // 不在時間と効率、大きな数値 3 つ、いま問題があれば赤い行、OK。アドバイザーの文は出さない。
-// 「不在中に詰まっていたか」は OfflineReport に項目が無いので、復帰時点の問題で代える（§6）。
+// S3（design/improvement-plan-2026-12-06.md §2.3.2）：不在中に詰まっていたかは OfflineReport.lineJammed で赤い行に出す。
+// 歩留まりの前→後（理論値、差 0.1pt 未満は出さない）と、不在中に完了した研究の 1 行も出す。
+// 復帰時点の問題の赤い行（見る）は従来どおり残す。
 
 struct OfflineReportSheet: View {
     @EnvironmentObject private var store: GameStore
@@ -584,6 +636,9 @@ struct OfflineReportSheet: View {
     let onClose: () -> Void
     /// 赤い行の「見る」：閉じて ProblemsCard を開く
     let onShowProblems: () -> Void
+
+    /// 歩留まりの前→後を出す最小の差（0.1pt）
+    private static let yieldChangeThreshold = 0.001
 
     var body: some View {
         let efficiency = Int((Engine.offlineEfficiency(state: store.state) * 100).rounded())
@@ -605,6 +660,32 @@ struct OfflineReportSheet: View {
                           label: "投入ウェハ")
                 bigNumber(systemImage: "cpu", value: MoneyFormat.count(report.goodChips), label: "良品チップ")
                 bigNumber(systemImage: "yensign.circle", value: MoneyFormat.yen(report.revenueYen), label: "売上")
+            }
+
+            if report.lineJammed {
+                Label("不在中にラインが止まっていた", systemImage: "exclamationmark.octagon.fill")
+                    .font(.subheadline.bold())
+                    .foregroundStyle(.red)
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .padding(.horizontal, 12)
+                    .background(RoundedRectangle(cornerRadius: 10).fill(Color.red.opacity(0.12)))
+            }
+
+            if abs(report.yieldAfter - report.yieldBefore) >= Self.yieldChangeThreshold {
+                Label("歩留まり \(MoneyFormat.percent(report.yieldBefore)) → \(MoneyFormat.percent(report.yieldAfter))",
+                      systemImage: "chart.line.uptrend.xyaxis")
+                    .font(.subheadline.monospacedDigit())
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12)
+            }
+
+            if let researchId = report.completedResearchId {
+                Label("研究「\(Catalog.research(id: researchId)?.name ?? researchId)」が完了",
+                      systemImage: "flask.fill")
+                    .font(.subheadline)
+                    .foregroundStyle(.green)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12)
             }
 
             if problemsCount > 0 {

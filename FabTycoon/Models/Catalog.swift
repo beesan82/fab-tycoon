@@ -177,9 +177,9 @@ struct ProductSpec: Identifiable, Equatable {
 enum Catalog {
     static let startingNodeId = "n28"
     /// 現在稼働できるノード
-    static let playableNodeIds: Set<String> = ["n28", "n14"]
+    static let playableNodeIds: Set<String> = ["n28", "n14", "n7"]
 
-    // priceMultiplier / cogsAddition は n7 以降は将来用のデータ
+    // priceMultiplier / cogsAddition は n5 以降は将来用のデータ
     static let nodes: [NodeSpec] = [
         NodeSpec(
             id: "n28", displayName: "28nm", diesPerWafer: 100,
@@ -242,7 +242,8 @@ enum Catalog {
                        unlockResearchId: "unlock_immersion"),
         EquipmentModel(id: "L3", name: "EUV露光機", process: .lithography,
                        priceYen: 26_000_000_000, nominalWPH: 160, supportedNodeIds: ["n7", "n5", "n3", "n2"],
-                       lithoClass: .euv, yieldFactor: 0.965, unlockNote: "研究「EUV露光」"),
+                       lithoClass: .euv, yieldFactor: 0.965, unlockNote: "研究「EUV露光」",
+                       unlockResearchId: "unlock_euv"),
         EquipmentModel(id: "L4", name: "High-NA EUV露光機", process: .lithography,
                        priceYen: 55_000_000_000, nominalWPH: 180, supportedNodeIds: ["n3", "n2"],
                        lithoClass: .highNA, yieldFactor: 0.970, unlockNote: "研究「High-NA EUV」"),
@@ -376,6 +377,11 @@ enum Catalog {
 
     static func isPlayable(nodeId: String) -> Bool {
         playableNodeIds.contains(nodeId)
+    }
+
+    /// 次のアップデートで使えるようになる装置か（対応ノードが1つも稼働できない）
+    static func isFutureModel(_ model: EquipmentModel) -> Bool {
+        !model.supportedNodeIds.contains { playableNodeIds.contains($0) }
     }
 
     /// ProcessType.allCases の順に並んだパス数配列を辞書にする
@@ -621,7 +627,7 @@ enum ResearchEffect: Equatable {
     case offlineEfficiency(addition: Double)
     /// オフライン上限に加算
     case offlineCap(additionalSeconds: Double)
-    /// 解放キー（装置モデルID、または "node14"）
+    /// 解放キー（装置モデルID、または "node14"・"node7"）
     case unlock(String)
 }
 
@@ -665,6 +671,27 @@ extension Catalog {
             effectText: "稼働率 +2%",
             learningText: "装置が止まる原因には、計画的な保守のほかに「チョコ停」と呼ばれる短時間の停止の積み重ねがある。部品の摩耗を見越した予防保全と、チョコ停の原因をひとつずつ潰す改善活動で、装置が実際に動いている時間を増やせる。"
         ),
+        ResearchSpec(
+            id: "throughput_3", name: "スループット改善Ⅲ", branch: .production,
+            costYen: 8_000_000_000, durationSeconds: 3_600, prerequisiteId: "throughput_2",
+            effect: .throughput(multiplier: 1.10),
+            effectText: "全工程の処理速度 +10%",
+            learningText: "装置ごとの改善を詰めた先では、ライン全体の流し方が効いてくる。どのロットをどの装置に先に流すかを決める配車（ディスパッチ）を見直すと、装置の空き時間と仕掛かりの滞留が減り、同じ設備でより多くのウェハを流せる。"
+        ),
+        ResearchSpec(
+            id: "uptime_2", name: "稼働率向上Ⅱ", branch: .production,
+            costYen: 5_000_000_000, durationSeconds: 2_400, prerequisiteId: "uptime_1",
+            effect: .uptime(addition: 0.02),
+            effectText: "稼働率 +2%",
+            learningText: "装置の振動や温度、電流などのセンサー値を常に記録しておくと、故障の前ぶれを早めにつかめる。壊れてから直すのではなく、壊れる前に部品を替える予知保全で、突発的な停止をさらに減らせる。"
+        ),
+        ResearchSpec(
+            id: "ramp_up_1", name: "ランプアップ高速化", branch: .production,
+            costYen: 6_000_000_000, durationSeconds: 2_700, prerequisiteId: "throughput_2",
+            effect: .learnWafers(multiplier: 0.8),
+            effectText: "歩留まりの学習速度 +25%",
+            learningText: "新しいプロセスの立ち上げ（ランプアップ）では、試作ウェハの結果をどれだけ早く処理条件に反映できるかで、量産に届くまでの期間が決まる。実験の計画と評価の回し方を見直して、1回の試作から得られる情報を増やす。"
+        ),
         // 品質
         ResearchSpec(
             id: "cleanroom", name: "クリーン度向上", branch: .quality,
@@ -680,6 +707,20 @@ extension Catalog {
             effectText: "歩留まりの学習速度 +25%",
             learningText: "ウェハ洗浄は全工程の2〜3割を占めるほど頻繁に行われ、薬液や純水で微粒子・金属汚染・有機物を取り除く。洗浄条件を見直すと欠陥の原因を早く断てるため、量産立ち上げ時の歩留まり改善が速くなる。"
         ),
+        ResearchSpec(
+            id: "spc", name: "統計的工程管理（SPC）", branch: .quality,
+            costYen: 10_000_000_000, durationSeconds: 5_400, prerequisiteId: "cleaning",
+            effect: .yieldDefect(multiplier: 0.95),
+            effectText: "各装置の欠陥寄与 −5%",
+            learningText: "膜厚や線幅などの測定値を管理図に描き、ばらつきが管理限界を外れたら不良が出る前に手を打つのがSPC（統計的工程管理）。工程の小さなずれを早く見つけて直すことで、欠陥の出やすい条件のまま流すウェハを減らせる。"
+        ),
+        ResearchSpec(
+            id: "defect_map", name: "欠陥マップ解析", branch: .quality,
+            costYen: 30_000_000_000, durationSeconds: 10_800, prerequisiteId: "spc",
+            effect: .yieldDefect(multiplier: 0.93),
+            effectText: "各装置の欠陥寄与 −7%",
+            learningText: "検査で見つかった欠陥をウェハ上の位置で重ねて見ると、縁に集まる、同心円状に並ぶといった模様が現れる。模様の形から原因の装置や工程を絞り込めるので、欠陥の発生源を根本から断てる。"
+        ),
         // 運用
         ResearchSpec(
             id: "transport", name: "搬送自動化", branch: .operations,
@@ -694,6 +735,35 @@ extension Catalog {
             effect: .offlineCap(additionalSeconds: 7_200),
             effectText: "オフライン上限 +2時間",
             learningText: "装置の異常検知や搬送、ロット投入を自動化すると、夜間や休日も少人数でラインを回せる。人がいない時間にどれだけ安定して動かせるかが、無人運転の時間を延ばす鍵になる。"
+        ),
+        // S3（設計 §2.3.3）：オフライン効率 60% → 100%、上限 6 時間 → 12 時間
+        ResearchSpec(
+            id: "night_shift", name: "夜間無人運転", branch: .operations,
+            costYen: 5_000_000_000, durationSeconds: 3_600, prerequisiteId: "transport",
+            effect: .offlineEfficiency(addition: 0.20),
+            effectText: "オフライン効率 +20%",
+            learningText: "夜間の少人数体制では、装置が止まっても朝まで誰も気づかないことがある。ロットの投入順を前もって組み、異常を検知したら自動で迂回させる仕組みを整えると、人の手を待たずにラインを流し続けられる。"
+        ),
+        ResearchSpec(
+            id: "lights_out", name: "無人ファブ", branch: .operations,
+            costYen: 20_000_000_000, durationSeconds: 10_800, prerequisiteId: "night_shift",
+            effect: .offlineEfficiency(addition: 0.20),
+            effectText: "オフライン効率 +20%",
+            learningText: "照明を落としたまま動くことから「ライツアウト」と呼ばれる無人工場では、搬送・投入・装置の段取りから一次の異常対応までを機械が受け持つ。人は遠隔で状況を見張り、判断が要る場面にだけ入る。"
+        ),
+        ResearchSpec(
+            id: "offline_cap_2", name: "オフライン上限Ⅱ", branch: .operations,
+            costYen: 6_000_000_000, durationSeconds: 3_600, prerequisiteId: "offline_cap_1",
+            effect: .offlineCap(additionalSeconds: 10_800),
+            effectText: "オフライン上限 +3時間",
+            learningText: "無人で回せる時間を延ばすには、材料やガス、薬液の補充が途切れないことが欠かせない。消費量から補充の時期を割り出し、自動供給の容量を増やしておくと、長い時間人が離れてもラインが止まらない。"
+        ),
+        ResearchSpec(
+            id: "offline_cap_3", name: "オフライン上限Ⅲ", branch: .operations,
+            costYen: 20_000_000_000, durationSeconds: 10_800, prerequisiteId: "offline_cap_2",
+            effect: .offlineCap(additionalSeconds: 10_800),
+            effectText: "オフライン上限 +3時間",
+            learningText: "装置の状態を遠隔で監視し、レシピの切り替えや軽い不具合からの復帰を自動で行えるようにすると、ファブは半日以上人の手を離れて動ける。止まる要因を一つずつ自動化で潰していくことが、連続運転を延ばす。"
         ),
         // 基盤
         ResearchSpec(
@@ -716,6 +786,20 @@ extension Catalog {
             effect: .unlock("node14"),
             effectText: "14nmプロセスを解放",
             learningText: "14nm世代では、平面トランジスタからチャネルを立体的なひれ状にしたFinFETへ移行した。ゲートがチャネルを三方から囲むため漏れ電流を抑えられる一方、工程数は大きく増え、製造の難度も一段上がる。"
+        ),
+        ResearchSpec(
+            id: "unlock_7nm", name: "7nmプロセス", branch: .platform,
+            costYen: 15_000_000_000, durationSeconds: 7_200, prerequisiteId: "unlock_14nm",
+            effect: .unlock("node7"),
+            effectText: "7nmプロセスを解放",
+            learningText: "7nm世代では、液浸露光1回では描けない細かいパターンを、露光とエッチングを何度も繰り返す多重露光で作る。工程数はさらに増えるが、EUV露光を使えば露光の回数を大きく減らせる。"
+        ),
+        ResearchSpec(
+            id: "unlock_euv", name: "EUV露光", branch: .platform,
+            costYen: 25_000_000_000, durationSeconds: 10_800, prerequisiteId: "unlock_7nm",
+            effect: .unlock("L3"),
+            effectText: "EUV露光機（L3）を解放",
+            learningText: "EUV（極端紫外線）の波長は13.5nmで、ArFの193nmより一桁以上短く、1回の露光で細かいパターンを描ける。空気にも吸収される光なので、装置の中を真空にし、レンズの代わりに多層膜の反射鏡で光を導く。"
         ),
     ]
 
