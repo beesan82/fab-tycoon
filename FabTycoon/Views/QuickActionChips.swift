@@ -98,3 +98,50 @@ struct QuickActionChips: View {
         }
     }
 }
+
+// MARK: - 常設の「戻す」（trackDRAG S0、design/connect-drag-plan-2026-12-07.md §1.8）
+// クイックチップの行の左端に置く丸ボタン。アイコンと段数だけ（新しい文字は無い）。
+// 末尾の段が「購入の段だが倉庫へ落ちる」時は、アイコンの右下に倉庫のアイコンを小さく重ねる。
+// 新しいファイルを作らない（pbxproj を触らない）ため、チップと同じファイルに置く
+
+struct UndoStackButton: View {
+    /// スタックの段数
+    let count: Int
+    /// 末尾の段を戻すと装置が倉庫へ落ちる（代金は戻らない）
+    let dropsToStorage: Bool
+    var onTap: () -> Void
+
+    var body: some View {
+        Button {
+            onTap()
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "arrow.uturn.backward")
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(Color.accentColor)
+                    .overlay(alignment: .bottomTrailing) {
+                        if dropsToStorage {
+                            Image(systemName: "archivebox.fill")
+                                .font(.caption2)
+                                .foregroundStyle(.orange)
+                                .background(Circle().fill(.background))
+                                .offset(x: 6, y: 5)
+                        }
+                    }
+                Text("\(count)")
+                    .font(.subheadline.bold().monospacedDigit())
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 14)
+            .frame(minWidth: 44, minHeight: 44)
+            .background(Capsule().fill(.regularMaterial))
+            .overlay(Capsule().strokeBorder(Color.accentColor.opacity(0.4)))
+            .shadow(color: .black.opacity(0.12), radius: 4, y: 1)
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text("戻す \(count)"))
+        .accessibilityAddTraits(.isButton)
+    }
+}

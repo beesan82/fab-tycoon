@@ -92,6 +92,51 @@ enum LinePlanner {
         return result
     }
 
+    // MARK: 手動レールの下書き（trackDRAG S2、design/connect-drag-plan-2026-12-07.md §3.1）
+
+    /// 下書きのストローク列から敷くセルを作る。ストロークを順に plannedRailCells で変換し、
+    /// 作業用のレイアウトに足していく（後のストロークは前のストロークのセルを既存レールとして扱う）。
+    /// 置けないセル（railPlacementError）は blocked に入れ、cells には入れない。
+    /// 1 セルだけのストロークはタップ：空きセルなら東向きの直線、既存（下書きを含む）レールなら何もしない。
+    /// erased[i] はストローク i から外すセル（消しゴムが下書きの上を通った分。お金は動かない）。
+    /// newCount は layout に無かったセルの数（確定で課金されるセル）。cells は同じセルを 1 回だけ持ち、
+    /// 後のストロークが描き替えたセルは後の値になる
+    static func draftRailCells(strokes: [[GridPoint]], layout: FloorLayout, tools: [ToolInstance],
+                               erased: [Set<GridPoint>] = [])
+        -> (cells: [RailCell], blocked: [GridPoint], newCount: Int) {
+        let original = layout.railIndex
+        var working = layout
+        var cells: [RailCell] = []
+        var indexByPoint: [GridPoint: Int] = [:]
+        var blocked: [GridPoint] = []
+        var blockedSet = Set<GridPoint>()
+        for (i, stroke) in strokes.enumerated() {
+            let drop = i < erased.count ? erased[i] : []
+            let planned: [RailCell]
+            if stroke.count == 1 {
+                guard let point = stroke.first, working.railIndex[point] == nil else { continue }
+                planned = [RailCell(point: point, direction: .east, kind: .straight)]
+            } else {
+                planned = plannedRailCells(stroke: stroke, layout: working)
+            }
+            for cell in planned where !drop.contains(cell.point) {
+                if working.railPlacementError(at: cell.point, among: tools) != nil {
+                    if blockedSet.insert(cell.point).inserted { blocked.append(cell.point) }
+                    continue
+                }
+                working.setRail(cell, among: tools)
+                if let index = indexByPoint[cell.point] {
+                    cells[index] = cell
+                } else {
+                    indexByPoint[cell.point] = cells.count
+                    cells.append(cell)
+                }
+            }
+        }
+        let newCount = cells.filter { original[$0.point] == nil }.count
+        return (cells, blocked, newCount)
+    }
+
     // MARK: 接続の判定（LayoutAnalysis をそのまま使う。§1-4）
 
     /// tool（位置を決めたコピー）を others と並べたとき、tool に未接続（入口・出口）が無いか
@@ -202,6 +247,10 @@ enum LinePlanner {
     /// - 範囲：フットプリントの外接矩形から searchRadius セル以内、新設 maxNewCells セルまで
     /// - 検証：計画を足した仮のレイアウトで LayoutAnalysis を通し、新しい装置に未接続が無く、
     ///   既存の問題（others だけの時の問題）に無い問題が出ないものだけを返す
+    /// - 実装（trackDRAG S1）：探索の本体は 2 点間探索 searchLink に一般化した。ここでは今までの固定値
+    ///   （始点＝範囲内の直線・角の全セルから (y, x) 順・各セルで CCW → CW、通過条件＝フットプリントに接するセル、
+    ///   終点＝既存の直線・角・合流のどれか）で searchLink を呼ぶだけで、探索の順序と出力は旧実装と同じ
+    ///   （HeadlessCheck DR-0 で旧実装の写し legacyPlanDetour と全数照合する）
     /// - Parameters:
     ///   - tools: ゴースト以外の設置中の装置（移動中の装置は除いて渡す）
     ///   - tool: 位置と回転を決めたゴーストの装置（id は他と重ならないこと）
@@ -210,37 +259,143 @@ enum LinePlanner {
                            nodeId: String, lithoClass: LithoClass) -> [RailCell]? {
         let footprint = layout.cells(of: tool)
         guard !footprint.isEmpty else { return nil }
-        let footprintSet = Set(footprint)
-        let rails = layout.railIndex
 
         // 占有（他の装置・ゴースト・固定設備）
         var occupied = layout.facilityCells()
         for other in others {
             occupied.formUnion(layout.cells(of: other))
         }
-        occupied.formUnion(footprintSet)
+        occupied.formUnion(footprint)
 
         // 探索範囲（外接矩形 ± searchRadius）
-        let xs = footprint.map { $0.x }
-        let ys = footprint.map { $0.y }
-        let minX = (xs.min() ?? 0) - searchRadius
-        let maxX = (xs.max() ?? 0) + searchRadius
-        let minY = (ys.min() ?? 0) - searchRadius
-        let maxY = (ys.max() ?? 0) + searchRadius
-        func inRange(_ p: GridPoint) -> Bool {
-            (minX...maxX).contains(p.x) && (minY...maxY).contains(p.y)
-        }
-        func isFree(_ p: GridPoint) -> Bool {
-            inRange(p) && rails[p] == nil && !occupied.contains(p) && layout.isPurchased(cell: p)
+        let bounds = LinkBounds.around(footprint, margin: searchRadius)
+
+        // 始点：範囲内の直線・角を (y, x) 順に、直交の 2 方向（CCW → CW）。
+        // 残りの条件（進行方向の先がレール・隣が空き・反対側に意図しない分岐を作らない）は searchLink が見る
+        var seeds: [LinkSeed] = []
+        let starts = layout.rails
+            .filter { bounds.contains($0.point) && ($0.kind == .straight || $0.kind == .corner) }
+            .sorted { ($0.point.y, $0.point.x) < ($1.point.y, $1.point.x) }
+        for cell in starts {
+            seeds.append(.branch(start: cell.point, direction: cell.direction.rotatedCCW))
+            seeds.append(.branch(start: cell.point, direction: cell.direction.rotatedCW))
         }
 
-        // フットプリントに 4 近傍で接するセル（ここを 1 つでも通れば新しい装置のポートになる）
-        var touching = Set<GridPoint>()
+        let search = LinkSearch(seeds: seeds,
+                                // フットプリントに 4 近傍で接するセル（ここを 1 つでも通れば新しい装置のポートになる）
+                                mustTouch: outline(of: footprint),
+                                goal: .anyMergeableRail,
+                                bounds: bounds,
+                                occupied: occupied,
+                                maxNewCells: maxNewCells,
+                                maxValidations: maxValidations)
+        let allTools = others + [tool]
+        let baseline = LayoutAnalysis.analyze(layout: layout, tools: others, nodeId: nodeId, lithoClass: lithoClass).problems
+        let result = searchLink(layout: layout, search: search) { cells in
+            passesAnalysis(cells, layout: layout, allTools: allTools, tool: tool, baseline: baseline,
+                           nodeId: nodeId, lithoClass: lithoClass)
+                ? .pass : .fail(.unconnected(toolId: tool.id))
+        }
+        if case .found(let cells) = result { return cells }
+        return nil
+    }
+
+    /// フットプリントに 4 近傍で接するセル（フットプリント自身は含めない）
+    static func outline(of footprint: [GridPoint]) -> Set<GridPoint> {
+        let inside = Set(footprint)
+        var result = Set<GridPoint>()
         for cell in footprint {
             for d in RailDirection.ordered {
                 let next = cell.moved(d)
-                if !footprintSet.contains(next) { touching.insert(next) }
+                if !inside.contains(next) { result.insert(next) }
             }
+        }
+        return result
+    }
+
+    // MARK: trackDRAG S1 2 点間探索（design/connect-drag-plan-2026-12-07.md §2.2）
+
+    /// 探索範囲（両端を含む矩形）
+    struct LinkBounds: Equatable {
+        var minX: Int
+        var maxX: Int
+        var minY: Int
+        var maxY: Int
+
+        func contains(_ p: GridPoint) -> Bool {
+            p.x >= minX && p.x <= maxX && p.y >= minY && p.y <= maxY
+        }
+
+        /// cells の外接矩形を margin セル広げたもの（cells は空でないこと）
+        static func around(_ cells: [GridPoint], margin: Int) -> LinkBounds {
+            let xs = cells.map { $0.x }
+            let ys = cells.map { $0.y }
+            return LinkBounds(minX: (xs.min() ?? 0) - margin, maxX: (xs.max() ?? 0) + margin,
+                              minY: (ys.min() ?? 0) - margin, maxY: (ys.max() ?? 0) + margin)
+        }
+    }
+
+    /// 2 点間探索の始点の種
+    enum LinkSeed: Equatable {
+        /// 既存の直線・角 start から direction へ出る（start は分岐に変える。planDetour の始点）
+        case branch(start: GridPoint, direction: RailDirection)
+        /// 空きセル first から始める（装置の脇の新しいポート。既存セルは変えない）
+        case source(first: GridPoint)
+    }
+
+    /// 2 点間探索の終点
+    enum LinkGoal: Equatable {
+        /// 既存の直線・角・合流のどれかへ合流する（planDetour と同じ）
+        case anyMergeableRail
+        /// そのセルにだけ合流する
+        case rail(GridPoint)
+    }
+
+    /// 2 点間探索の条件
+    struct LinkSearch {
+        /// この順に積む（探索の順になる）
+        var seeds: [LinkSeed]
+        /// 経路はこの集合のセルを 1 つ以上通る（空なら条件なし）
+        var mustTouch: Set<GridPoint>
+        var goal: LinkGoal
+        var bounds: LinkBounds
+        /// 通れないセル（装置・固定設備）
+        var occupied: Set<GridPoint>
+        var maxNewCells: Int
+        var maxValidations: Int
+    }
+
+    /// 候補 1 つの検証の結果
+    enum LinkCheck: Equatable {
+        case pass
+        case fail(ConnectBlock)
+    }
+
+    /// 2 点間探索の結果
+    enum LinkResult: Equatable {
+        case found([RailCell])
+        /// 経路は見つかったが検証を 1 つも通らなかった。最初の候補と、その失敗の理由
+        case rejected(first: [RailCell], reason: ConnectBlock)
+        /// 候補が 1 つも無い
+        case none
+    }
+
+    /// 2 点間の幅優先探索（旧 planDetour の本体を、始点の種・通過条件・終点・検証を引数に出したもの）。
+    /// - 種 branch：start が範囲内の直線・角で、進行方向の先がレール。最初のセル（start の direction 隣）が空きで、
+    ///   始点以外の既存レールが流れ込まず、start の反対側（direction の逆）に流れ込めるレールが無いこと
+    /// - 種 source：first が空きで、既存レールが流れ込まないこと
+    /// - 空きセルだけを通り（交差は作らない）、mustTouch を通った後、goal のレール（直線・角・合流）へ逆向きでなく入る。
+    ///   branch の種では、始点そのものへは戻らず、始点の反対側のセルを通る経路は捨てる
+    /// - 候補ごとに validate を呼び、通った最初の候補を返す。検証は maxValidations 回まで
+    private static func searchLink(layout: FloorLayout, search: LinkSearch,
+                                   validate: ([RailCell]) -> LinkCheck) -> LinkResult {
+        let rails = layout.railIndex
+        let bounds = search.bounds
+        func isFree(_ p: GridPoint) -> Bool {
+            bounds.contains(p) && rails[p] == nil && !search.occupied.contains(p) && layout.isPurchased(cell: p)
+        }
+        func touches(_ p: GridPoint) -> Bool {
+            search.mustTouch.isEmpty || search.mustTouch.contains(p)
         }
 
         // 既存レール x の出口が p を向いているか（RailGraph.exits と同じ候補の取り方）
@@ -254,8 +409,8 @@ enum LinePlanner {
             }
             return directions.contains { x.point.moved($0) == p }
         }
-        // 空きセル p に、始点以外の既存レールが流れ込む（意図しない合流になる）
-        func receivesStray(_ p: GridPoint, start: GridPoint) -> Bool {
+        // 空きセル p に、始点以外の既存レールが流れ込む（意図しない合流になる）。source の種では start は nil
+        func receivesStray(_ p: GridPoint, start: GridPoint?) -> Bool {
             for d in RailDirection.ordered {
                 let neighbor = p.moved(d)
                 guard neighbor != start, let x = rails[neighbor] else { continue }
@@ -264,46 +419,40 @@ enum LinePlanner {
             return false
         }
 
-        // 幅優先の状態：セルと「フットプリントに接したか」
+        // 幅優先の状態：セルと「通過条件のセルを通ったか」
         struct Node: Hashable {
             let point: GridPoint
             let touched: Bool
         }
-        struct Seed {
-            let start: GridPoint
-            let direction: RailDirection
-        }
         var parent: [Node: Node] = [:]
-        var seedOf: [Node: Seed] = [:]
+        var seedOf: [Node: Int] = [:]
         var depth: [Node: Int] = [:]
         var queue: [Node] = []
 
-        // 始点：範囲内の直線・角で、進行方向の先がレール（行き止まりでない）。直交の 2 方向のうち、
-        // 隣が空きで、反対側に意図しない分岐を作らない方向へ 1 セル出る
-        let starts = layout.rails
-            .filter { inRange($0.point) && ($0.kind == .straight || $0.kind == .corner) }
-            .sorted { ($0.point.y, $0.point.x) < ($1.point.y, $1.point.x) }
-        for cell in starts {
-            guard rails[cell.point.moved(cell.direction)] != nil else { continue }
-            for d in [cell.direction.rotatedCCW, cell.direction.rotatedCW] {
-                let first = cell.point.moved(d)
-                guard isFree(first), !receivesStray(first, start: cell.point) else { continue }
+        for (index, seed) in search.seeds.enumerated() {
+            let first: GridPoint
+            switch seed {
+            case .branch(let start, let d):
+                // 範囲内の直線・角で、進行方向の先がレール（行き止まりでない）
+                guard bounds.contains(start), let cell = rails[start],
+                      cell.kind == .straight || cell.kind == .corner,
+                      rails[start.moved(cell.direction)] != nil
+                else { continue }
+                first = start.moved(d)
+                guard isFree(first), !receivesStray(first, start: start) else { continue }
                 // 分岐に変えると反対側（d.opposite）へも出口ができる。そこへ流れ込めるレールがあれば使わない
-                if let other = rails[cell.point.moved(d.opposite)], other.direction != d { continue }
-                let node = Node(point: first, touched: touching.contains(first))
-                guard depth[node] == nil else { continue }
-                depth[node] = 1
-                seedOf[node] = Seed(start: cell.point, direction: d)
-                queue.append(node)
+                if let other = rails[start.moved(d.opposite)], other.direction != d { continue }
+            case .source(let cell):
+                first = cell
+                guard isFree(first), !receivesStray(first, start: nil) else { continue }
             }
+            let node = Node(point: first, touched: touches(first))
+            guard depth[node] == nil else { continue }
+            depth[node] = 1
+            seedOf[node] = index
+            queue.append(node)
         }
 
-        let allTools = others + [tool]
-        let baseline = LayoutAnalysis.analyze(layout: layout, tools: others, nodeId: nodeId, lithoClass: lithoClass).problems
-        func validate(_ cells: [RailCell]) -> Bool {
-            passesAnalysis(cells, layout: layout, allTools: allTools, tool: tool, baseline: baseline,
-                           nodeId: nodeId, lithoClass: lithoClass)
-        }
         func pathCells(to node: Node) -> [GridPoint] {
             var cells = [node.point]
             var cursor = node
@@ -314,41 +463,59 @@ enum LinePlanner {
             return cells.reversed()
         }
 
+        var firstRejected: (cells: [RailCell], reason: ConnectBlock)?
         var validations = 0
         var head = 0
         while head < queue.count {
             let node = queue[head]
             head += 1
-            guard let seed = seedOf[node], let currentDepth = depth[node] else { continue }
+            guard let seedIndex = seedOf[node], let currentDepth = depth[node] else { continue }
+            // branch の種だけが始点セル（分岐に変える）と、通ってはいけない反対側のセルを持つ
+            var start: GridPoint?
+            var forbidden: GridPoint?
+            if case .branch(let s, let d) = search.seeds[seedIndex] {
+                start = s
+                forbidden = s.moved(d.opposite)
+            }
             for d in RailDirection.ordered {
                 let next = node.point.moved(d)
-                // 合流：フットプリントに接した後、既存レール（直線・角・合流）へ逆向きでなく入る。始点そのものには戻らない
+                // 合流：通過条件を満たした後、既存レール（直線・角・合流）へ逆向きでなく入る。始点そのものには戻らない
                 if let end = rails[next] {
-                    guard node.touched, next != seed.start, inRange(next),
+                    guard node.touched, next != start, bounds.contains(next),
                           end.kind == .straight || end.kind == .corner || end.kind == .merge,
                           end.direction != d.opposite
                     else { continue }
+                    if case .rail(let goal) = search.goal, next != goal { continue }
                     let path = pathCells(to: node)
                     // 同じセルを 2 度通る経路、始点の反対側を通る経路（意図しない分岐）は捨てる
-                    guard Set(path).count == path.count,
-                          !path.contains(seed.start.moved(seed.direction.opposite))
-                    else { continue }
-                    let cells = plannedRailCells(stroke: [seed.start] + path + [next], layout: layout)
-                    if validate(cells) { return cells }
+                    guard Set(path).count == path.count else { continue }
+                    if let forbidden, path.contains(forbidden) { continue }
+                    let stroke = (start.map { [$0] } ?? []) + path + [next]
+                    let cells = plannedRailCells(stroke: stroke, layout: layout)
+                    switch validate(cells) {
+                    case .pass:
+                        return .found(cells)
+                    case .fail(let reason):
+                        if firstRejected == nil { firstRejected = (cells, reason) }
+                    }
                     validations += 1
-                    if validations >= maxValidations { return nil }
+                    if validations >= search.maxValidations { break }
                     continue
                 }
-                guard currentDepth < maxNewCells, isFree(next), !receivesStray(next, start: seed.start) else { continue }
-                let child = Node(point: next, touched: node.touched || touching.contains(next))
+                guard currentDepth < search.maxNewCells, isFree(next), !receivesStray(next, start: start) else { continue }
+                let child = Node(point: next, touched: node.touched || touches(next))
                 guard depth[child] == nil else { continue }
                 depth[child] = currentDepth + 1
                 parent[child] = node
-                seedOf[child] = seed
+                seedOf[child] = seedIndex
                 queue.append(child)
             }
+            if validations >= search.maxValidations { break }
         }
-        return nil
+        if let firstRejected {
+            return .rejected(first: firstRejected.cells, reason: firstRejected.reason)
+        }
+        return .none
     }
 
     /// 計画の検証（迂回・背骨で共通）：cells を足した仮のレイアウトで LayoutAnalysis を通し、新しい装置に未接続が無く、
@@ -370,6 +537,374 @@ enum LinePlanner {
             }
         }
         return true
+    }
+
+    // MARK: trackDRAG S1 つなぐドラッグの計画と判定（design/connect-drag-plan-2026-12-07.md §2.2・§2.3）
+
+    /// つなぐ計画の探索範囲：両端（装置はフットプリント）の外接矩形から何セル外まで見るか
+    static let connectSearchMargin = 6
+    /// つなぐ計画で新しく敷くセルの上限（200 万円 × 40 = 8,000 万円）
+    static let connectMaxNewCells = 40
+
+    /// つなぐ操作の端
+    enum ConnectEnd: Hashable {
+        case tool(UUID)
+        case rail(GridPoint)
+    }
+
+    /// resolveConnectEnd で決める端の役割
+    enum ConnectRole {
+        case start
+        case end
+    }
+
+    /// 確定できない理由
+    enum ConnectBlock: Equatable {
+        /// 始点・終点として使えない（同じ装置、寄せる先が無い等）
+        case invalidEnd
+        /// 範囲内で経路が無い
+        case noRoute
+        /// 端の装置に未接続（入口・出口）が残る
+        case unconnected(toolId: UUID)
+        /// 端の装置から次工程の装置にもストッカーにも行けない
+        case noDestination(toolId: UUID)
+    }
+
+    /// 確定はできるが、流れが弱い理由
+    enum ConnectNote: Equatable {
+        /// B の工程が A の工程の次に来ない（A のロットはこの道で B へ行かない）
+        case outOfOrder(fromRank: Int, toRank: Int)
+        /// 端の装置から次工程へはストッカー経由でしか行けない
+        case viaStocker(toolId: UUID)
+    }
+
+    enum ConnectVerdict: Equatable {
+        /// もう流れている（レールは要らない）
+        case notNeeded
+        case flows
+        case flowsWithNote(ConnectNote)
+        case blocked(ConnectBlock)
+    }
+
+    struct ConnectPlan: Equatable {
+        let from: ConnectEnd
+        let to: ConnectEnd
+        /// 敷くセル。blocked でも最初の候補があれば入る（赤で描く）
+        let rails: [RailCell]
+        let newCellCount: Int
+        let verdict: ConnectVerdict
+
+        /// 確定ボタンを押せる判定か（所持金は見ない。notNeeded は確定ではなく閉じる）
+        var canCommit: Bool {
+            switch verdict {
+            case .flows, .flowsWithNote: return !rails.isEmpty
+            case .notNeeded, .blocked: return false
+            }
+        }
+    }
+
+    /// 指のセルから始点・終点を決める（§2.1 の表）。決まらなければ nil。
+    /// - 始点：装置のフットプリントならその装置。レールのセルなら、分岐にできるセル（直線・角）はそのまま、
+    ///   それ以外は 4 近傍の直線・角のセルへ寄せる（y → x の順で最初のもの）
+    /// - 終点：始点以外の装置のフットプリント → その外周 1 セル（tools の順で最初）→ 指のセル、または 4 近傍
+    ///   （y → x の順）のうち合流できるレール（直線・角・合流）。指のセルが始点のレールなら nil
+    static func resolveConnectEnd(at cell: GridPoint, role: ConnectRole, from: ConnectEnd?,
+                                  layout: FloorLayout, tools: [ToolInstance]) -> ConnectEnd? {
+        var excluded: UUID?
+        if case .tool(let id)? = from { excluded = id }
+        if let hit = tools.first(where: { $0.id != excluded && layout.cells(of: $0).contains(cell) }) {
+            return .tool(hit.id)
+        }
+        let rails = layout.railIndex
+        let neighbors = RailDirection.ordered.map { cell.moved($0) }
+            .sorted { ($0.y, $0.x) < ($1.y, $1.x) }
+        switch role {
+        case .start:
+            guard let own = rails[cell] else { return nil }
+            if isBranchable(own) { return .rail(cell) }
+            for near in neighbors {
+                if let neighbor = rails[near], isBranchable(neighbor) { return .rail(near) }
+            }
+            return nil
+        case .end:
+            if let hit = tools.first(where: { $0.id != excluded && outline(of: layout.cells(of: $0)).contains(cell) }) {
+                return .tool(hit.id)
+            }
+            if from == ConnectEnd.rail(cell) { return nil }
+            for point in [cell] + neighbors {
+                guard let rail = rails[point], isMergeable(rail) else { continue }
+                let end = ConnectEnd.rail(point)
+                if end != from { return end }
+            }
+            return nil
+        }
+    }
+
+    /// 分岐にできるセル（直線・角）
+    private static func isBranchable(_ cell: RailCell) -> Bool {
+        cell.kind == .straight || cell.kind == .corner
+    }
+
+    /// 合流できるセル（直線・角・合流）
+    private static func isMergeable(_ cell: RailCell) -> Bool {
+        cell.kind == .straight || cell.kind == .corner || cell.kind == .merge
+    }
+
+    /// 端のセル（装置はフットプリント、レールはそのセル）。端として使えなければ nil
+    private static func endCells(_ end: ConnectEnd, role: ConnectRole, layout: FloorLayout,
+                                 tools: [ToolInstance]) -> [GridPoint]? {
+        switch end {
+        case .tool(let id):
+            guard let tool = tools.first(where: { $0.id == id }) else { return nil }
+            let cells = layout.cells(of: tool)
+            return cells.isEmpty ? nil : cells
+        case .rail(let point):
+            guard let cell = layout.railIndex[point] else { return nil }
+            switch role {
+            case .start: return isBranchable(cell) ? [point] : nil
+            case .end: return isMergeable(cell) ? [point] : nil
+            }
+        }
+    }
+
+    /// 端の装置の id（始点 → 終点の順）
+    private static func endToolIds(_ from: ConnectEnd, _ to: ConnectEnd) -> [UUID] {
+        var ids: [UUID] = []
+        if case .tool(let a) = from { ids.append(a) }
+        if case .tool(let b) = to, !ids.contains(b) { ids.append(b) }
+        return ids
+    }
+
+    /// 2 点間の計画と判定（§2.2）。tools は設置中の装置全部。state もお金も動かさない
+    static func planConnection(from: ConnectEnd, to: ConnectEnd, layout: FloorLayout, tools: [ToolInstance],
+                               nodeId: String, lithoClass: LithoClass) -> ConnectPlan {
+        let rails = layout.railIndex
+        func make(_ cells: [RailCell], _ verdict: ConnectVerdict) -> ConnectPlan {
+            let newCount = Set(cells.filter { rails[$0.point] == nil }.map { $0.point }).count
+            return ConnectPlan(from: from, to: to, rails: cells, newCellCount: newCount, verdict: verdict)
+        }
+        guard from != to,
+              let fromCells = endCells(from, role: .start, layout: layout, tools: tools),
+              let toCells = endCells(to, role: .end, layout: layout, tools: tools)
+        else { return make([], .blocked(.invalidEnd)) }
+
+        let graph = RailGraph(layout: layout)
+        let baseline = LayoutAnalysis.analyze(layout: layout, tools: tools, nodeId: nodeId, lithoClass: lithoClass).problems
+
+        // もう流れているなら探索しない（終点が装置の時だけ。レール → レールは近道として常に計画する）
+        if case .tool = to {
+            var unconnected = Set<UUID>()
+            for problem in baseline {
+                switch problem {
+                case .unconnectedInput(let id, _), .unconnectedOutput(let id, _): unconnected.insert(id)
+                case .lineBreak: break
+                }
+            }
+            let sources: [GridPoint]
+            switch from {
+            case .tool: sources = graph.portCells(footprint: fromCells)
+            case .rail(let point): sources = [point]
+            }
+            let targets = graph.portCells(footprint: toCells)
+            let endsConnected = endToolIds(from, to).allSatisfy { !unconnected.contains($0) }
+            if endsConnected, !sources.isEmpty, !targets.isEmpty,
+               !graph.reachableCells(from: sources).isDisjoint(with: targets) {
+                return make([], .notNeeded)
+            }
+        }
+
+        // 探索の組み立て（§2.2 の表）
+        var occupied = layout.facilityCells()
+        for tool in tools {
+            occupied.formUnion(layout.cells(of: tool))
+        }
+        var seeds: [LinkSeed] = []
+        switch from {
+        case .rail(let point):
+            if let cell = rails[point] {
+                seeds.append(.branch(start: point, direction: cell.direction.rotatedCCW))
+                seeds.append(.branch(start: point, direction: cell.direction.rotatedCW))
+            }
+        case .tool:
+            // 装置の脇の空きセルから新しいポートとして出る → 装置のポートのうち直線・角から分岐して出る
+            let free = outline(of: fromCells)
+                .filter { rails[$0] == nil }
+                .sorted { ($0.y, $0.x) < ($1.y, $1.x) }
+            for cell in free {
+                seeds.append(.source(first: cell))
+            }
+            for port in graph.portCells(footprint: fromCells) {
+                guard let cell = rails[port], isBranchable(cell) else { continue }
+                seeds.append(.branch(start: port, direction: cell.direction.rotatedCCW))
+                seeds.append(.branch(start: port, direction: cell.direction.rotatedCW))
+            }
+        }
+        var mustTouch = Set<GridPoint>()
+        var goal = LinkGoal.anyMergeableRail
+        switch to {
+        case .tool:
+            // B に接した後も既存レールへ合流するまで探す（B の脇で行き止まりにすると B から出る道が無い）
+            mustTouch = outline(of: toCells)
+        case .rail(let point):
+            goal = .rail(point)
+        }
+        let search = LinkSearch(seeds: seeds, mustTouch: mustTouch, goal: goal,
+                                bounds: LinkBounds.around(fromCells + toCells, margin: connectSearchMargin),
+                                occupied: occupied, maxNewCells: connectMaxNewCells, maxValidations: maxValidations)
+
+        var passed: ConnectVerdict?
+        let result = searchLink(layout: layout, search: search) { cells in
+            let assessment = assessConnection(rails: cells, from: from, to: to, fromCells: fromCells, toCells: toCells,
+                                              layout: layout, tools: tools, baseline: baseline,
+                                              nodeId: nodeId, lithoClass: lithoClass)
+            switch assessment {
+            case .unreachable:
+                return .fail(.noRoute)
+            case .verdict(let verdict):
+                if case .blocked(let block) = verdict { return .fail(block) }
+                passed = verdict
+                return .pass
+            }
+        }
+        switch result {
+        case .found(let cells):
+            return make(cells, passed ?? .flows)
+        case .rejected(let first, let reason):
+            return make(first, .blocked(reason))
+        case .none:
+            return make([], .blocked(.noRoute))
+        }
+    }
+
+    /// 与えられたレールの判定だけ（確定の直前と、planConnection の検証の中身。§2.3）。
+    /// A から B へ届かない時は blocked(.noRoute)
+    static func evaluateConnection(rails: [RailCell], from: ConnectEnd, to: ConnectEnd, layout: FloorLayout,
+                                   tools: [ToolInstance], nodeId: String, lithoClass: LithoClass) -> ConnectVerdict {
+        guard from != to,
+              let fromCells = endCells(from, role: .start, layout: layout, tools: tools),
+              let toCells = endCells(to, role: .end, layout: layout, tools: tools)
+        else { return .blocked(.invalidEnd) }
+        let baseline = LayoutAnalysis.analyze(layout: layout, tools: tools, nodeId: nodeId, lithoClass: lithoClass).problems
+        let assessment = assessConnection(rails: rails, from: from, to: to, fromCells: fromCells, toCells: toCells,
+                                          layout: layout, tools: tools, baseline: baseline,
+                                          nodeId: nodeId, lithoClass: lithoClass)
+        switch assessment {
+        case .unreachable:
+            return .blocked(.noRoute)
+        case .verdict(let verdict):
+            return verdict
+        }
+    }
+
+    /// 判定の中身。届かない（§2.3 の 3）は、探索では「次の候補へ」の意味なので verdict と分けて返す
+    private enum ConnectAssessment {
+        case verdict(ConnectVerdict)
+        case unreachable
+    }
+
+    /// §2.3 の 1〜6。レールを仮のレイアウトに足して見る
+    private static func assessConnection(rails cells: [RailCell], from: ConnectEnd, to: ConnectEnd,
+                                         fromCells: [GridPoint], toCells: [GridPoint],
+                                         layout: FloorLayout, tools: [ToolInstance], baseline: [LayoutProblem],
+                                         nodeId: String, lithoClass: LithoClass) -> ConnectAssessment {
+        var test = layout
+        for cell in cells {
+            guard test.setRail(cell, among: tools) else { return .verdict(.blocked(.noRoute)) }
+        }
+        let problems = LayoutAnalysis.analyze(layout: test, tools: tools, nodeId: nodeId, lithoClass: lithoClass).problems
+
+        // 1. 問題が増えない（レールを足しても到達は減らないので起きない見込み。HeadlessCheck で見張る）
+        for problem in problems where !baseline.contains(problem) {
+            switch problem {
+            case .unconnectedInput(let id, _), .unconnectedOutput(let id, _):
+                return .verdict(.blocked(.unconnected(toolId: id)))
+            case .lineBreak:
+                return .verdict(.blocked(.noRoute))
+            }
+        }
+
+        // 2. 端の装置に未接続が残らない
+        let endIds = endToolIds(from, to)
+        for id in endIds {
+            let unconnected = problems.contains { problem in
+                switch problem {
+                case .unconnectedInput(let pid, _), .unconnectedOutput(let pid, _): return pid == id
+                case .lineBreak: return false
+                }
+            }
+            if unconnected { return .verdict(.blocked(.unconnected(toolId: id))) }
+        }
+
+        // 3. A から B へ届く
+        let graph = RailGraph(layout: test)
+        let sources: [GridPoint]
+        switch from {
+        case .tool: sources = graph.portCells(footprint: fromCells)
+        case .rail(let point): sources = [point]
+        }
+        let targets: [GridPoint]
+        switch to {
+        case .tool: targets = graph.portCells(footprint: toCells)
+        case .rail(let point): targets = [point]
+        }
+        let reach = graph.reachableCells(from: sources)
+        guard targets.contains(where: { reach.contains($0) }) else { return .unreachable }
+
+        // 4. 端の装置から行き先（ルートで次に来る工程の装置、最後の工程なら出荷口）へ届く。
+        //    直接届けば良し、ストッカー経由でしか届かなければ注記、どちらも無ければ確定不可
+        //    （SimCore の行き先の決め方：直接の候補が無ければストッカーへ。deadlock-fix-plan §3.3）
+        let node = Catalog.node(id: nodeId) ?? Catalog.defaultNode
+        let steps = RouteBuilder.routeSteps(node: node, lithoClass: lithoClass)
+        var followers: [ProcessType: Set<ProcessType>] = [:]
+        if steps.count >= 2 {
+            for i in 0..<(steps.count - 1) {
+                followers[steps[i], default: []].insert(steps[i + 1])
+            }
+        }
+        let stockerPorts = Set(graph.portCells(footprint: test.stockerCells()))
+        let shippingPorts = Set(graph.portCells(footprint: test.shippingCells()))
+        var fromStocker: Set<GridPoint>?
+        var stockerNote: ConnectNote?
+        for id in endIds {
+            guard let tool = tools.first(where: { $0.id == id }),
+                  let model = Catalog.model(id: tool.modelId), model.supports(nodeId: nodeId)
+            else { continue }
+            let next = followers[model.process] ?? []
+            let toShipping = model.process == steps.last
+            guard !next.isEmpty || toShipping else { continue }
+            var destinations: Set<GridPoint> = toShipping ? shippingPorts : []
+            for other in tools {
+                guard let otherModel = Catalog.model(id: other.modelId), next.contains(otherModel.process),
+                      otherModel.supports(nodeId: nodeId)
+                else { continue }
+                destinations.formUnion(graph.portCells(footprint: test.cells(of: other)))
+            }
+            let own = graph.reachableCells(from: graph.portCells(footprint: test.cells(of: tool)))
+            if !own.isDisjoint(with: destinations) { continue }
+            if !own.isDisjoint(with: stockerPorts) {
+                let viaStocker = fromStocker ?? graph.reachableCells(from: Array(stockerPorts))
+                fromStocker = viaStocker
+                if !viaStocker.isDisjoint(with: destinations) {
+                    if stockerNote == nil { stockerNote = .viaStocker(toolId: id) }
+                    continue
+                }
+            }
+            return .verdict(.blocked(.noDestination(toolId: id)))
+        }
+
+        // 5. 工程の順（装置 → 装置）。順番は案内で、エラーにはしない（摩擦監査 §4.5）。
+        //    工程順外とストッカー経由が両方ある時は、この接続そのものの意味に近い工程順外を出す
+        if case .tool(let a) = from, case .tool(let b) = to,
+           let aModel = tools.first(where: { $0.id == a }).flatMap({ Catalog.model(id: $0.modelId) }),
+           let bModel = tools.first(where: { $0.id == b }).flatMap({ Catalog.model(id: $0.modelId) }),
+           !(followers[aModel.process] ?? []).contains(bModel.process) {
+            let ranks = RouteStepOrder.ranks(node: node, lithoClass: lithoClass)
+            return .verdict(.flowsWithNote(.outOfOrder(fromRank: ranks[aModel.process] ?? 0,
+                                                        toRank: ranks[bModel.process] ?? 0)))
+        }
+        if let stockerNote { return .verdict(.flowsWithNote(stockerNote)) }
+        // 6. 全部通った
+        return .verdict(.flows)
     }
 
     // MARK: 第2段b 買い足した区画の背骨と収容力（design/line-build-log.md §7）

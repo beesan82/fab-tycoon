@@ -3744,4 +3744,1135 @@ print("  DL 節の所要時間: \(num(Date().timeIntervalSince(dlStart), 1)) 秒
 Engine.excursionRandomUnit = dlSavedExcursionRandom
 Engine.eventRandomUnit = dlSavedEventRandom
 
+// MARK: - DR-S0: 戻すの会計と取消（trackDRAG S0、design/connect-drag-plan-2026-12-07.md §4.2）
+
+print("== DR-S0. 戻すの会計と取消（Engine.applyRailPlan／makeBuildRecord／buildUndoCheck／undoBuild／prunedBuildStack） ==")
+// 異常の通常抽選と市場イベントは当たらない値に固定する（DL 節と同じ。最後に戻す）
+let drSavedEventRandom = Engine.eventRandomUnit
+let drSavedExcursionRandom = Engine.excursionRandomUnit
+Engine.excursionRandomUnit = { 0.999_999 }
+Engine.eventRandomUnit = { 0.999_999 }
+
+// 土台は S2 節の「律速を空き地に置いて自動レールを引く」状態と計画（s2Tut・s2Plan）
+let drBase = s2Tut
+let drModel = r2BottleneckModel
+let drYenTolerance = 0.01
+
+/// GameStore.commit と同じ手順の確定：applyRailPlan → buyAndPlace → makeBuildRecord（作業用のコピー上）
+func drBuild(_ base: GameState, modelId: String, origin: GridPoint, rotation: Int, rails: [RailCell])
+    -> (state: GameState, record: BuildRecord, toolId: UUID)? {
+    var working = base
+    guard Engine.applyRailPlan(state: &working, rails: rails) else { return nil }
+    let before = Set(working.fab.placed.map { $0.id })
+    guard Engine.buyAndPlace(state: &working, modelId: modelId, origin: origin, rotation: rotation, now: t0),
+          let newId = working.fab.placed.map({ $0.id }).first(where: { !before.contains($0) })
+    else { return nil }
+    return (working, Engine.makeBuildRecord(before: base, after: working, toolId: newId, kind: .placement), newId)
+}
+
+/// レールの向き・種類を並び順のまま文字列にしたもの（ロットの占有は比べない）
+func drRailShapes(_ s: GameState) -> [String] {
+    (s.fab.layout?.rails ?? []).map { "\($0.point.x),\($0.point.y),\($0.direction.rawValue),\($0.kind.rawValue)" }
+}
+
+/// §4.2 DR-S0-1 の比較項目のうち、一致しないものの名前
+func drBookDiff(_ a: GameState, _ b: GameState) -> [String] {
+    var diffs: [String] = []
+    if abs(a.cashYen - b.cashYen) > drYenTolerance { diffs.append("所持金 \(num(a.cashYen, 0))≠\(num(b.cashYen, 0))") }
+    if abs(a.subsidy.totalInvestedYen - b.subsidy.totalInvestedYen) > drYenTolerance { diffs.append("totalInvestedYen") }
+    if a.subsidy.totalReceivedYen != b.subsidy.totalReceivedYen { diffs.append("totalReceivedYen") }
+    if Set(a.fab.placed.map { $0.id }) != Set(b.fab.placed.map { $0.id }) { diffs.append("placed の id") }
+    if a.fab.storedEquipment.map({ $0.id }) != b.fab.storedEquipment.map({ $0.id }) { diffs.append("storedEquipment") }
+    if drRailShapes(a) != drRailShapes(b) { diffs.append("layout.rails") }
+    if a.fab.layout?.paidRailPoints != b.fab.layout?.paidRailPoints { diffs.append("paidRailPoints") }
+    return diffs
+}
+
+func drPlan(_ s: GameState, _ record: BuildRecord) -> BuildUndoPlan? {
+    try? Engine.buildUndoCheck(state: s, record: record).get()
+}
+
+func drBlock(_ s: GameState, _ record: BuildRecord) -> BuildUndoBlock? {
+    if case .failure(let block) = Engine.buildUndoCheck(state: s, record: record) { return block }
+    return nil
+}
+
+/// 記録の装置代（購入の段だけ）
+func drPrice(_ record: BuildRecord) -> Double? {
+    if case .purchased(_, let price, _, _, _, _, _)? = record.tool { return price }
+    return nil
+}
+
+func drIsFullRefund(_ plan: BuildUndoPlan?) -> Bool {
+    if case .refundAndRemove? = plan?.toolAction { return true }
+    return false
+}
+
+/// 設置中の装置を、今と違う原点（回転は同じ）へ動かした state。y → x の走査で最初に動かせた位置。無ければ nil
+func drMoved(_ base: GameState, toolId: UUID) -> GameState? {
+    guard let tool = base.fab.placed.first(where: { $0.id == toolId }) else { return nil }
+    for y in 0..<s2Height {
+        for x in 0..<s2Width {
+            let origin = GridPoint(x: x, y: y)
+            guard origin != tool.origin else { continue }
+            var moved = base
+            if Engine.movePlacedTool(state: &moved, toolId: toolId, origin: origin, rotation: tool.rotation) {
+                return moved
+            }
+        }
+    }
+    return nil
+}
+
+print("-- DR-S0-1. 購入＋計画レール → 取消で確定前に戻る")
+guard let dr1 = drBuild(drBase, modelId: drModel.id, origin: s2Plan.origin, rotation: s2Plan.rotation, rails: s2Plan.rails)
+else { fail("DR-S0-1: 律速の \(drModel.id) を計画レールつきで確定できない") }
+let dr1Price = drPrice(dr1.record) ?? -1
+print("  記録: 新設 \(dr1.record.newRails.count) セル・描き替え \(dr1.record.rewrittenAfter.count) セル・装置代 \(num(dr1Price, 0)) 円")
+check(dr1.record.kind == .placement && dr1.record.tool?.toolId == dr1.toolId && dr1.record.newRails.count == s2PlanNewCells,
+      "DR-S0-1: 記録は購入の段で、新設セル数が計画の新設セル数（\(s2PlanNewCells)）と一致")
+check(dr1.record.railYen == Double(s2PlanNewCells) * Engine.railCellCostYen,
+      "DR-S0-1: 記録の敷設費は 新設セル × 200 万円")
+check(drPlan(dr1.state, dr1.record)?.toolAction == .refundAndRemove(priceYen: dr1Price),
+      "DR-S0-1: 確定直後の段は全額返金（refundAndRemove）")
+var dr1Undone = dr1.state
+check(Engine.undoBuild(state: &dr1Undone, record: dr1.record) == nil, "DR-S0-1: undoBuild が成功する")
+let dr1Diff = drBookDiff(dr1Undone, drBase)
+check(dr1Diff.isEmpty,
+      "DR-S0-1: 所持金・totalInvestedYen・totalReceivedYen・placed の id・storedEquipment・layout.rails・paidRailPoints が確定前と一致（差 \(dr1Diff.isEmpty ? "なし" : dr1Diff.joined(separator: "・"))）")
+check(!dr1Undone.fab.storedEquipment.contains { $0.id == dr1.toolId },
+      "DR-S0-1: 全額返金した装置は倉庫に残らない（完全に取り除く）")
+check(dr1Undone.stats.railCellsBuilt == dr1.state.stats.railCellsBuilt,
+      "DR-S0-1: 取消で stats.railCellsBuilt は減らさない（removeRail と同じ）")
+
+print("-- DR-S0-2. 装置代の実績（割引なし・設備割引あり）")
+check(abs(dr1Price - ((drBase.cashYen - dr1.state.cashYen) - dr1.record.railYen)) < drYenTolerance,
+      "DR-S0-2: 記録の装置代 = 所持金の減り − 新設セル × 200 万円（\(num(dr1Price, 0)) 円）")
+check(abs(dr1Price - Engine.purchasePriceYen(state: drBase, model: drModel)) < drYenTolerance,
+      "DR-S0-2: 割引の無い時の記録の装置代は purchasePriceYen と一致")
+var drDiscountBase = drBase
+drDiscountBase.market.activeEvents = [ActiveMarketEvent(specId: "ev.subsidy_boost", remainingRealSeconds: 600)]
+let drDiscountPrice = Engine.purchasePriceYen(state: drDiscountBase, model: drModel)
+check(Engine.equipmentDiscountFactor(state: drDiscountBase) < 1 && drDiscountPrice < drModel.priceYen,
+      "DR-S0-2: 設備割引の市場イベント中は実価格が定価より安い（\(num(drDiscountPrice, 0)) 円 < \(num(drModel.priceYen, 0)) 円）")
+guard let drDiscount = drBuild(drDiscountBase, modelId: drModel.id, origin: s2Plan.origin, rotation: s2Plan.rotation,
+                               rails: s2Plan.rails)
+else { fail("DR-S0-2: 設備割引中に律速の \(drModel.id) を確定できない") }
+check(abs((drPrice(drDiscount.record) ?? -1) - drDiscountPrice) < drYenTolerance,
+      "DR-S0-2: 割引中の記録の装置代は割引後の額")
+var drDiscountUndone = drDiscount.state
+check(Engine.undoBuild(state: &drDiscountUndone, record: drDiscount.record) == nil
+        && abs((drDiscountUndone.cashYen - drDiscount.state.cashYen) - (drDiscountPrice + drDiscount.record.railYen)) < drYenTolerance
+        && drBookDiff(drDiscountUndone, drDiscountBase).isEmpty,
+      "DR-S0-2: 割引中に買った装置を戻すと、返金は割引後の額（定価ではない）で、確定前に戻る")
+
+print("-- DR-S0-3. 購入→取消の繰り返しで補助金の交付可能額が変わらない")
+let drCapBefore = Engine.subsidyCapYen(state: drBase)
+var drRepeat = drBase
+var drRepeatCount = 0
+for _ in 0..<5 {
+    guard let built = drBuild(drRepeat, modelId: drModel.id, origin: s2Plan.origin, rotation: s2Plan.rotation,
+                              rails: s2Plan.rails),
+          drIsFullRefund(drPlan(built.state, built.record))
+    else { break }
+    var undone = built.state
+    guard Engine.undoBuild(state: &undone, record: built.record) == nil else { break }
+    drRepeat = undone
+    drRepeatCount += 1
+}
+check(drRepeatCount == 5, "DR-S0-3: 購入→取消（全額返金）を 5 回繰り返せる（\(drRepeatCount) 回）")
+check(abs(Engine.subsidyCapYen(state: drRepeat) - drCapBefore) < drYenTolerance
+        && abs(drRepeat.subsidy.totalInvestedYen - drBase.subsidy.totalInvestedYen) < drYenTolerance,
+      "DR-S0-3: 5 回の後も subsidyCapYen と totalInvestedYen が変わらない（\(num(drCapBefore, 0)) → \(num(Engine.subsidyCapYen(state: drRepeat), 0)) 円）")
+
+print("-- DR-S0-4. 補助金の申請・緊急交付の後の取消は倉庫へ落ちる")
+var dr4 = dr1.state
+if Engine.applySubsidy(state: &dr4, now: t0) {
+    print("  applySubsidy で申請（交付額 \(num(dr4.subsidy.pendingGrantYen, 0)) 円）")
+} else {
+    // 土台の交付可能額が下限未満などで申請できない時は、申請で確定する値（pendingGrantYen）を直接立てる
+    dr4.subsidy.pendingGrantYen = Engine.subsidyMinimumGrantYen
+    dr4.subsidy.pendingGrantAt = t0.addingTimeInterval(Engine.subsidyReviewSeconds)
+    print("  applySubsidy は申請不可（\(Engine.subsidyBlockReason(state: dr1.state, now: t0) ?? "")）のため、審査中の交付額を直接立てた")
+}
+check(drPlan(dr4, dr1.record)?.toolAction == .toStorage, "DR-S0-4: 申請後の購入の段は倉庫へ落ちる（toStorage）")
+var dr4Undone = dr4
+check(Engine.undoBuild(state: &dr4Undone, record: dr1.record) == nil, "DR-S0-4: 申請後の段も取り消せる")
+check(abs((dr4Undone.cashYen - dr4.cashYen) - dr1.record.railYen) < drYenTolerance,
+      "DR-S0-4: 所持金は新設セルの返金分だけ増える（装置代は戻らない）")
+check(dr4Undone.fab.storedEquipment.contains { $0.id == dr1.toolId } && !dr4Undone.fab.placed.contains { $0.id == dr1.toolId },
+      "DR-S0-4: 装置は倉庫へ移る")
+check(dr4Undone.subsidy.totalInvestedYen == dr4.subsidy.totalInvestedYen,
+      "DR-S0-4: 倉庫へ落とした時は totalInvestedYen を変えない")
+var dr4Settled = dr4
+Engine.settleSubsidyIfDue(state: &dr4Settled, now: t0.addingTimeInterval(Engine.subsidyReviewSeconds + 1))
+check(dr4Settled.subsidy.pendingGrantYen == 0 && drPlan(dr4Settled, dr1.record)?.toolAction == .toStorage,
+      "DR-S0-4: 交付（settleSubsidyIfDue）の後も倉庫へのまま")
+var dr4Emergency = dr1.state
+dr4Emergency.subsidy.totalReceivedYen += 1_000_000
+check(drPlan(dr4Emergency, dr1.record)?.toolAction == .toStorage,
+      "DR-S0-4: 緊急交付（totalReceivedYen の増加）の後の購入の段も倉庫へ落ちる")
+// 申請より前から審査中だった交付が、購入の後に交付されても全額返金のまま（和は変わらない）
+var dr4PendingBase = drBase
+dr4PendingBase.subsidy.pendingGrantYen = Engine.subsidyMinimumGrantYen
+dr4PendingBase.subsidy.pendingGrantAt = t0.addingTimeInterval(Engine.subsidyReviewSeconds)
+guard let dr4Pending = drBuild(dr4PendingBase, modelId: drModel.id, origin: s2Plan.origin, rotation: s2Plan.rotation,
+                               rails: s2Plan.rails)
+else { fail("DR-S0-4: 審査中の土台で律速の \(drModel.id) を確定できない") }
+var dr4PendingSettled = dr4Pending.state
+Engine.settleSubsidyIfDue(state: &dr4PendingSettled, now: t0.addingTimeInterval(Engine.subsidyReviewSeconds + 1))
+check(dr4PendingSettled.subsidy.pendingGrantYen == 0 && drIsFullRefund(drPlan(dr4PendingSettled, dr4Pending.record)),
+      "DR-S0-4: 購入より前に申請した交付が購入の後に交付されても、その購入は全額返金のまま")
+
+print("-- DR-S0-5. 改良した後の取消は倉庫へ落ち、レベルが残る")
+var dr5 = dr1.state
+if let instance = dr5.fab.placed.first(where: { $0.id == dr1.toolId }) {
+    // 改良費が足りずに落ちないよう、改良費だけ所持金を足しておく（会計の確かめには影響しない）
+    dr5.cashYen += Engine.upgradeCostYen(state: dr5, instance: Engine.equipmentInstance(instance)) ?? 0
+}
+check(Engine.upgrade(state: &dr5, instanceId: dr1.toolId), "DR-S0-5: 確定した装置を改良できる")
+check(drPlan(dr5, dr1.record)?.toolAction == .toStorage, "DR-S0-5: 改良した購入の段は倉庫へ落ちる（toStorage）")
+var dr5Undone = dr5
+check(Engine.undoBuild(state: &dr5Undone, record: dr1.record) == nil
+        && dr5Undone.fab.storedEquipment.first(where: { $0.id == dr1.toolId })?.level == 2
+        && dr5Undone.subsidy.totalInvestedYen == dr5.subsidy.totalInvestedYen,
+      "DR-S0-5: 戻すと倉庫にレベル 2 のまま入り、totalInvestedYen は変わらない（改良費も購入代も戻らない）")
+
+print("-- DR-S0-6. 全額返金の期限（\(num(Engine.buildRefundWindowGameHours, 0)) ゲーム時間）")
+check(Engine.buildRefundWindowGameHours == 12, "DR-S0-6: 全額返金の期限は 12 ゲーム時間（コーディネーター確定値）")
+var dr6Edge = dr1.state
+dr6Edge.gameHoursElapsed = dr1.record.gameHoursAtBuild + Engine.buildRefundWindowGameHours
+check(drIsFullRefund(drPlan(dr6Edge, dr1.record)), "DR-S0-6: 確定からちょうど 12 ゲーム時間なら全額返金")
+var dr6Over = dr1.state
+dr6Over.gameHoursElapsed = dr1.record.gameHoursAtBuild + Engine.buildRefundWindowGameHours + 0.01
+check(drPlan(dr6Over, dr1.record)?.toolAction == .toStorage, "DR-S0-6: 12 ゲーム時間を少し超えると倉庫へ落ちる")
+
+print("-- DR-S0-7. 2 段（A：購入＋計画レール、B：A の新設セルを描き替えるレールだけの確定）を末尾から戻す")
+guard let drLayoutA = dr1.state.fab.layout else { fail("DR-S0-7: レイアウトが無い") }
+var drBRailsFound: [RailCell]? = nil
+drBSearch: for cell in dr1.record.newRails {
+    for (dx, dy) in [(1, 0), (0, 1), (-1, 0), (0, -1)] {
+        let point = GridPoint(x: cell.point.x + dx, y: cell.point.y + dy)
+        guard drLayoutA.railIndex[point] == nil,
+              drLayoutA.railPlacementError(at: point, among: dr1.state.fab.placed) == nil
+        else { continue }
+        var rewritten = cell
+        rewritten.kind = cell.kind == .branch ? .straight : .branch
+        drBRailsFound = [rewritten, RailCell(point: point, direction: .east, kind: .straight)]
+        break drBSearch
+    }
+}
+guard let drBRails = drBRailsFound else { fail("DR-S0-7: A の新設セルの隣に敷ける空きが無い") }
+var drBState = dr1.state
+check(Engine.applyRailPlan(state: &drBState, rails: drBRails), "DR-S0-7: 段 B（レールだけ）を applyRailPlan で敷ける")
+let drBRecord = Engine.makeBuildRecord(before: dr1.state, after: drBState, toolId: nil, kind: .connect)
+check(drBRecord.kind == .connect && drBRecord.tool == nil && drBRecord.newRails.count == 1 && drBRecord.rewrittenAfter.count == 1,
+      "DR-S0-7: B の記録は装置なし・新設 1 セル・描き替え 1 セル")
+check(drBlock(drBState, dr1.record) == .railsChanged,
+      "DR-S0-7: B を戻す前に A を照合すると railsChanged（末尾から戻す理由）")
+check(Engine.prunedBuildStack(state: drBState, stack: [dr1.record, drBRecord]) == [dr1.record, drBRecord],
+      "DR-S0-7: prunedBuildStack は B を戻した後の state で A を見るので、2 段とも残す")
+var dr7 = drBState
+check(Engine.undoBuild(state: &dr7, record: drBRecord) == nil
+        && drRailShapes(dr7) == drRailShapes(dr1.state) && abs(dr7.cashYen - dr1.state.cashYen) < drYenTolerance,
+      "DR-S0-7: B を戻すと A の確定直後に戻る（B の新設 1 セルは全額返金、描き替えたセルは元へ）")
+check(Engine.undoBuild(state: &dr7, record: dr1.record) == nil && drBookDiff(dr7, drBase).isEmpty,
+      "DR-S0-7: 続けて A を戻すと最初の state に戻る")
+
+print("-- DR-S0-8. スタック外の編集で戻せなくなった段とそれより古い段を捨てる")
+let drStackAB = [dr1.record, drBRecord]
+guard let dr8MovedA = drMoved(dr1.state, toolId: dr1.toolId), let dr8MovedAB = drMoved(drBState, toolId: dr1.toolId)
+else { fail("DR-S0-8: A の装置を動かせる空きが無い") }
+check(drBlock(dr8MovedA, dr1.record) == .toolMoved, "DR-S0-8: 確定後に装置を movePlacedTool → toolMoved")
+check(Engine.prunedBuildStack(state: dr8MovedAB, stack: drStackAB) == [drBRecord],
+      "DR-S0-8: 移動の後の照合は A を捨て、新しい B は残す")
+var dr8SoldA = dr1.state
+var dr8SoldAB = drBState
+check(Engine.sellEquipment(state: &dr8SoldA, instanceId: dr1.toolId)
+        && Engine.sellEquipment(state: &dr8SoldAB, instanceId: dr1.toolId),
+      "DR-S0-8: 確定した装置を売却できる")
+check(drBlock(dr8SoldA, dr1.record) == .toolMissing, "DR-S0-8: 売却の後は toolMissing")
+check(Engine.prunedBuildStack(state: dr8SoldAB, stack: drStackAB) == [drBRecord],
+      "DR-S0-8: 売却の後の照合は A を捨て、新しい B は残す")
+if let drOtherNewCell = dr1.record.newRails.first(where: { $0.point != drBRails[0].point }) {
+    var dr8ErasedA = dr1.state
+    var dr8ErasedAB = drBState
+    check(Engine.removeRail(state: &dr8ErasedA, at: drOtherNewCell.point)
+            && Engine.removeRail(state: &dr8ErasedAB, at: drOtherNewCell.point),
+          "DR-S0-8: A の新設セルを消しゴム（removeRail）で撤去できる")
+    check(drBlock(dr8ErasedA, dr1.record) == .railsChanged, "DR-S0-8: 新設セルの撤去の後は railsChanged")
+    check(Engine.prunedBuildStack(state: dr8ErasedAB, stack: drStackAB) == [drBRecord],
+          "DR-S0-8: 撤去の後の照合は A を捨て、新しい B は残す")
+} else {
+    print("  A の新設セルが B の描き替えたセルしか無いため、撤去の場合は省いた")
+}
+
+print("-- DR-S0-9. 関係の無いセルの撤去の後も段は残り、記録どおりの額が返る")
+let drRecordPoints = Set(dr1.record.newRails.map { $0.point } + dr1.record.rewrittenBefore.map { $0.point })
+var dr9: GameState? = nil
+var dr9Point: GridPoint? = nil
+for cell in dr1.state.fab.layout?.rails ?? [] where !drRecordPoints.contains(cell.point) {
+    var trial = dr1.state
+    if Engine.removeRail(state: &trial, at: cell.point) {
+        dr9 = trial
+        dr9Point = cell.point
+        break
+    }
+}
+guard let dr9State = dr9, let dr9Cell = dr9Point else { fail("DR-S0-9: 記録に無いセルを撤去できない") }
+print("  撤去したセル: (\(dr9Cell.x),\(dr9Cell.y))")
+check(Engine.prunedBuildStack(state: dr9State, stack: [dr1.record]) == [dr1.record],
+      "DR-S0-9: 関係の無いセルの撤去では段を捨てない")
+check(abs((drPlan(dr9State, dr1.record)?.refundYen ?? -1) - (dr1Price + dr1.record.railYen)) < drYenTolerance,
+      "DR-S0-9: 返金額は記録どおり（装置代＋新設セルの敷設費）")
+var dr9Undone = dr9State
+check(Engine.undoBuild(state: &dr9Undone, record: dr1.record) == nil
+        && abs((dr9Undone.cashYen - dr9State.cashYen) - (dr1Price + dr1.record.railYen)) < drYenTolerance,
+      "DR-S0-9: 戻すと記録どおりの額が所持金に戻る")
+
+print("-- DR-S0-10. 倉庫から置いた段・移動の段")
+guard let drT = drBase.fab.placed.first else { fail("DR-S0-10: 初期床に装置が無い") }
+var dr10Stored = drBase
+check(Engine.detachEquipment(state: &dr10Stored, instanceId: drT.id), "DR-S0-10: 初期床の装置 \(drT.modelId) を倉庫へ外せる")
+var dr10Placed = dr10Stored
+check(Engine.applyRailPlan(state: &dr10Placed, rails: [])
+        && Engine.placeStoredTool(state: &dr10Placed, toolId: drT.id, origin: drT.origin, rotation: drT.rotation),
+      "DR-S0-10: 倉庫の装置を元の位置へ置ける")
+let dr10Record = Engine.makeBuildRecord(before: dr10Stored, after: dr10Placed, toolId: drT.id, kind: .placement)
+check(dr10Record.tool == .fromStorage(toolId: drT.id, origin: drT.origin, rotation: drT.rotation)
+        && dr10Record.newRails.isEmpty && dr10Record.rewrittenAfter.isEmpty,
+      "DR-S0-10: 倉庫から置いた記録は fromStorage（レールなし）")
+check(drPlan(dr10Placed, dr10Record) == BuildUndoPlan(toolAction: .toStorage, railRefundYen: 0),
+      "DR-S0-10: 倉庫から置いた段の取消は倉庫へ（返金 0）")
+var dr10Undone = dr10Placed
+check(Engine.undoBuild(state: &dr10Undone, record: dr10Record) == nil && drBookDiff(dr10Undone, dr10Stored).isEmpty,
+      "DR-S0-10: 戻すと倉庫へ戻り、所持金・totalInvestedYen は動かない")
+guard let dr10Moved = drMoved(drBase, toolId: drT.id) else { fail("DR-S0-10: \(drT.modelId) を動かせる空きが無い") }
+let dr10MoveRecord = Engine.makeBuildRecord(before: drBase, after: dr10Moved, toolId: drT.id, kind: .placement)
+var dr10MoveIsMoved = false
+if case .moved(_, let fromOrigin, let fromRotation, _, _)? = dr10MoveRecord.tool {
+    dr10MoveIsMoved = fromOrigin == drT.origin && fromRotation == drT.rotation
+}
+check(dr10MoveIsMoved, "DR-S0-10: 移動の記録は moved（元の位置・回転つき）")
+check(drPlan(dr10Moved, dr10MoveRecord)?.toolAction == .moveBack(origin: drT.origin, rotation: drT.rotation),
+      "DR-S0-10: 移動の段の取消は元の位置・回転へ（moveBack）")
+var dr10MoveUndone = dr10Moved
+let dr10Back = dr10MoveUndone.fab.placed.first { $0.id == drT.id }
+check(Engine.undoBuild(state: &dr10MoveUndone, record: dr10MoveRecord) == nil
+        && dr10MoveUndone.fab.placed.first(where: { $0.id == drT.id }).map { $0.origin == drT.origin && $0.rotation == drT.rotation } == true
+        && drBookDiff(dr10MoveUndone, drBase).isEmpty,
+      "DR-S0-10: 戻すと元の位置・回転に戻り、所持金・totalInvestedYen は動かない（動かした先 (\(dr10Back?.origin.x ?? -1),\(dr10Back?.origin.y ?? -1))）")
+
+print("-- DR-S0-11. ストッカー満杯でポートのロットを退避できない段は stockerFull、state は変わらない")
+var dr11 = dr1.state
+guard var dr11Snapshot = dr11.fab.sim, let dr11LotIndex = dr11Snapshot.lots.indices.first
+else { fail("DR-S0-11: sim かロットが無い") }
+dr11Snapshot.lots[dr11LotIndex].location = .port(toolId: dr1.toolId, portIndex: 0)
+while dr11Snapshot.stocker.lotIds.count < dr11Snapshot.stocker.capacity {
+    dr11Snapshot.stocker.lotIds.append(UUID())
+}
+dr11.fab.sim = dr11Snapshot
+let dr11Before = dr11
+check(Engine.undoBuild(state: &dr11, record: dr1.record) == .stockerFull, "DR-S0-11: undoBuild が stockerFull を返す")
+check(dr11 == dr11Before, "DR-S0-11: 失敗した取消で state は 1 ビットも変わらない")
+check(Engine.prunedBuildStack(state: dr11, stack: [dr1.record]) == [dr1.record],
+      "DR-S0-11: stockerFull は一時的なので、照合で段を捨てない")
+
+print("-- DR-S0-12. 現場ノートの記録（notBottleneckMemoKey）")
+var dr12Base = drBase
+dr12Base.stats.noteTriggerMemo[Engine.notBottleneckMemoKey] = nil
+var dr12Found: (state: GameState, record: BuildRecord, toolId: UUID)? = nil
+dr12Models: for model in Catalog.equipment where model.process != drModel.process {
+    guard Engine.buyBlockReason(state: dr12Base, modelId: model.id) == nil else { continue }
+    for y in 0..<s2Height {
+        for x in 0..<s2Width {
+            let origin = GridPoint(x: x, y: y)
+            guard Engine.buyBlockReason(state: dr12Base, modelId: model.id, origin: origin, rotation: 0) == nil else { continue }
+            // 機種ごとに最初に置ける位置だけ試す（未接続の位置なら WPH が上がらず記録が書かれる）
+            if let built = drBuild(dr12Base, modelId: model.id, origin: origin, rotation: 0, rails: []),
+               built.state.stats.noteTriggerMemo[Engine.notBottleneckMemoKey] != nil {
+                dr12Found = built
+                break dr12Models
+            }
+            continue dr12Models
+        }
+    }
+}
+guard let dr12 = dr12Found else { fail("DR-S0-12: 現場ノートの記録を書く購入が見つからない") }
+var dr12MemoRecorded = false
+if case .purchased(_, _, _, _, _, let memoBefore, let memoAfter)? = dr12.record.tool {
+    dr12MemoRecorded = memoBefore == nil && memoAfter != nil
+        && memoAfter == dr12.state.stats.noteTriggerMemo[Engine.notBottleneckMemoKey]
+}
+check(dr12MemoRecorded, "DR-S0-12: 記録に現場ノート用の値の前後（前は無し・後は buyAndPlace が書いた値）が入る")
+var dr12Undone = dr12.state
+check(Engine.undoBuild(state: &dr12Undone, record: dr12.record) == nil
+        && dr12Undone.stats.noteTriggerMemo[Engine.notBottleneckMemoKey] == nil,
+      "DR-S0-12: buyAndPlace が書いた記録は、購入を戻すと購入前（無し）に戻る")
+var dr12Later = dr12.state
+let dr12LaterValue = (dr12.state.stats.noteTriggerMemo[Engine.notBottleneckMemoKey] ?? 0) + 5
+dr12Later.stats.noteTriggerMemo[Engine.notBottleneckMemoKey] = dr12LaterValue
+check(Engine.undoBuild(state: &dr12Later, record: dr12.record) == nil
+        && dr12Later.stats.noteTriggerMemo[Engine.notBottleneckMemoKey] == dr12LaterValue,
+      "DR-S0-12: 後から別の購入が書いた値は、戻しても残す")
+
+print("-- DR-S0-13. applyRailPlan は総額が所持金を超えると何も変えない")
+let drPlanCost = Double(s2PlanNewCells) * Engine.railCellCostYen
+var dr13Short = drBase
+dr13Short.cashYen = drPlanCost - 1
+let dr13ShortBefore = dr13Short
+check(!Engine.applyRailPlan(state: &dr13Short, rails: s2Plan.rails) && dr13Short == dr13ShortBefore,
+      "DR-S0-13: 総額が所持金を 1 円超えると false で、state は変わらない（1 セルも敷かない）")
+var dr13Exact = drBase
+dr13Exact.cashYen = drPlanCost
+check(Engine.applyRailPlan(state: &dr13Exact, rails: s2Plan.rails) && dr13Exact.cashYen == 0
+        && dr13Exact.stats.railCellsBuilt == drBase.stats.railCellsBuilt + s2PlanNewCells,
+      "DR-S0-13: 所持金がちょうど総額なら全セル敷け、所持金は 0、railCellsBuilt は新設セル数だけ増える")
+
+print("-- DR-S0 §5-1. 全額返金の期限の確かめ（判定にはしない。ログ用）")
+let dr51Before = Engine.derived(state: drBase)
+let dr51After = Engine.derived(state: dr1.state)
+let dr51WaferYen = Double(Engine.productDiesPerWafer(state: dr1.state)) * dr51After.currentPriceYen * dr51After.lineYield
+let dr51GainYen = (dr51After.lineWPH - dr51Before.lineWPH) * Engine.buildRefundWindowGameHours * dr51WaferYen
+print("  律速 \(drModel.id) を 1 台足す: ライン WPH \(num(dr51Before.lineWPH, 3)) → \(num(dr51After.lineWPH, 3))、ウェハ 1 枚の売上の目安 \(num(dr51WaferYen, 0)) 円")
+print("  12 ゲーム時間の増収の目安 \(num(dr51GainYen, 0)) 円 ／ 装置代 \(num(dr1Price, 0)) 円 = \(num(dr51GainYen / max(dr1Price, 1) * 100, 3))%（1% を超えるなら期限を短くする、設計 §5-1）")
+
+Engine.excursionRandomUnit = drSavedExcursionRandom
+Engine.eventRandomUnit = drSavedEventRandom
+
+// MARK: - DR-0: 計画の非退行（trackDRAG S1、design/connect-drag-plan-2026-12-07.md §4.2）
+
+print("== DR-0. 計画の非退行（planDetour を 2 点間探索 searchLink 経由にした前後の照合） ==")
+
+/// 旧 passesAnalysis の写し（LinePlanner では private）
+func legacyPassesAnalysis(_ cells: [RailCell], layout: FloorLayout, allTools: [ToolInstance], tool: ToolInstance,
+                          baseline: [LayoutProblem], nodeId: String, lithoClass: LithoClass) -> Bool {
+    var test = layout
+    for cell in cells {
+        guard test.setRail(cell, among: allTools) else { return false }
+    }
+    let problems = LayoutAnalysis.analyze(layout: test, tools: allTools, nodeId: nodeId, lithoClass: lithoClass).problems
+    for problem in problems {
+        switch problem {
+        case .unconnectedInput(let id, _), .unconnectedOutput(let id, _):
+            if id == tool.id || !baseline.contains(problem) { return false }
+        case .lineBreak:
+            if !baseline.contains(problem) { return false }
+        }
+    }
+    return true
+}
+
+/// 旧 planDetour の写し（searchLink への一般化の前の形）。始点（範囲内の直線・角から直交 2 方向へ分岐）、
+/// 通過条件（ゴーストの外周を 1 つ通る）、終点（直線・角・合流へ合流）、検証の回数を固定値で 1 つの関数に持つ。
+/// 公開 API（FloorLayout・LayoutAnalysis・LinePlanner の定数・outline・plannedRailCells）だけで書く
+func legacyPlanDetour(layout: FloorLayout, tools others: [ToolInstance], tool: ToolInstance,
+                      nodeId: String, lithoClass: LithoClass) -> [RailCell]? {
+    let footprint = layout.cells(of: tool)
+    guard !footprint.isEmpty else { return nil }
+    let rails = layout.railIndex
+    var occupied = layout.facilityCells()
+    for other in others {
+        occupied.formUnion(layout.cells(of: other))
+    }
+    occupied.formUnion(footprint)
+    let radius = LinePlanner.searchRadius
+    let minX = (footprint.map { $0.x }.min() ?? 0) - radius
+    let maxX = (footprint.map { $0.x }.max() ?? 0) + radius
+    let minY = (footprint.map { $0.y }.min() ?? 0) - radius
+    let maxY = (footprint.map { $0.y }.max() ?? 0) + radius
+    func inBounds(_ p: GridPoint) -> Bool { p.x >= minX && p.x <= maxX && p.y >= minY && p.y <= maxY }
+    func isFree(_ p: GridPoint) -> Bool {
+        inBounds(p) && rails[p] == nil && !occupied.contains(p) && layout.isPurchased(cell: p)
+    }
+    let touching = LinePlanner.outline(of: footprint)
+    func exitsInto(_ x: RailCell, _ p: GridPoint) -> Bool {
+        let directions: [RailDirection]
+        switch x.kind {
+        case .straight, .corner, .merge:
+            directions = [x.direction]
+        case .branch, .cross:
+            directions = [x.direction, x.direction.rotatedCW, x.direction.rotatedCCW]
+        }
+        return directions.contains { x.point.moved($0) == p }
+    }
+    func receivesStray(_ p: GridPoint, start: GridPoint) -> Bool {
+        for d in RailDirection.ordered {
+            let neighbor = p.moved(d)
+            guard neighbor != start, let x = rails[neighbor] else { continue }
+            if exitsInto(x, p) { return true }
+        }
+        return false
+    }
+    struct LegacyNode: Hashable {
+        let point: GridPoint
+        let touched: Bool
+    }
+    var parent: [LegacyNode: LegacyNode] = [:]
+    var startOf: [LegacyNode: (start: GridPoint, direction: RailDirection)] = [:]
+    var depth: [LegacyNode: Int] = [:]
+    var queue: [LegacyNode] = []
+    let starts = layout.rails
+        .filter { inBounds($0.point) && ($0.kind == .straight || $0.kind == .corner) }
+        .sorted { ($0.point.y, $0.point.x) < ($1.point.y, $1.point.x) }
+    for cell in starts {
+        guard rails[cell.point.moved(cell.direction)] != nil else { continue }
+        for d in [cell.direction.rotatedCCW, cell.direction.rotatedCW] {
+            let first = cell.point.moved(d)
+            guard isFree(first), !receivesStray(first, start: cell.point) else { continue }
+            if let other = rails[cell.point.moved(d.opposite)], other.direction != d { continue }
+            let node = LegacyNode(point: first, touched: touching.contains(first))
+            guard depth[node] == nil else { continue }
+            depth[node] = 1
+            startOf[node] = (start: cell.point, direction: d)
+            queue.append(node)
+        }
+    }
+    let allTools = others + [tool]
+    let baseline = LayoutAnalysis.analyze(layout: layout, tools: others, nodeId: nodeId, lithoClass: lithoClass).problems
+    var validations = 0
+    var head = 0
+    while head < queue.count {
+        let node = queue[head]
+        head += 1
+        guard let origin = startOf[node], let currentDepth = depth[node] else { continue }
+        let forbidden = origin.start.moved(origin.direction.opposite)
+        for d in RailDirection.ordered {
+            let next = node.point.moved(d)
+            if let end = rails[next] {
+                guard node.touched, next != origin.start, inBounds(next),
+                      end.kind == .straight || end.kind == .corner || end.kind == .merge,
+                      end.direction != d.opposite
+                else { continue }
+                var path = [node.point]
+                var cursor = node
+                while let previous = parent[cursor] {
+                    path.append(previous.point)
+                    cursor = previous
+                }
+                path.reverse()
+                guard Set(path).count == path.count, !path.contains(forbidden) else { continue }
+                let cells = LinePlanner.plannedRailCells(stroke: [origin.start] + path + [next], layout: layout)
+                if legacyPassesAnalysis(cells, layout: layout, allTools: allTools, tool: tool, baseline: baseline,
+                                        nodeId: nodeId, lithoClass: lithoClass) {
+                    return cells
+                }
+                validations += 1
+                if validations >= LinePlanner.maxValidations { return nil }
+                continue
+            }
+            guard currentDepth < LinePlanner.maxNewCells, isFree(next), !receivesStray(next, start: origin.start)
+            else { continue }
+            let child = LegacyNode(point: next, touched: node.touched || touching.contains(next))
+            guard depth[child] == nil else { continue }
+            depth[child] = currentDepth + 1
+            parent[child] = node
+            startOf[child] = origin
+            queue.append(child)
+        }
+    }
+    return nil
+}
+
+let drzNodeId = s2Tut.fab.currentNodeId
+let drzLitho = Engine.topLithoClass(state: s2Tut) ?? .duvDry
+let drzModels = ["D1", "I1", "L1"]
+let drzGhostId = UUID(uuidString: "00000000-0000-0000-0000-0000000D0D01")!
+
+/// 照合の集計
+struct DrzTally {
+    var ghosts = 0
+    var detourMismatches: [String] = []
+    var planMismatches: [String] = []
+    var planned = 0
+    var notNeeded = 0
+    var notFound = 0
+}
+
+/// layout の上で、drzModels × 範囲の全原点 × 回転 0・90 のゴーストについて、planDetour と旧の写しの一致と、
+/// plan と旧の基本計画（isConnected なら notNeeded、そうでなければ旧 planDetour）の整合を見る。
+/// exact なら plan と旧の基本計画の完全一致（初期フロア＝basicPlan の経路）。exact でなければ、買い足した区画の
+/// keepsCapacity の経路で plan が返しうる値（旧の基本計画そのもの、または notFound）に収まるかを見る
+func drzCompare(layout: FloorLayout, installed: [ToolInstance], xs: Range<Int>, ys: Range<Int>, exact: Bool) -> DrzTally {
+    var tally = DrzTally()
+    for modelId in drzModels {
+        for rotation in [0, 90] {
+            for y in ys {
+                for x in xs {
+                    let origin = GridPoint(x: x, y: y)
+                    guard let ghost = layout.placed(ToolInstance(instance: EquipmentInstance(id: drzGhostId, modelId: modelId)),
+                                                    origin: origin, rotation: rotation, among: installed)
+                    else { continue }
+                    tally.ghosts += 1
+                    let label = "\(modelId)@(\(x),\(y))r\(rotation)"
+                    let current = LinePlanner.planDetour(layout: layout, tools: installed, tool: ghost,
+                                                         nodeId: drzNodeId, lithoClass: drzLitho)
+                    let legacy = legacyPlanDetour(layout: layout, tools: installed, tool: ghost,
+                                                  nodeId: drzNodeId, lithoClass: drzLitho)
+                    if current != legacy { tally.detourMismatches.append(label) }
+                    let plan = LinePlanner.plan(tool: ghost, layout: layout, others: installed,
+                                                nodeId: drzNodeId, lithoClass: drzLitho)
+                    let legacyBasic: LinePlanner.DetourPlan
+                    if LinePlanner.isConnected(ghost, layout: layout, others: installed, nodeId: drzNodeId, lithoClass: drzLitho) {
+                        legacyBasic = .notNeeded
+                    } else if let cells = legacy {
+                        legacyBasic = .planned(cells)
+                    } else {
+                        legacyBasic = .notFound
+                    }
+                    switch plan {
+                    case .planned: tally.planned += 1
+                    case .notNeeded: tally.notNeeded += 1
+                    case .notFound: tally.notFound += 1
+                    }
+                    let consistent: Bool
+                    if exact {
+                        consistent = plan == legacyBasic
+                    } else {
+                        consistent = plan == legacyBasic || plan == .notFound
+                    }
+                    if !consistent { tally.planMismatches.append(label) }
+                }
+            }
+        }
+    }
+    return tally
+}
+
+func drzList(_ labels: [String]) -> String {
+    labels.isEmpty ? "なし" : labels.prefix(8).joined(separator: "・") + (labels.count > 8 ? " ほか \(labels.count - 8) 件" : "")
+}
+
+print("-- DR-0-1. 変更前のバイナリの出力との一致（verify/run-s0.log の S2 節）")
+// S0 時点（searchLink への一般化の前）の HeadlessCheck の出力：「律速 D1 の空き地: 原点 (2,9) 回転 0  計画 3 セル（新設 2）」
+let drz1SameSpot: Bool = r2BottleneckModel.id == "D1" && s2Plan.origin == GridPoint(x: 2, y: 9) && s2Plan.rotation == 0
+let drz1SameCells: Bool = s2Plan.rails.count == 3 && s2PlanNewCells == 2
+check(drz1SameSpot && drz1SameCells,
+      "DR-0-1: S2 節の自動レールの計画が、変更前のバイナリの出力（D1・原点 (2,9)・回転 0・3 セル・新設 2）と同じ")
+
+print("-- DR-0-2. 初期フロアの全原点 × 3 機種 × 回転 0・90")
+guard let drzLayout = s2Tut.fab.layout else { fail("DR-0: 初期状態にレイアウトが無い") }
+let drzInstalled = Engine.installedTools(state: s2Tut)
+let drzStart = Date()
+let drzInitial = drzCompare(layout: drzLayout, installed: drzInstalled, xs: 0..<s2Width, ys: 0..<s2Height, exact: true)
+print("  ゴースト \(drzInitial.ghosts) 件（plan：planned \(drzInitial.planned)・notNeeded \(drzInitial.notNeeded)・notFound \(drzInitial.notFound)）  \(num(Date().timeIntervalSince(drzStart), 1)) 秒")
+check(drzInitial.ghosts > 0 && drzInitial.planned > 0 && drzInitial.notNeeded > 0 && drzInitial.notFound > 0,
+      "DR-0-2: 照合の対象に planned・notNeeded・notFound がそろう（ゴースト \(drzInitial.ghosts) 件）")
+check(drzInitial.detourMismatches.isEmpty,
+      "DR-0-2: planDetour が旧の写しと全件一致（nil か、セル列の全体。不一致 \(drzList(drzInitial.detourMismatches))）")
+check(drzInitial.planMismatches.isEmpty,
+      "DR-0-2: plan が旧の基本計画と全件一致（不一致 \(drzList(drzInitial.planMismatches))）")
+
+print("-- DR-0-3. 買い足した区画 (2,0) に D1 の背骨を引いた後（keepsCapacity の経路）")
+var drzParcel = s2Tut
+drzParcel.cashYen = 1e13
+check(Engine.buyParcel(state: &drzParcel, coord: ParcelCoord(x: 2, y: 0)), "DR-0-3: 区画 (2,0) を買える")
+guard let drzParcelLayout0 = drzParcel.fab.layout else { fail("DR-0-3: レイアウトが無い") }
+var drzSpine: (origin: GridPoint, rotation: Int, rails: [RailCell])? = nil
+drzSpineScan: for y in 0..<FloorLayout.parcelSize {
+    for x in (2 * FloorLayout.parcelSize)..<(3 * FloorLayout.parcelSize) {
+        for rotation in [0, 90] {
+            let origin = GridPoint(x: x, y: y)
+            guard Engine.buyBlockReason(state: drzParcel, modelId: "D1", origin: origin, rotation: rotation) == nil,
+                  let ghost = drzParcelLayout0.placed(ToolInstance(instance: EquipmentInstance(id: drzGhostId, modelId: "D1")),
+                                                      origin: origin, rotation: rotation, among: drzInstalled)
+            else { continue }
+            if case .planned(let cells) = LinePlanner.plan(tool: ghost, layout: drzParcelLayout0, others: drzInstalled,
+                                                          nodeId: drzNodeId, lithoClass: drzLitho), !cells.isEmpty {
+                drzSpine = (origin: origin, rotation: rotation, rails: cells)
+                break drzSpineScan
+            }
+        }
+    }
+}
+guard let drzSpinePlan = drzSpine else { fail("DR-0-3: 区画 (2,0) に D1 の背骨が引ける位置が無い") }
+let drzSpineRailed = Engine.applyRailPlan(state: &drzParcel, rails: drzSpinePlan.rails)
+let drzSpinePlaced = drzSpineRailed && Engine.buyAndPlace(state: &drzParcel, modelId: "D1", origin: drzSpinePlan.origin,
+                                                          rotation: drzSpinePlan.rotation, now: t0)
+check(drzSpinePlaced,
+      "DR-0-3: D1 を (\(drzSpinePlan.origin.x),\(drzSpinePlan.origin.y)) 回転 \(drzSpinePlan.rotation) に背骨 \(drzSpinePlan.rails.count) セルつきで確定できる")
+guard let drzParcelLayout = drzParcel.fab.layout else { fail("DR-0-3: レイアウトが無い") }
+let drzParcelTally = drzCompare(layout: drzParcelLayout, installed: Engine.installedTools(state: drzParcel),
+                                xs: (2 * FloorLayout.parcelSize)..<(3 * FloorLayout.parcelSize),
+                                ys: 0..<FloorLayout.parcelSize, exact: false)
+print("  ゴースト \(drzParcelTally.ghosts) 件（plan：planned \(drzParcelTally.planned)・notNeeded \(drzParcelTally.notNeeded)・notFound \(drzParcelTally.notFound)）")
+check(drzParcelTally.ghosts > 0 && drzParcelTally.detourMismatches.isEmpty,
+      "DR-0-3: 区画 (2,0) の全原点で planDetour が旧の写しと全件一致（ゴースト \(drzParcelTally.ghosts) 件、不一致 \(drzList(drzParcelTally.detourMismatches))）")
+check(drzParcelTally.planMismatches.isEmpty,
+      "DR-0-3: 区画 (2,0) の plan が旧の基本計画そのものか notFound（keepsCapacity で落とした）に収まる（不一致 \(drzList(drzParcelTally.planMismatches))）")
+
+// MARK: - DR-S1: つなぐ計画（trackDRAG S1、design/connect-drag-plan-2026-12-07.md §4.2）
+
+print("== DR-S1. つなぐ計画（LinePlanner.resolveConnectEnd／planConnection／evaluateConnection） ==")
+// 異常の通常抽選と市場イベントは当たらない値に固定する（DL・DR-S0 節と同じ。最後に戻す）
+let drcSavedEventRandom = Engine.eventRandomUnit
+let drcSavedExcursionRandom = Engine.excursionRandomUnit
+Engine.excursionRandomUnit = { 0.999_999 }
+Engine.eventRandomUnit = { 0.999_999 }
+
+// 土台はテンプレートの初期状態（s2Tut）。本線 y=6 の両岸は装置で埋まっているので、分岐の始点は戻りレーン
+// （東端 x=15 を南下・南端 y=15 を西へ）のセルを使う。B は戻りレーンの内側の空き床 (6,10) に置いた D1（未接続）
+let drcBase = s2Tut
+guard let drcLayout0 = drcBase.fab.layout else { fail("DR-S1: 初期状態にレイアウトが無い") }
+let drcInstalled0 = Engine.installedTools(state: drcBase)
+let drcNodeId = drcBase.fab.currentNodeId
+let drcLitho = Engine.topLithoClass(state: drcBase) ?? .duvDry
+let drcRanks = LinePlanner.stepRanks(state: drcBase)
+let drcSteps = RouteBuilder.routeSteps(node: Catalog.node(id: drcNodeId) ?? Catalog.defaultNode, lithoClass: drcLitho)
+var drcFollowers: [ProcessType: Set<ProcessType>] = [:]
+if drcSteps.count >= 2 {
+    for i in 0..<(drcSteps.count - 1) {
+        drcFollowers[drcSteps[i], default: []].insert(drcSteps[i + 1])
+    }
+}
+var drcTimes: [Double] = []
+
+/// 所要時間を測りながら planConnection を呼ぶ
+func drcPlan(_ from: LinePlanner.ConnectEnd, _ to: LinePlanner.ConnectEnd, layout: FloorLayout,
+             tools: [ToolInstance]) -> LinePlanner.ConnectPlan {
+    let started = Date()
+    let plan = LinePlanner.planConnection(from: from, to: to, layout: layout, tools: tools,
+                                          nodeId: drcNodeId, lithoClass: drcLitho)
+    drcTimes.append(Date().timeIntervalSince(started))
+    return plan
+}
+
+/// レールを足した仮のレイアウト（置けないセルがあれば nil）
+func drcApplied(_ rails: [RailCell], layout: FloorLayout, tools: [ToolInstance]) -> FloorLayout? {
+    var test = layout
+    for cell in rails {
+        guard test.setRail(cell, among: tools) else { return nil }
+    }
+    return test
+}
+
+/// 計画を足した後の LayoutAnalysis に、足す前に無い問題が出ない（§2.3 の 1 の見張り）
+func drcNoNewProblems(_ rails: [RailCell], layout: FloorLayout, tools: [ToolInstance]) -> Bool {
+    guard let after = drcApplied(rails, layout: layout, tools: tools) else { return false }
+    let before = LayoutAnalysis.analyze(layout: layout, tools: tools, nodeId: drcNodeId, lithoClass: drcLitho).problems
+    let problems = LayoutAnalysis.analyze(layout: after, tools: tools, nodeId: drcNodeId, lithoClass: drcLitho).problems
+    return problems.allSatisfy { before.contains($0) }
+}
+
+func drcVerdictText(_ verdict: LinePlanner.ConnectVerdict) -> String {
+    switch verdict {
+    case .notNeeded: return "notNeeded"
+    case .flows: return "flows"
+    case .flowsWithNote(.outOfOrder(let a, let b)): return "outOfOrder(\(a)→\(b))"
+    case .flowsWithNote(.viaStocker): return "viaStocker"
+    case .blocked(.noRoute): return "blocked(noRoute)"
+    case .blocked(.unconnected): return "blocked(unconnected)"
+    case .blocked(.noDestination): return "blocked(noDestination)"
+    case .blocked(.invalidEnd): return "blocked(invalidEnd)"
+    }
+}
+
+/// シナリオの記録（不変条件の見張りに使う）
+var drcScenarios: [(label: String, from: LinePlanner.ConnectEnd, to: LinePlanner.ConnectEnd, plan: LinePlanner.ConnectPlan,
+                    layout: FloorLayout, tools: [ToolInstance])] = []
+
+func drcRecord(_ label: String, _ from: LinePlanner.ConnectEnd, _ to: LinePlanner.ConnectEnd,
+               layout: FloorLayout, tools: [ToolInstance]) -> LinePlanner.ConnectPlan {
+    let plan = drcPlan(from, to, layout: layout, tools: tools)
+    drcScenarios.append((label: label, from: from, to: to, plan: plan, layout: layout, tools: tools))
+    print("  \(label): \(drcVerdictText(plan.verdict))  レール \(plan.rails.count) セル（新設 \(plan.newCellCount)）")
+    return plan
+}
+
+// 端の装置
+// A：成膜（B の工程）の 1 つ前の工程の装置。南岸で下に空き床がある I1、無ければ E1
+var drcACandidate: ToolInstance? = nil
+for modelId in ["I1", "E1"] {
+    guard drcACandidate == nil,
+          let tool = drcInstalled0.first(where: { $0.modelId == modelId }),
+          let process = Catalog.model(id: modelId)?.process,
+          drcFollowers[process]?.contains(.deposition) == true
+    else { continue }
+    drcACandidate = tool
+}
+guard let drcD1 = drcInstalled0.first(where: { $0.modelId == "D1" && $0.origin == GridPoint(x: 1, y: 4) }),
+      let drcL1 = drcInstalled0.first(where: { $0.modelId == "L1" }),
+      let drcA = drcACandidate
+else { fail("DR-S1: テンプレートに D1 (1,4)・L1・成膜の 1 つ前の工程（I1 か E1）の装置が無い") }
+let drcAProcess = Catalog.model(id: drcA.modelId)?.process ?? .implant
+print("  A（成膜の 1 つ前の工程）: \(drcA.modelId) (\(drcA.origin.x),\(drcA.origin.y))")
+
+// B：戻りレーンの内側の空き床に置いた D1（どのレールにも接しない）
+let drcBOrigin = GridPoint(x: 6, y: 10)
+var drcB = drcBase
+check(Engine.buyAndPlace(state: &drcB, modelId: "D1", origin: drcBOrigin, rotation: 0, now: t0),
+      "DR-S1: 前提：D1 を空き床 (6,10) に買って置ける")
+guard let drcBTool = drcB.fab.placed.last, drcBTool.modelId == "D1", let drcBLayout = drcB.fab.layout
+else { fail("DR-S1: 置いた D1 が見つからない") }
+let drcBId = drcBTool.id
+let drcBTools = Engine.installedTools(state: drcB)
+check(r2HasUnconnected(drcB, toolId: drcBId), "DR-S1: 前提：(6,10) の D1（B）は未接続")
+
+print("-- DR-S1 (1). レール → レール（戻りレーンの直線 S から下流の直線 E へ）")
+let drc1S = GridPoint(x: 15, y: 10)
+let drc1E = GridPoint(x: 15, y: 13)
+check(drcLayout0.railIndex[drc1S]?.kind == .straight && drcLayout0.railIndex[drc1E]?.kind == .straight,
+      "DR-S1 (1): 前提：S (15,10)・E (15,13) は直線")
+let drc1 = drcRecord("(1)", .rail(drc1S), .rail(drc1E), layout: drcLayout0, tools: drcInstalled0)
+let drc1Branches = drc1.rails.contains { $0.point == drc1S && $0.kind == .branch }
+check(drc1.verdict == .flows && drc1.newCellCount > 0 && drc1Branches,
+      "DR-S1 (1): flows で、S を分岐に変えて新設セルを敷く計画")
+if let drc1After = drcApplied(drc1.rails, layout: drcLayout0, tools: drcInstalled0) {
+    let graph = RailGraph(layout: drc1After)
+    let newPoints = Set(drc1.rails.map { $0.point }).subtracting([drc1S])
+    check(graph.reachableCells(from: [drc1S]).contains(drc1E)
+            && newPoints.contains { point in graph.exits(of: point).contains { $0.to == drc1E } },
+          "DR-S1 (1): 計画を足すと S から E へ届き、新設セルから E へ入る")
+} else {
+    check(false, "DR-S1 (1): 計画のレールを仮のレイアウトに敷ける")
+}
+
+print("-- DR-S1 (2). レール → 装置（戻りレーンの直線から未接続の B へ）")
+let drc2S = GridPoint(x: 7, y: 15)
+check(drcBLayout.railIndex[drc2S]?.kind == .straight, "DR-S1 (2): 前提：S (7,15) は直線")
+let drc2 = drcRecord("(2)", .rail(drc2S), .tool(drcBId), layout: drcBLayout, tools: drcBTools)
+check(drc2.verdict == .flows && drc2.newCellCount > 0, "DR-S1 (2): flows（新設 \(drc2.newCellCount) セル）")
+var drc2Committed = drcB
+check(Engine.applyRailPlan(state: &drc2Committed, rails: drc2.rails) && !r2HasUnconnected(drc2Committed, toolId: drcBId),
+      "DR-S1 (2): applyRailPlan で敷くと B の未接続が無くなる")
+
+print("-- DR-S1 (3). 装置 → 装置（\(drcA.modelId) から B へ）")
+let drc3 = drcRecord("(3)", .tool(drcA.id), .tool(drcBId), layout: drcBLayout, tools: drcBTools)
+check(drc3.verdict == .flows && drc3.newCellCount > 0, "DR-S1 (3): flows（新設 \(drc3.newCellCount) セル）")
+var drc3Committed = drcB
+let drc3Applied = Engine.applyRailPlan(state: &drc3Committed, rails: drc3.rails)
+let drc3WPHBefore = Engine.derived(state: drcB).lineWPH
+let drc3WPHAfter = Engine.derived(state: drc3Committed).lineWPH
+print("  ライン WPH \(num(drc3WPHBefore, 3)) → \(num(drc3WPHAfter, 3))")
+check(drc3Applied && !r2HasUnconnected(drc3Committed, toolId: drcBId) && drc3WPHAfter >= drc3WPHBefore - 1e-9,
+      "DR-S1 (3): 確定後に B の未接続が無く、derived のライン WPH が下がらない")
+
+print("-- DR-S1 (4). すでに流れている 2 台（テンプレートの D1 (1,4) → L1）")
+let drc4 = drcRecord("(4)", .tool(drcD1.id), .tool(drcL1.id), layout: drcLayout0, tools: drcInstalled0)
+check(drc4.verdict == .notNeeded && drc4.rails.isEmpty, "DR-S1 (4): notNeeded で、レールは空")
+
+print("-- DR-S1 (5). 工程順外（\(drcA.modelId) の次に来ない工程の装置へ）")
+let drc5Id = UUID(uuidString: "00000000-0000-0000-0000-0000000D0C05")!
+var drc5Ghost: ToolInstance? = nil
+let drcAFollowers = drcFollowers[drcAProcess] ?? []
+for model in Catalog.equipment {
+    guard drc5Ghost == nil, model.supports(nodeId: drcNodeId), model.process != drcAProcess,
+          !drcAFollowers.contains(model.process), drcRanks[model.process] != nil
+    else { continue }
+    if let ghost = drcLayout0.placed(ToolInstance(instance: EquipmentInstance(id: drc5Id, modelId: model.id)),
+                                     origin: drcBOrigin, rotation: 0, among: drcInstalled0) {
+        drc5Ghost = ghost
+        break
+    }
+}
+guard let drc5B = drc5Ghost, let drc5Process = Catalog.model(id: drc5B.modelId)?.process
+else { fail("DR-S1 (5): \(drcA.modelId) の次に来ない工程で、(6,10) に置ける機種が無い") }
+let drc5Tools = drcInstalled0 + [drc5B]
+let drc5 = drcRecord("(5) \(drc5B.modelId)", .tool(drcA.id), .tool(drc5Id), layout: drcLayout0, tools: drc5Tools)
+let drc5Expected = LinePlanner.ConnectVerdict.flowsWithNote(.outOfOrder(fromRank: drcRanks[drcAProcess] ?? -1,
+                                                                        toRank: drcRanks[drc5Process] ?? -1))
+check(drc5.verdict == drc5Expected && drc5.newCellCount > 0,
+      "DR-S1 (5): flowsWithNote(.outOfOrder) で、順位が stepRanks と一致（\(drcRanks[drcAProcess] ?? -1)→\(drcRanks[drc5Process] ?? -1)）")
+
+print("-- DR-S1 (6). 経路なし（本線の北岸の L1 から南の B へ。交差は作らないので本線を越えられない）")
+let drc6 = drcRecord("(6)", .tool(drcL1.id), .tool(drcBId), layout: drcBLayout, tools: drcBTools)
+check(drc6.verdict == .blocked(.noRoute) && drc6.rails.isEmpty, "DR-S1 (6): blocked(.noRoute) で、レールは空")
+
+print("-- DR-S1 (7). 未接続が残る（終点のレールが出荷口にもストッカーにも届かない孤立区間）")
+var drc7Layout = drcBLayout
+let drc7E = GridPoint(x: 10, y: 13)
+let drc7First = drc7Layout.setRail(RailCell(point: drc7E, direction: .east, kind: .straight), among: drcBTools)
+let drc7Second = drc7Layout.setRail(RailCell(point: GridPoint(x: 11, y: 13), direction: .east, kind: .straight),
+                                    among: drcBTools)
+check(drc7First && drc7Second,
+      "DR-S1 (7): 前提：孤立した 2 セルの区間 (10,13)→(11,13) を置ける")
+let drc7 = drcRecord("(7)", .tool(drcBId), .rail(drc7E), layout: drc7Layout, tools: drcBTools)
+check(drc7.verdict == .blocked(.unconnected(toolId: drcBId)) && !drc7.rails.isEmpty,
+      "DR-S1 (7): 装置の端に blocked(.unconnected) で、最初の候補のレールが入る（赤で描ける）")
+
+print("-- DR-S1 (8). 始点と終点が同じ装置")
+let drc8 = drcRecord("(8)", .tool(drcBId), .tool(drcBId), layout: drcBLayout, tools: drcBTools)
+check(drc8.verdict == .blocked(.invalidEnd) && drc8.rails.isEmpty, "DR-S1 (8): blocked(.invalidEnd) で、レールは空")
+
+print("-- DR-S1 不変条件（全シナリオ）")
+var drcNewProblemLabels: [String] = []
+var drcReevalLabels: [String] = []
+var drcNondeterministic: [String] = []
+for scenario in drcScenarios {
+    if !scenario.plan.rails.isEmpty {
+        if !drcNoNewProblems(scenario.plan.rails, layout: scenario.layout, tools: scenario.tools) {
+            drcNewProblemLabels.append(scenario.label)
+        }
+        let reevaluated = LinePlanner.evaluateConnection(rails: scenario.plan.rails, from: scenario.from, to: scenario.to,
+                                                         layout: scenario.layout, tools: scenario.tools,
+                                                         nodeId: drcNodeId, lithoClass: drcLitho)
+        if reevaluated != scenario.plan.verdict { drcReevalLabels.append(scenario.label) }
+    }
+    let again = LinePlanner.planConnection(from: scenario.from, to: scenario.to, layout: scenario.layout,
+                                           tools: scenario.tools, nodeId: drcNodeId, lithoClass: drcLitho)
+    if again != scenario.plan { drcNondeterministic.append(scenario.label) }
+}
+check(drcNewProblemLabels.isEmpty,
+      "DR-S1: 全シナリオで、計画を足した後の LayoutAnalysis に足す前に無い問題が出ない（該当 \(drzList(drcNewProblemLabels))）")
+check(drcReevalLabels.isEmpty,
+      "DR-S1: レールのある計画は、evaluateConnection を計画のレールで呼び直すと同じ判定（該当 \(drzList(drcReevalLabels))）")
+check(drcNondeterministic.isEmpty,
+      "DR-S1: 同じ入力で 2 回呼ぶと同じ計画と判定（決定性。該当 \(drzList(drcNondeterministic))）")
+
+print("-- DR-S1 端の決め方（resolveConnectEnd）")
+let drcEndB: LinePlanner.ConnectEnd? = LinePlanner.ConnectEnd.tool(drcBId)
+let drcEndOnB = LinePlanner.resolveConnectEnd(at: drcBOrigin, role: .end, from: LinePlanner.ConnectEnd.tool(drcA.id),
+                                              layout: drcBLayout, tools: drcBTools)
+let drcEndBesideB = LinePlanner.resolveConnectEnd(at: GridPoint(x: 8, y: 10), role: .end,
+                                                  from: LinePlanner.ConnectEnd.tool(drcA.id),
+                                                  layout: drcBLayout, tools: drcBTools)
+check(drcEndOnB == drcEndB && drcEndBesideB == drcEndB,
+      "DR-S1 端: 終点は装置のフットプリントでも外周 1 セル（脇）でもその装置")
+let drcEndOwn = LinePlanner.resolveConnectEnd(at: drcBOrigin, role: .end, from: LinePlanner.ConnectEnd.tool(drcBId),
+                                              layout: drcBLayout, tools: drcBTools)
+check(drcEndOwn != drcEndB, "DR-S1 端: 始点の装置そのものは終点にならない")
+let drcEndRail: LinePlanner.ConnectEnd? = LinePlanner.ConnectEnd.rail(drc2S)
+let drcEndOnRail = LinePlanner.resolveConnectEnd(at: drc2S, role: .end, from: LinePlanner.ConnectEnd.tool(drcBId),
+                                                 layout: drcBLayout, tools: drcBTools)
+let drcEndNearRail = LinePlanner.resolveConnectEnd(at: GridPoint(x: 7, y: 14), role: .end,
+                                                   from: LinePlanner.ConnectEnd.tool(drcBId),
+                                                   layout: drcBLayout, tools: drcBTools)
+check(drcEndOnRail == drcEndRail && drcEndNearRail == drcEndRail,
+      "DR-S1 端: 終点はレールのセル、または 1 セル以内の合流できるレール")
+if let drc1After = drcApplied(drc1.rails, layout: drcLayout0, tools: drcInstalled0) {
+    // (1) を足した後の S は分岐なので、始点は 4 近傍の直線・角（y → x の順で最初＝北隣 (15,9)）へ寄せる
+    let snapped = LinePlanner.resolveConnectEnd(at: drc1S, role: .start, from: nil, layout: drc1After, tools: drcInstalled0)
+    let expected: LinePlanner.ConnectEnd? = LinePlanner.ConnectEnd.rail(GridPoint(x: 15, y: 9))
+    check(snapped == expected, "DR-S1 端: 始点のレールが分岐なら 4 近傍の直線・角（y → x の順）へ寄せる")
+} else {
+    check(false, "DR-S1 端: (1) の計画のレールを仮のレイアウトに敷ける")
+}
+
+print("-- DR-S1 確定 → 取消（applyRailPlan → makeBuildRecord(kind: .connect) → undoBuild）")
+for (label, plan, committed) in [("(2)", drc2, drc2Committed), ("(3)", drc3, drc3Committed)] {
+    let record = Engine.makeBuildRecord(before: drcB, after: committed, toolId: nil, kind: .connect)
+    let railsOnly: Bool = record.kind == BuildRecord.Kind.connect && record.tool == nil
+    let cellsMatch: Bool = record.newRails.count == plan.newCellCount
+    let expectedYen = Double(plan.newCellCount) * Engine.railCellCostYen
+    let paid = drcB.cashYen - committed.cashYen
+    let yenMatch: Bool = abs(paid - record.railYen) < drYenTolerance && abs(record.railYen - expectedYen) < drYenTolerance
+    check(railsOnly && cellsMatch && yenMatch,
+          "DR-S1 \(label): 記録はレールだけの段（kind .connect・装置なし）で、新設 \(plan.newCellCount) セル × 200 万円")
+    var undone = committed
+    let failure = Engine.undoBuild(state: &undone, record: record)
+    let diff = drBookDiff(undone, drcB)
+    check(failure == nil && diff.isEmpty,
+          "DR-S1 \(label): undoBuild で確定前に戻る（所持金・レール・paidRailPoints が一致。差 \(diff.isEmpty ? "なし" : diff.joined(separator: "・"))）")
+}
+
+print("-- DR-S1 フロー型搬送で本当に流れるか（確定後に 30 分セッション相当の tick）")
+for (label, committed) in [("(2)", drc2Committed), ("(3)", drc3Committed)] {
+    var run = committed
+    let completedBefore = run.stats.completedLots
+    for _ in 0..<1_800 { Engine.tick(state: &run, dtRealSeconds: 1.0) }
+    let busy = run.fab.placed.first(where: { $0.id == drcBId })?.busyEMA ?? 0
+    print("  \(label): B の busyEMA \(num(busy, 4))  完了ロット +\(run.stats.completedLots - completedBefore)")
+    check(busy > 0, "DR-S1 \(label): 確定後の tick で B がロットを処理する（busyEMA > 0）")
+    check(!Engine.isSimDeadlocked(state: run), "DR-S1 \(label): 確定後の tick でデッドロックにならない")
+}
+
+print("-- DR-S1 性能（\(drcA.modelId) → 初期フロアの全空き床に置いた D1）")
+let drcPerfId = UUID(uuidString: "00000000-0000-0000-0000-0000000D0CFF")!
+var drcPerfCount = 0
+var drcPerfVerdicts: [String: Int] = [:]
+var drcPerfInvariantFailures: [String] = []
+for y in 0..<s2Height {
+    for x in 0..<s2Width {
+        let origin = GridPoint(x: x, y: y)
+        guard let ghost = drcLayout0.placed(ToolInstance(instance: EquipmentInstance(id: drcPerfId, modelId: "D1")),
+                                            origin: origin, rotation: 0, among: drcInstalled0)
+        else { continue }
+        let tools = drcInstalled0 + [ghost]
+        let plan = drcPlan(.tool(drcA.id), .tool(drcPerfId), layout: drcLayout0, tools: tools)
+        drcPerfCount += 1
+        let key: String
+        switch plan.verdict {
+        case .blocked(let block):
+            switch block {
+            case .noRoute: key = "blocked(noRoute)"
+            case .unconnected: key = "blocked(unconnected)"
+            case .noDestination: key = "blocked(noDestination)"
+            case .invalidEnd: key = "blocked(invalidEnd)"
+            }
+        case .flowsWithNote(.outOfOrder): key = "outOfOrder"
+        default: key = drcVerdictText(plan.verdict)
+        }
+        drcPerfVerdicts[key, default: 0] += 1
+        if !plan.rails.isEmpty {
+            let reevaluated = LinePlanner.evaluateConnection(rails: plan.rails, from: plan.from, to: plan.to,
+                                                             layout: drcLayout0, tools: tools,
+                                                             nodeId: drcNodeId, lithoClass: drcLitho)
+            if reevaluated != plan.verdict || !drcNoNewProblems(plan.rails, layout: drcLayout0, tools: tools) {
+                drcPerfInvariantFailures.append("(\(x),\(y))")
+            }
+        }
+    }
+}
+print("  置ける空き床 \(drcPerfCount) か所  判定: " + drcPerfVerdicts.sorted { $0.key < $1.key }.map { "\($0.key) \($0.value)" }.joined(separator: "・"))
+check(drcPerfCount > 0 && drcPerfInvariantFailures.isEmpty,
+      "DR-S1 性能: 全空き床（\(drcPerfCount) か所）で、問題が増えず、evaluateConnection の呼び直しが同じ判定（該当 \(drzList(drcPerfInvariantFailures))）")
+let drcSorted = drcTimes.sorted()
+let drcMedianMs = drcSorted.isEmpty ? 0 : drcSorted[drcSorted.count / 2] * 1000
+let drcMaxMs = (drcSorted.last ?? 0) * 1000
+print("  planConnection \(drcSorted.count) 回（シナリオ (1)〜(8) を含む）: 中央値 \(num(drcMedianMs, 1)) ms・最大 \(num(drcMaxMs, 1)) ms（目安：中央値 15 ms 以下・最大 88.7 ms 以下。判定は最大 250 ms 以下）")
+check(drcMaxMs <= 250, "DR-S1 性能: planConnection の最大 \(num(drcMaxMs, 1)) ms ≤ 250 ms")
+
+Engine.excursionRandomUnit = drcSavedExcursionRandom
+Engine.eventRandomUnit = drcSavedEventRandom
+
+// MARK: - DR-S2: 手動レールの下書き → 確定（trackDRAG S2、design/connect-drag-plan-2026-12-07.md §3・§4.2）
+
+print("== DR-S2. 手動レールの下書き → 確定（LinePlanner.draftRailCells／Engine.applyRailPlan） ==")
+// 土台はテンプレートの初期状態（s2Tut）。tick は回さないので、異常の抽選・市場イベントの固定は要らない
+let drdBase = s2Tut
+guard let drdLayout = drdBase.fab.layout else { fail("DR-S2: 初期状態にレイアウトが無い") }
+let drdTools = drdBase.fab.placed
+
+/// セルの形（位置・向き・種類）。既存レール由来のセルは占有ロットの欄を比べない
+func drdShape(_ cell: RailCell?) -> String {
+    guard let cell else { return "なし" }
+    return "\(cell.point.x),\(cell.point.y),\(cell.direction.rawValue),\(cell.kind.rawValue)"
+}
+
+/// レールが無く、レールを置ける（購入済み・装置／固定設備と重ならない）セル
+func drdFree(_ p: GridPoint) -> Bool {
+    drdLayout.railIndex[p] == nil && drdLayout.railPlacementError(at: p, among: drdTools) == nil
+}
+
+// 1 本目：東向きに 4 セル（x..x+3, y）。2 本目：1 本目の 2 セル目 (x+1, y) から南へ 1 セル
+var drdOrigin: GridPoint? = nil
+drdRunScan: for y in 1..<(s2Height - 1) {
+    for x in 1..<(s2Width - 4) {
+        let run = (0..<4).map { GridPoint(x: x + $0, y: y) }
+        if run.allSatisfy({ drdFree($0) }) && drdFree(GridPoint(x: x + 1, y: y + 1)) {
+            drdOrigin = GridPoint(x: x, y: y)
+            break drdRunScan
+        }
+    }
+}
+guard let drdO = drdOrigin else { fail("DR-S2: 初期フロアに 4 セルの空きの列が無い") }
+let drdStroke1 = (0..<4).map { GridPoint(x: drdO.x + $0, y: drdO.y) }
+let drdJoint = GridPoint(x: drdO.x + 1, y: drdO.y)
+let drdStroke2 = [drdJoint, GridPoint(x: drdO.x + 1, y: drdO.y + 1)]
+
+// 既存レールから出るストローク：戻りレーン（x=15 を南下する直線）のセルから西へ 2 セル。1・2 本目と行を重ねない
+var drdLaneStart: GridPoint? = nil
+for y in 1..<(s2Height - 1) where y != drdO.y && y != drdO.y + 1 {
+    let start = GridPoint(x: 15, y: y)
+    guard let lane = drdLayout.railIndex[start], lane.kind == .straight, lane.direction == .south,
+          drdFree(GridPoint(x: 14, y: y)), drdFree(GridPoint(x: 13, y: y)) else { continue }
+    drdLaneStart = start
+    break
+}
+guard let drdLane = drdLaneStart else { fail("DR-S2: 戻りレーンの直線で、西に 2 セルの空きがあるセルが無い") }
+let drdLaneStroke = [drdLane, GridPoint(x: 14, y: drdLane.y), GridPoint(x: 13, y: drdLane.y)]
+print("  1 本目 (\(drdO.x),\(drdO.y))→東 4 セル、2 本目 (\(drdJoint.x),\(drdJoint.y))→南、既存レールから (\(drdLane.x),\(drdLane.y))→西")
+
+print("-- DR-S2-1. 1 本のストロークは今の plannedRailCells と同じ")
+let drd1 = LinePlanner.draftRailCells(strokes: [drdStroke1], layout: drdLayout, tools: drdTools)
+check(drd1.cells == LinePlanner.plannedRailCells(stroke: drdStroke1, layout: drdLayout)
+        && drd1.blocked.isEmpty && drd1.newCount == 4,
+      "DR-S2-1: 空き床の 1 本は plannedRailCells と同じセル（新設 4、敷けないセルなし）")
+let drdLaneOnly = LinePlanner.draftRailCells(strokes: [drdLaneStroke], layout: drdLayout, tools: drdTools)
+check(drdLaneOnly.cells == LinePlanner.plannedRailCells(stroke: drdLaneStroke, layout: drdLayout)
+        && drdLaneOnly.newCount == 2
+        && drdShape(drdLaneOnly.cells.first(where: { $0.point == drdLane }))
+            == drdShape(RailCell(point: drdLane, direction: .south, kind: .branch)),
+      "DR-S2-1: 既存レールから出る 1 本も plannedRailCells と同じ（始点は向きを変えず分岐に、新設 2）")
+
+print("-- DR-S2-2. 2 本目が 1 本目の途中から直交に出る")
+let drd2 = LinePlanner.draftRailCells(strokes: [drdStroke1, drdStroke2], layout: drdLayout, tools: drdTools)
+let drd2Joint = drd2.cells.filter { $0.point == drdJoint }
+check(drd2Joint == [RailCell(point: drdJoint, direction: .east, kind: .branch)]
+        && drd2.cells.count == 5 && drd2.newCount == 5,
+      "DR-S2-2: 1 本目のそのセルが分岐になる（向きは東のまま、セルは 1 回だけ。計 5 セル・新設 5）")
+let drd2Alone = LinePlanner.plannedRailCells(stroke: drdStroke2, layout: drdLayout)
+check(drd2Alone.first(where: { $0.point == drdJoint })?.kind == .straight,
+      "DR-S2-2: 対照：2 本目だけを元のレイアウトで変換すると分岐にならない（作業用のレイアウトに順に足している確認）")
+
+print("-- DR-S2-3. 置けないセル")
+var drdBlockedPair: (free: GridPoint, blocked: GridPoint)? = nil
+drdBlockedScan: for tool in drdTools {
+    for cell in drdLayout.cells(of: tool).sorted(by: { ($0.y, $0.x) < ($1.y, $1.x) }) {
+        for d in RailDirection.ordered where drdFree(cell.moved(d)) {
+            drdBlockedPair = (free: cell.moved(d), blocked: cell)
+            break drdBlockedScan
+        }
+    }
+}
+guard let drdPair = drdBlockedPair else { fail("DR-S2-3: 空き床に接する装置のセルが無い") }
+let drd3 = LinePlanner.draftRailCells(strokes: [[drdPair.free, drdPair.blocked]], layout: drdLayout, tools: drdTools)
+check(drd3.blocked == [drdPair.blocked] && drd3.cells.map { $0.point } == [drdPair.free] && drd3.newCount == 1,
+      "DR-S2-3: 装置に重なるセルは blocked に入り、cells と新設セル数に入らない")
+
+print("-- DR-S2-4. 1 セルのタップ")
+let drd4Tap = LinePlanner.draftRailCells(strokes: [[drdStroke1[0]]], layout: drdLayout, tools: drdTools)
+let drd4OnRail = LinePlanner.draftRailCells(strokes: [[drdLane]], layout: drdLayout, tools: drdTools)
+let drd4OnDraft = LinePlanner.draftRailCells(strokes: [drdStroke1, [drdStroke1[2]]], layout: drdLayout, tools: drdTools)
+check(drd4Tap.cells == [RailCell(point: drdStroke1[0], direction: .east, kind: .straight)] && drd4Tap.newCount == 1
+        && drd4OnRail.cells.isEmpty && drd4OnDraft.cells == drd1.cells,
+      "DR-S2-4: 空きセルのタップは東向きの直線 1 セル、既存レール・下書きのセルのタップは何も変えない")
+
+print("-- DR-S2-5. 消しゴムで下書きから外したセル")
+let drdErasedPoint = drdStroke1[3]
+let drd5 = LinePlanner.draftRailCells(strokes: [drdStroke1, drdStroke2], layout: drdLayout, tools: drdTools,
+                                      erased: [[drdErasedPoint], []])
+check(!drd5.cells.contains { $0.point == drdErasedPoint } && drd5.cells.count == 4 && drd5.newCount == 4,
+      "DR-S2-5: erased のセルは下書きから外れ、ほかのセルは残る（4 セル・新設 4）")
+
+print("-- DR-S2-6. 総額が所持金を超える下書きは 1 セルも敷かない")
+let drdAll = LinePlanner.draftRailCells(strokes: [drdLaneStroke, drdStroke1, drdStroke2], layout: drdLayout, tools: drdTools)
+let drdTotal = Double(drdAll.newCount) * Engine.railCellCostYen
+print("  下書き 3 本：\(drdAll.cells.count) セル（新設 \(drdAll.newCount)）総額 \(num(drdTotal, 0)) 円")
+var drdPoor = drdBase
+drdPoor.cashYen = drdTotal - 1
+let drdPoorBefore = drdPoor
+let drdPoorApplied = Engine.applyRailPlan(state: &drdPoor, rails: drdAll.cells)
+check(!drdPoorApplied && drBookDiff(drdPoor, drdPoorBefore).isEmpty
+        && drdPoor.stats.railCellsBuilt == drdPoorBefore.stats.railCellsBuilt,
+      "DR-S2-6: 総額 − 1 円では applyRailPlan が false で、所持金・レール・paidRailPoints・railCellsBuilt が変わらない")
+// 対照：旧 commitStroke の「セルごとに setRail」なら、同じ所持金で一部だけ敷かれていた
+var drdOldWay = drdPoorBefore
+var drdOldLaid = 0
+for cell in drdAll.cells where drdLayout.railIndex[cell.point] == nil {
+    if Engine.setRail(state: &drdOldWay, cell: cell) { drdOldLaid += 1 }
+}
+check(drdOldLaid > 0 && drdOldLaid < drdAll.newCount,
+      "DR-S2-6: 対照：旧方式（セルごとの setRail）なら同じ所持金で \(drdOldLaid)/\(drdAll.newCount) セルだけ敷かれていた")
+
+print("-- DR-S2-7. 確定 → 記録（kind .manualRails）→ 取消")
+var drdRich = drdBase
+drdRich.cashYen = drdTotal + 5_000_000
+let drdBefore = drdRich
+check(Engine.applyRailPlan(state: &drdRich, rails: drdAll.cells), "DR-S2-7: 所持金が足りれば下書き全部を確定できる")
+let drdRecord = Engine.makeBuildRecord(before: drdBefore, after: drdRich, toolId: nil, kind: .manualRails)
+let drdPaid = drdBefore.cashYen - drdRich.cashYen
+check(drdRecord.kind == BuildRecord.Kind.manualRails && drdRecord.tool == nil
+        && drdRecord.newRails.count == drdAll.newCount
+        && abs(drdRecord.railYen - drdTotal) < drYenTolerance && abs(drdPaid - drdTotal) < drYenTolerance,
+      "DR-S2-7: 記録はレールだけの段（kind .manualRails・装置なし）で、新設 \(drdAll.newCount) セル × 200 万円を払った")
+check(drdRecord.rewrittenBefore.map { drdShape($0) } == [drdShape(RailCell(point: drdLane, direction: .south, kind: .straight))]
+        && drdRecord.rewrittenAfter.map { drdShape($0) } == [drdShape(RailCell(point: drdLane, direction: .south, kind: .branch))],
+      "DR-S2-7: 既存レールを分岐に変えたセルは描き替えとして記録される（前：直線・後：分岐）")
+var drdUndone = drdRich
+let drdUndoFailure = Engine.undoBuild(state: &drdUndone, record: drdRecord)
+let drdUndoDiff = drBookDiff(drdUndone, drdBefore)
+check(drdUndoFailure == nil && drdUndoDiff.isEmpty,
+      "DR-S2-7: undoBuild で確定前に戻る（所持金・レール・paidRailPoints が一致。差 \(drdUndoDiff.isEmpty ? "なし" : drdUndoDiff.joined(separator: "・"))）")
+check(drdShape(drdUndone.fab.layout?.railIndex[drdLane]) == drdShape(RailCell(point: drdLane, direction: .south, kind: .straight)),
+      "DR-S2-7: 下書きが分岐に変えた既存セルも、確定前の種類（直線）に戻る")
+
+print("-- DR-S2-8. railCellsBuilt とマイルストーン「初めてのレール敷設」")
+check(drdRich.stats.railCellsBuilt == drdBefore.stats.railCellsBuilt + drdAll.newCount,
+      "DR-S2-8: railCellsBuilt は確定した新設セル数（\(drdAll.newCount)）だけ増える")
+check(drdBase.stats.railCellsBuilt == s2Tut.stats.railCellsBuilt && drRailShapes(drdBase) == drRailShapes(s2Tut)
+        && r2Achieved("first_rail", drdRich)
+        && (drdBefore.stats.railCellsBuilt > 0 || !r2Achieved("first_rail", drdBefore)),
+      "DR-S2-8: 下書きの間は state もレールも変わらず、first_rail は確定で成立する")
+
 print("HEADLESS CHECK PASSED")

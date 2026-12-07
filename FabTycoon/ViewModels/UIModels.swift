@@ -12,9 +12,10 @@ enum MapCard: Equatable {
     case rail(GridPoint), stocker
 }
 
-/// マップの操作状態。配置中・レールモード中はクイックチップを隠す
+/// マップの操作状態。配置中・レールモード中・つなぐの下書き中はクイックチップを隠す。
+/// connecting：つなぐドラッグ（trackDRAG S1）で離した後の下書き。ドックの位置に下書きのバーを出す
 enum MapMode {
-    case normal, placing, rail
+    case normal, placing, rail, connecting
 }
 
 /// クイックチップ（§3.3 の 7 種）。並びが優先順

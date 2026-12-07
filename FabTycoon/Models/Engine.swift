@@ -2963,3 +2963,319 @@ extension Engine {
         return true
     }
 }
+
+// MARK: - 確定の記録と「戻す」（trackDRAG S0、design/connect-drag-plan-2026-12-07.md §1）
+// GameStore は記録のスタックを持って呼ぶだけ。返金・累計設備投資の増減・取消の適用はここに置き、HeadlessCheck で検証する。
+// 既存の関数の挙動・数値は変えない（ここから呼ぶだけ）
+
+/// 確定 1 回分の記録（trackDRAG S0）。GameStore のスタックに積む。保存しない
+struct BuildRecord: Equatable {
+    /// UI の表示分けにだけ使う
+    enum Kind: Equatable { case placement, connect, manualRails }
+    let kind: Kind
+    /// 装置の変化。レールだけの確定（つなぐ・手動レール）では nil
+    let tool: BuildToolChange?
+    /// 新しく敷いたセル（確定後の向き・種類。照合に使う）
+    let newRails: [RailCell]
+    /// 描き替えた既存セルの確定前の値と確定後の値（同じ順）
+    let rewrittenBefore: [RailCell]
+    let rewrittenAfter: [RailCell]
+    /// 新設セルの敷設費の合計（newRails.count × railCellCostYen）
+    let railYen: Double
+    /// 確定時の gameHoursElapsed（返金の期限に使う）
+    let gameHoursAtBuild: Double
+    /// 確定時の totalReceivedYen + pendingGrantYen（補助金の申請・緊急交付を検出する）
+    let subsidyMark: Double
+
+    /// 装置もレールも変えていない（スタックに積まない）
+    var isEmpty: Bool { tool == nil && newRails.isEmpty && rewrittenAfter.isEmpty }
+}
+
+enum BuildToolChange: Equatable {
+    /// 購入して置いた。priceYen は実際に払った額（割引後）。memoBefore/After は現場ノート用の記録の前後
+    case purchased(toolId: UUID, priceYen: Double, level: Int, origin: GridPoint, rotation: Int,
+                   memoBefore: Double?, memoAfter: Double?)
+    /// 倉庫から置いた
+    case fromStorage(toolId: UUID, origin: GridPoint, rotation: Int)
+    /// 設置中の装置を動かした
+    case moved(toolId: UUID, fromOrigin: GridPoint, fromRotation: Int, origin: GridPoint, rotation: Int)
+
+    var toolId: UUID {
+        switch self {
+        case .purchased(let id, _, _, _, _, _, _): return id
+        case .fromStorage(let id, _, _): return id
+        case .moved(let id, _, _, _, _): return id
+        }
+    }
+
+    /// 確定後の位置・回転（照合に使う）
+    var placedAt: (origin: GridPoint, rotation: Int) {
+        switch self {
+        case .purchased(_, _, _, let origin, let rotation, _, _): return (origin, rotation)
+        case .fromStorage(_, let origin, let rotation): return (origin, rotation)
+        case .moved(_, _, _, let origin, let rotation): return (origin, rotation)
+        }
+    }
+}
+
+/// 取り消しの中身（返金の内訳）
+struct BuildUndoPlan: Equatable {
+    enum ToolAction: Equatable {
+        case none
+        /// M1：取り除いて全額返金
+        case refundAndRemove(priceYen: Double)
+        /// 倉庫へ（代金は戻らない）
+        case toStorage
+        case moveBack(origin: GridPoint, rotation: Int)
+    }
+    let toolAction: ToolAction
+    let railRefundYen: Double
+
+    /// 装置代（refundAndRemove の時だけ）＋ railRefundYen
+    var refundYen: Double {
+        if case .refundAndRemove(let price) = toolAction { return price + railRefundYen }
+        return railRefundYen
+    }
+}
+
+/// 取り消せない理由（その段とそれより古い段は捨てる）
+enum BuildUndoBlock: Error, Equatable {
+    case toolMissing
+    case toolMoved
+    case railsChanged
+}
+
+/// 取り消しの失敗。blocked は buildUndoCheck と同じ理由、stockerFull は一時的（段は捨てない）
+enum BuildUndoFailure: Equatable {
+    case blocked(BuildUndoBlock)
+    case stockerFull
+}
+
+extension Engine {
+    /// 購入の全額返金を受けられる期限（ゲーム時間。確定からちょうどこの時間までは全額返金）
+    static let buildRefundWindowGameHours = 12.0
+
+    private static func normalizedRotation(_ rotation: Int) -> Int {
+        ((rotation % 360) + 360) % 360
+    }
+
+    private static func sameRailShape(_ a: RailCell, _ b: RailCell) -> Bool {
+        a.direction == b.direction && a.kind == b.kind
+    }
+
+    /// 計画レールを敷く。新設セルの総額が所持金を超えるなら何も変えず false。
+    /// 既存セルは向き・種類だけを描き替える（無償）。途中で失敗したら何も変えず false
+    @discardableResult
+    static func applyRailPlan(state: inout GameState, rails: [RailCell]) -> Bool {
+        if rails.isEmpty { return true }
+        guard let layout = state.fab.layout else { return false }
+        let existing = layout.railIndex
+        let newCount = Set(rails.filter { existing[$0.point] == nil }.map { $0.point }).count
+        guard Double(newCount) * railCellCostYen <= state.cashYen else { return false }
+        var working = state
+        for planned in rails {
+            if let old = existing[planned.point] {
+                // 既存セルは向き・種類だけを描き替える（他の値はいまのセルのまま。描き替えは無償）
+                var cell = old
+                cell.direction = planned.direction
+                cell.kind = planned.kind
+                guard setRail(state: &working, cell: cell) else { return false }
+            } else {
+                guard setRail(state: &working, cell: planned) else { return false }
+            }
+        }
+        state = working
+        return true
+    }
+
+    /// 確定前後の state から記録を作る。toolId は置いた・動かした装置（レールだけなら nil）
+    static func makeBuildRecord(before: GameState, after: GameState, toolId: UUID?,
+                                kind: BuildRecord.Kind) -> BuildRecord {
+        var tool: BuildToolChange?
+        if let toolId, let placed = after.fab.placed.first(where: { $0.id == toolId }) {
+            if let old = before.fab.placed.first(where: { $0.id == toolId }) {
+                if old.origin != placed.origin
+                    || normalizedRotation(old.rotation) != normalizedRotation(placed.rotation) {
+                    tool = .moved(toolId: toolId, fromOrigin: old.origin, fromRotation: old.rotation,
+                                  origin: placed.origin, rotation: placed.rotation)
+                }
+            } else if before.fab.storedEquipment.contains(where: { $0.id == toolId }) {
+                tool = .fromStorage(toolId: toolId, origin: placed.origin, rotation: placed.rotation)
+            } else {
+                // buyAndPlace は課金額と同じ額を totalInvestedYen に足す。レールは数えないので、差が装置代の実績
+                tool = .purchased(toolId: toolId,
+                                  priceYen: after.subsidy.totalInvestedYen - before.subsidy.totalInvestedYen,
+                                  level: placed.level, origin: placed.origin, rotation: placed.rotation,
+                                  memoBefore: before.stats.noteTriggerMemo[notBottleneckMemoKey],
+                                  memoAfter: after.stats.noteTriggerMemo[notBottleneckMemoKey])
+            }
+        }
+        let beforeIndex = before.fab.layout?.railIndex ?? [:]
+        var newRails: [RailCell] = []
+        var rewrittenBefore: [RailCell] = []
+        var rewrittenAfter: [RailCell] = []
+        for cell in after.fab.layout?.rails ?? [] {
+            if let old = beforeIndex[cell.point] {
+                if !sameRailShape(old, cell) {
+                    rewrittenBefore.append(old)
+                    rewrittenAfter.append(cell)
+                }
+            } else {
+                newRails.append(cell)
+            }
+        }
+        return BuildRecord(kind: kind, tool: tool, newRails: newRails,
+                           rewrittenBefore: rewrittenBefore, rewrittenAfter: rewrittenAfter,
+                           railYen: Double(newRails.count) * railCellCostYen,
+                           gameHoursAtBuild: after.gameHoursElapsed,
+                           subsidyMark: after.subsidy.totalReceivedYen + after.subsidy.pendingGrantYen)
+    }
+
+    /// 取り消しの可否と中身（設計 §1.5 の表を上から）。state を変えない
+    static func buildUndoCheck(state: GameState, record: BuildRecord) -> Result<BuildUndoPlan, BuildUndoBlock> {
+        // 装置が記録の位置・回転にあるか
+        var current: ToolInstance?
+        if let change = record.tool {
+            guard let placed = state.fab.placed.first(where: { $0.id == change.toolId }) else {
+                return .failure(.toolMissing)
+            }
+            let at = change.placedAt
+            guard placed.origin == at.origin,
+                  normalizedRotation(placed.rotation) == normalizedRotation(at.rotation)
+            else { return .failure(.toolMoved) }
+            current = placed
+        }
+        // 新設セル（購入記録つき）・描き替えたセルが確定後のままか
+        let hasRails = !record.newRails.isEmpty || !record.rewrittenAfter.isEmpty
+        var layoutAfterUndo = state.fab.layout
+        if hasRails {
+            guard var layout = state.fab.layout else { return .failure(.railsChanged) }
+            let index = layout.railIndex
+            for cell in record.newRails {
+                guard let now = index[cell.point], sameRailShape(now, cell),
+                      layout.paidRailPoints.contains(cell.point)
+                else { return .failure(.railsChanged) }
+            }
+            for cell in record.rewrittenAfter {
+                guard let now = index[cell.point], sameRailShape(now, cell) else { return .failure(.railsChanged) }
+            }
+            // 移動を戻せるかを見るため、レールを戻した後のレイアウトも作る（undoBuild と同じ順）
+            for cell in record.newRails { layout.removeRail(at: cell.point) }
+            for old in record.rewrittenBefore {
+                guard var cell = layout.railIndex[old.point] else { return .failure(.railsChanged) }
+                cell.direction = old.direction
+                cell.kind = old.kind
+                guard layout.setRail(cell, among: state.fab.placed) else { return .failure(.railsChanged) }
+            }
+            layoutAfterUndo = layout
+        }
+        let railRefund = Double(record.newRails.count) * railCellCostYen
+        // 装置の扱い
+        let action: BuildUndoPlan.ToolAction
+        switch record.tool {
+        case nil:
+            action = .none
+        case .purchased(_, let price, let level, _, _, _, _)?:
+            // ちょうど期限までは全額返金（浮動小数の誤差で境界が割れないよう 1e-9 時間の余裕を持つ）
+            let expired = state.gameHoursElapsed - record.gameHoursAtBuild > buildRefundWindowGameHours + 1e-9
+            let upgraded = current.map { $0.level != level } ?? true
+            let granted = state.subsidy.totalReceivedYen + state.subsidy.pendingGrantYen > record.subsidyMark + 0.5
+            action = (expired || upgraded || granted) ? .toStorage : .refundAndRemove(priceYen: price)
+        case .fromStorage?:
+            action = .toStorage
+        case .moved(_, let fromOrigin, let fromRotation, _, _)?:
+            guard let tool = current, let layout = layoutAfterUndo else { return .failure(.toolMoved) }
+            let others = state.fab.placed.filter { $0.id != tool.id }
+            guard layout.placed(tool, origin: fromOrigin, rotation: fromRotation, among: others) != nil
+            else { return .failure(.toolMoved) }
+            action = .moveBack(origin: fromOrigin, rotation: fromRotation)
+        }
+        return .success(BuildUndoPlan(toolAction: action, railRefundYen: railRefund))
+    }
+
+    /// 取り消しを適用する。作業用のコピーで全部行い、途中で失敗したら state は変えない。
+    /// 順序：新設セルの撤去（全額返金）→ 描き替えたセルを確定前へ（無償）→ 装置の処理
+    @discardableResult
+    static func undoBuild(state: inout GameState, record: BuildRecord) -> BuildUndoFailure? {
+        let plan: BuildUndoPlan
+        switch buildUndoCheck(state: state, record: record) {
+        case .success(let value): plan = value
+        case .failure(let block): return .blocked(block)
+        }
+        var working = state
+        for cell in record.newRails {
+            // 照合済みなのでセルはある。失敗はレール上のロットをストッカーへ移せない時だけ
+            guard removeRail(state: &working, at: cell.point) else { return .stockerFull }
+        }
+        for old in record.rewrittenBefore {
+            guard var cell = working.fab.layout?.railIndex[old.point] else { return .blocked(.railsChanged) }
+            cell.direction = old.direction
+            cell.kind = old.kind
+            guard setRail(state: &working, cell: cell) else { return .blocked(.railsChanged) }
+        }
+        if let change = record.tool {
+            switch plan.toolAction {
+            case .none:
+                break
+            case .refundAndRemove(let price):
+                var memoBefore: Double?
+                var memoAfter: Double?
+                if case .purchased(_, _, _, _, _, let before, let after) = change {
+                    memoBefore = before
+                    memoAfter = after
+                }
+                guard refundPurchase(state: &working, toolId: change.toolId, priceYen: price,
+                                     memoBefore: memoBefore, memoAfter: memoAfter)
+                else { return .stockerFull }
+            case .toStorage:
+                guard detachEquipment(state: &working, instanceId: change.toolId) else { return .stockerFull }
+            case .moveBack(let origin, let rotation):
+                // 置けることは照合済みなので、失敗はポートのロットをストッカーへ移せない時だけ
+                guard movePlacedTool(state: &working, toolId: change.toolId, origin: origin, rotation: rotation)
+                else { return .stockerFull }
+            }
+        }
+        state = working
+        return nil
+    }
+
+    /// M1 の中核：設置中の装置を取り除き、priceYen を所持金へ戻し、totalInvestedYen から同額を引く
+    /// （引かないと 購入→取消→購入 の繰り返しで補助金の原資が水増しされる）。
+    /// 現場ノート用の記録は、今の値が memoAfter と同じ時だけ memoBefore に戻す（後から別の購入が書いた値は残す）。
+    /// stats.railCellsBuilt 等の累計は戻さない。ポートのロットはストッカーへ手運びし、収まらなければ何も変えず false
+    @discardableResult
+    static func refundPurchase(state: inout GameState, toolId: UUID, priceYen: Double,
+                               memoBefore: Double? = nil, memoAfter: Double? = nil) -> Bool {
+        guard state.fab.placed.contains(where: { $0.id == toolId }) else { return false }
+        var working = state
+        guard evacuatePortLots(state: &working, toolId: toolId) else { return false }
+        working.fab.placed.removeAll { $0.id == toolId }
+        working.cashYen += priceYen
+        working.subsidy.totalInvestedYen = max(0, working.subsidy.totalInvestedYen - priceYen)
+        if memoBefore != memoAfter, working.stats.noteTriggerMemo[notBottleneckMemoKey] == memoAfter {
+            working.stats.noteTriggerMemo[notBottleneckMemoKey] = memoBefore
+        }
+        state = working
+        return true
+    }
+
+    /// スタックを末尾から照合し、最初に blocked になった段とそれより古い段を捨てたもの。
+    /// 末尾から順に作業用のコピーで取り消しながら見る（新しい段が古い段のセルを描き替えていても、
+    /// 新しい段を戻した後の state で古い段を照合するので、戻せる段を捨てない）。
+    /// コピー上でストッカーが満杯になったら、それより古い段は確かめられないので残す（次の照合で見直す）
+    static func prunedBuildStack(state: GameState, stack: [BuildRecord]) -> [BuildRecord] {
+        var working = state
+        var index = stack.count - 1
+        while index >= 0 {
+            switch undoBuild(state: &working, record: stack[index]) {
+            case nil:
+                index -= 1
+            case .blocked?:
+                return Array(stack[(index + 1)...])
+            case .stockerFull?:
+                return stack
+            }
+        }
+        return stack
+    }
+}

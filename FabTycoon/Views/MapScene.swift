@@ -61,6 +61,16 @@ struct FloorGridGeometry {
         let y = (location.y - offset.height) / cellSize
         return GridPoint(x: Int(x.rounded(.down)), y: Int(y.rounded(.down)))
     }
+
+    /// セル単位の座標（セルの左上が整数）→ 画面座標（つなぐドラッグのつまみ・ゴム紐用、trackDRAG S1）
+    func point(unit: CGPoint) -> CGPoint {
+        CGPoint(x: unit.x * cellSize + offset.width, y: unit.y * cellSize + offset.height)
+    }
+
+    /// 画面座標 → セル単位の座標
+    func unit(_ location: CGPoint) -> CGPoint {
+        CGPoint(x: (location.x - offset.width) / cellSize, y: (location.y - offset.height) / cellSize)
+    }
 }
 
 /// レール上ロットの表示補間用。sim の currentGameMin が最後に変化した時刻を覚える
@@ -363,6 +373,36 @@ struct FloorEditOverlay {
     var ghostStepRank: Int?
     /// ゴーストが計画レール込みでもつながらない（プラグを出す。line-build U4・§4.5）
     var ghostUnconnected = false
+    // つなぐドラッグ（trackDRAG S1、design/connect-drag-plan-2026-12-07.md §2.1・§2.3）
+    /// 計画レール（判定の色で描く。確定できない計画も最初の候補があれば赤で描く）
+    var connectCells: [GridPoint] = []
+    var connectTone: ConnectTone = .ok
+    /// 間引き中で、指の下の終点とは別の（直前の）計画を薄く描いている
+    var connectStale = false
+    /// 終点の強調（装置ならフットプリント、レールならそのセル）と、その色（nil は判定前の強調色）
+    var connectEndRect: (origin: GridPoint, width: Int, depth: Int)?
+    var connectEndTone: ConnectTone?
+    /// 終点の脇の札（判定のアイコンと総額）
+    var connectTag: ConnectTag?
+    /// つまみ（セル単位の座標。セルの左上が整数）
+    var connectKnob: CGPoint?
+    /// 未接続の装置のつまみ（シボ条件(2)。選択なしで常時出す。選択中の装置は connectKnob 側で出すので含めない）
+    var unconnectedKnobs: [CGPoint] = []
+    /// ゴム紐：つまみから指まで（セル単位）。終点が決まっている間は nil
+    var connectRubberFrom: CGPoint?
+    var connectRubberTo: CGPoint?
+}
+
+/// つなぐ計画の判定の色（trackDRAG S1 §2.3）：ok は今の計画レールの青、note は黄、blocked は赤
+enum ConnectTone {
+    case ok, note, blocked
+}
+
+/// つなぐドラッグの終点の脇に出す札（アイコン・短い文字のどちらか、または両方）
+struct ConnectTag {
+    var tone: ConnectTone
+    var systemImage: String?
+    var text: String?
 }
 
 /// フロア外の飾りに使う値（施設帯のライブ表示・売地看板の値段・出荷口と投入口の表示）。state の更新ごとに作る
@@ -515,10 +555,61 @@ struct MapScene: View {
     @State private var railStroke: [GridPoint] = []
     /// 2本指操作が入ったら、そのタッチのなぞりは捨てる
     @State private var strokeCancelled = false
-    /// 「元に戻す」用：直前の敷設ストロークで新規に敷いたセル（1段のみ）
-    @State private var lastStrokeNewCells: [GridPoint] = []
+    /// 手動レールの下書き（trackDRAG S2 §3.1）：なぞったストロークの列。課金は確定ボタンの時だけ。
+    /// セル単位では持たず、毎回 LinePlanner.draftRailCells で今のレイアウトから作り直す
+    @State private var railDraft: [RailDraftStroke] = []
+    /// draftRailCells の結果を 1 件だけ持つ（キーは下書き・なぞり中のストローク・layoutRevision）
+    @State private var railDraftCache = RailDraftCache()
     // 区画
     @State private var pendingParcel: ParcelCoord?
+    // つなぐドラッグ（trackDRAG S1 §2.1）。ドラッグ中は connectHover、離した後の下書きは connectDraft
+    @State private var connectHover: ConnectHover?
+    @State private var connectDraft: ConnectDraft?
+
+    /// つなぐドラッグ中の状態：指の下で決まった終点と、その計画（間引き中は直前の計画を薄く）
+    private struct ConnectHover {
+        var to: LinePlanner.ConnectEnd?
+        var plan: LinePlanner.ConnectPlan?
+        var stale = false
+        /// 指の位置（画面座標。ゴム紐に使う）
+        var finger: CGPoint
+    }
+
+    /// 離した後の下書き（課金はまだ。確定ボタンで初めて課金する）
+    private struct ConnectDraft {
+        var plan: LinePlanner.ConnectPlan
+        /// 仮 state のライン WPH の From→To（離した時に 1 回だけ計算。確定できる判定の時だけ）
+        var preview: RailPlanPreview?
+        /// 下書きを作った時のレイアウトの版（確定の直前に変わっていたら計画を作り直す）
+        var layoutRevision: Int
+    }
+
+    /// 手動レールの下書きの 1 ストローク（trackDRAG S2）。erased は消しゴムが上を通って下書きから外したセル
+    private struct RailDraftStroke: Equatable {
+        var points: [GridPoint]
+        var erased: Set<GridPoint> = []
+    }
+
+    /// 下書きの敷くセル（LinePlanner.draftRailCells の結果）
+    private typealias RailDraftResult = (cells: [RailCell], blocked: [GridPoint], newCount: Int)
+
+    /// draftRailCells の結果のキャッシュ（参照型にして、body の評価中に書いても再描画を起こさない）
+    private final class RailDraftCache {
+        struct Key: Equatable {
+            var strokes: [RailDraftStroke]
+            var pending: [GridPoint]
+            var layoutRevision: Int
+        }
+        var key: Key?
+        var value: RailDraftResult = ([], [], 0)
+    }
+
+    /// つまみの直径と当たり判定の半径（pt、§2.1）
+    static let connectKnobDiameter: CGFloat = 24
+    static let connectKnobHitRadius: CGFloat = 22
+    /// 間引き（§2.4）：直前の計算がこれを超えていたら、同じ終点に connectSettleSeconds 留まってから計算する
+    static let connectThrottleSeconds: Double = 0.05
+    static let connectSettleSeconds: Double = 0.1
 
     static let zoomRange: ClosedRange<CGFloat> = 0.3...2.0
     /// ダブルタップで循環するズーム段階（§2.1）
@@ -543,7 +634,8 @@ struct MapScene: View {
     /// いまの操作状態（GameStore.mapMode へ書き出す。ContentView がクイックチップを隠す判定に使う）
     private var currentMapMode: MapMode {
         if store.railMode { return .rail }
-        return ghostActive ? .placing : .normal
+        if ghostActive { return .placing }
+        return connectDraft != nil ? .connecting : .normal
     }
 
     /// レールモードの道具（パンは2本指に寄せたので「移動」は無い）
@@ -561,6 +653,8 @@ struct MapScene: View {
         case ghost(grab: GridPoint)
         /// 長押しで持ち上げた装置を動かす
         case lift(grab: GridPoint)
+        /// つまみ（または下書きの終点の印）から始めた、つなぐドラッグ（trackDRAG S1 §2.1）
+        case connect(from: LinePlanner.ConnectEnd)
     }
 
     private struct TouchTrack: Equatable {
@@ -695,6 +789,12 @@ struct MapScene: View {
         static let cannotBuy = "購入できない"
         static let cancel = "キャンセル"
         static let forSale = "売地"
+        // つなぐドラッグ（trackDRAG S1 §2.3）。新しい語は「経路なし」だけ。ほかは既存の語
+        static let noRoute = "経路なし"
+        static let unconnected = "未接続"
+        static let noDestination = "行き先なし"
+        static let cannotLay = "敷けない"
+        static let done = "完了"
     }
 
     /// レールモードの初回案内を出す秒数
@@ -719,7 +819,8 @@ struct MapScene: View {
                                          activeCard: store.activeCard,
                                          isMission: isMission,
                                          isRailMode: store.railMode,
-                                         isBuilding: store.railMode || ghostActive,
+                                         isBuilding: store.railMode || ghostActive || connectDraft != nil
+                                            || connectHover != nil,
                                          showNumbers: showNumbers,
                                          bottleneckChangedAt: bottleneckChangedAt)
         // R2 の点滅・脈動（未接続プラグ・ストッカー満杯・ビネット・配置フラッシュ）も止めない
@@ -764,8 +865,8 @@ struct MapScene: View {
                                     onEnded: { twoFingerPanEnded() })
             )
             .overlay(alignment: .top) {
-                // 配置バー・レールバーはドックの位置（画面下端、高さ 64pt）に出す（ui-redesign §3.10）
-                if store.railMode || ghostActive {
+                // 配置バー・レールバー・つなぐの下書きのバーはドックの位置（画面下端、高さ 64pt）に出す（ui-redesign §3.10）
+                if store.railMode || ghostActive || connectDraft != nil {
                     bottomBarLayer(layout: layout, canvasFrame: geo.frame(in: .global), size: geo.size)
                 }
             }
@@ -881,11 +982,17 @@ struct MapScene: View {
                 case .lift(let grab):
                     let cell = geometry.cell(at: value.location)
                     updateGhost(to: GridPoint(x: cell.x - grab.x, y: cell.y - grab.y), layout: layout)
+                case .connect(let from):
+                    connectHover?.finger = value.location
+                    updateConnectTarget(from: from, cell: geometry.cell(at: value.location), layout: layout)
                 }
             }
             .onEnded { _ in
                 if touch?.mode == .stroke, !strokeCancelled, !railStroke.isEmpty {
                     commitStroke(layout: layout)
+                }
+                if case .connect(let from)? = touch?.mode {
+                    finishConnectDrag(from: from)
                 }
                 railStroke = []
                 strokeCancelled = false
@@ -900,6 +1007,7 @@ struct MapScene: View {
         // 前のタッチが取り消しで終わっていた場合の後始末
         panAtDragStart = nil
         railStroke = []
+        connectHover = nil
         let cell = geometry.cell(at: location)
         var mode = TouchMode.undecided
         if store.railMode {
@@ -913,9 +1021,16 @@ struct MapScene: View {
             if (-1...size.width).contains(dx) && (-1...size.depth).contains(dy) {
                 mode = .ghost(grab: GridPoint(x: min(max(dx, 0), size.width - 1), y: min(max(dy, 0), size.depth - 1)))
             }
+        } else if let from = connectGrab(at: location, geometry: geometry, layout: layout) {
+            // つまみ（下書き中は終点の印）から始めたタッチだけを、つなぐドラッグにする（§2.1。長押しの持ち上げは予約しない）。
+            // 下書きの終点を引き直す時は、離すまで今の下書きを残して見せる
+            mode = .connect(from: from)
+            suppressNextTap = true
+            connectHover = ConnectHover(to: connectDraft?.plan.to, plan: connectDraft?.plan, stale: false,
+                                        finger: location)
         }
         touch = TouchTrack(id: touchSeq, start: location, mode: mode)
-        if mode == .undecided && !ghostActive {
+        if mode == .undecided && !ghostActive && connectDraft == nil {
             let id = touchSeq
             DispatchQueue.main.asyncAfter(deadline: .now() + Self.liftDuration) {
                 liftIfStill(touchId: id, at: location)
@@ -926,7 +1041,7 @@ struct MapScene: View {
     /// 長押し成立：同じタッチがまだ動いていなければ、指の下の装置を持ち上げてゴーストにする（§2.4）
     private func liftIfStill(touchId: Int, at location: CGPoint) {
         guard let current = touch, current.id == touchId, current.mode == .undecided,
-              !store.railMode, !ghostActive, let layout = store.state.fab.layout else { return }
+              !store.railMode, !ghostActive, connectDraft == nil, let layout = store.state.fab.layout else { return }
         let cell = FloorGridGeometry(zoom: zoom, pan: panOffset).cell(at: location)
         // 長押しは装置の上でだけ。空き床は何もしない（誤爆防止）
         guard let tool = store.state.fab.placed.first(where: { layout.cells(of: $0).contains(cell) }) else { return }
@@ -940,6 +1055,7 @@ struct MapScene: View {
     private func beginLift(toolId: UUID) -> Bool {
         guard !store.railMode, !ghostActive,
               let tool = store.state.fab.placed.first(where: { $0.id == toolId }) else { return false }
+        cancelConnect()
         movingToolId = tool.id
         // 現在位置・回転からゴーストを出す（指を離さずドラッグでそのまま動かせる）
         ghostRotation = tool.rotation
@@ -1007,6 +1123,8 @@ struct MapScene: View {
             return
         }
         message = nil
+        // つなぐの下書き中：マップのタップでは何もしない（キャンセル・確定はバー、終点の引き直しは印のドラッグ）
+        if connectDraft != nil { return }
         if store.railMode {
             railTap(cell, layout: layout)
             return
@@ -1092,23 +1210,23 @@ struct MapScene: View {
         }
     }
 
-    /// レールモードの1セルタップ（敷設は空きセルのみ。既存レールの向きは変えない）
+    /// レールモードの1セルタップ（敷設は空きセルのみ。既存レールの向きは変えない）。
+    /// 敷くタップは 1 セルのストロークとして下書きに足す（課金は確定の時。trackDRAG S2 §3.1）
     private func railTap(_ cell: GridPoint, layout: FloorLayout) {
         switch railTool {
         case .erase:
+            // 消しゴムは今のまま即時に撤去・全額返金（取消の対象外）。下書きのセルなら下書きから外す
+            eraseFromDraft([cell])
             if layout.railIndex[cell] != nil && !store.removeRail(at: cell) {
                 message = Copy.stockerFull
             }
         case .draw:
-            // 既存レールは何もしない（誤タップで無言・無償・取り消し不能の向き変更が起きていたため）。空きなら東向きで敷く
-            if layout.railIndex[cell] != nil {
+            // 既存レールと下書きのセルは何もしない（誤タップで無言の向き変更が起きていたため）。空きなら東向きで下書きへ
+            if layout.railIndex[cell] != nil
+                || railDraftResult(layout: layout, includePending: false).cells.contains(where: { $0.point == cell }) {
                 return
             } else if layout.railPlacementError(at: cell, among: store.state.fab.placed) == nil {
-                if store.setRail(cell: RailCell(point: cell, direction: .east, kind: .straight)) {
-                    lastStrokeNewCells = [cell]
-                } else {
-                    message = Copy.noCash
-                }
+                railDraft.append(RailDraftStroke(points: [cell]))
             }
         }
     }
@@ -1130,24 +1248,55 @@ struct MapScene: View {
         LinePlanner.plannedRailCells(stroke: stroke, layout: layout)
     }
 
-    /// なぞり中のプレビュー：敷けるセル・敷けないセル・新規セル数
-    private func railPreview(layout: FloorLayout) -> (cells: [RailCell], blocked: [GridPoint], newCount: Int) {
-        let placed = store.state.fab.placed
-        let existing = layout.railIndex
-        var cells: [RailCell] = []
-        var blocked: [GridPoint] = []
-        var newCount = 0
-        for cell in Self.plannedRailCells(stroke: railStroke, layout: layout) {
-            if layout.railPlacementError(at: cell.point, among: placed) != nil {
-                blocked.append(cell.point)
-                continue
-            }
-            cells.append(cell)
-            if existing[cell.point] == nil {
-                newCount += 1
+    /// 下書きの敷くセル・敷けないセル・新設セル数（trackDRAG S2 §3.1）。includePending なら、
+    /// なぞり中の敷くストロークも下書きの最後に足した形で返す（なぞり中のプレビュー用）
+    private func railDraftResult(layout: FloorLayout, includePending: Bool) -> RailDraftResult {
+        let pending = includePending && railTool == .draw && railStroke.count >= 2 ? railStroke : []
+        let key = RailDraftCache.Key(strokes: railDraft, pending: pending, layoutRevision: store.layoutRevision)
+        if railDraftCache.key == key { return railDraftCache.value }
+        var strokes = railDraft.map { $0.points }
+        var erased = railDraft.map { $0.erased }
+        if !pending.isEmpty {
+            strokes.append(pending)
+            erased.append([])
+        }
+        let value = LinePlanner.draftRailCells(strokes: strokes, layout: layout, tools: store.state.fab.placed,
+                                               erased: erased)
+        railDraftCache.key = key
+        railDraftCache.value = value
+        return value
+    }
+
+    /// 下書きの総額（新設セル × 200 万円）
+    private func railDraftTotalYen(_ result: RailDraftResult) -> Double {
+        Double(result.newCount) * Engine.railCellCostYen
+    }
+
+    /// 消しゴムが通ったセルを下書きから外す（お金は動かない）。全部のセルを外したストロークは捨てる
+    private func eraseFromDraft(_ points: [GridPoint]) {
+        guard !railDraft.isEmpty, !points.isEmpty else { return }
+        let erasedPoints = Set(points)
+        var changed = false
+        for index in railDraft.indices {
+            let hit = erasedPoints.intersection(railDraft[index].points)
+            if !hit.isSubset(of: railDraft[index].erased) {
+                railDraft[index].erased.formUnion(hit)
+                changed = true
             }
         }
-        return (cells, blocked, newCount)
+        if changed {
+            railDraft.removeAll { Set($0.points).isSubset(of: $0.erased) }
+        }
+    }
+
+    /// 消しゴムのなぞりの上にある下書きのセル（なぞり中の表示用）
+    private func draftEraseTargets(layout: FloorLayout) -> [GridPoint] {
+        guard !railDraft.isEmpty, !railStroke.isEmpty else { return [] }
+        let stroke = Set(railStroke)
+        let existing = layout.railIndex
+        return railDraftResult(layout: layout, includePending: false).cells
+            .map { $0.point }
+            .filter { stroke.contains($0) && existing[$0] == nil }
     }
 
     /// なぞりの中で撤去対象になる既存レールのセル（重複なし）
@@ -1166,7 +1315,9 @@ struct MapScene: View {
         defer { railStroke = [] }
         guard !railStroke.isEmpty else { return }
         if railTool == .erase {
-            // 消しゴムのストロークは「元に戻す」の対象にしない
+            // 消しゴムは今のまま即時に撤去・全額返金で、取消（↶）の対象にしない（trackDRAG S2 §3.1・§3.3）。
+            // 下書きのセルの上を通ったら、そのセルを下書きから外す（お金は動かない）
+            eraseFromDraft(railStroke)
             var failed = 0
             for point in eraseTargets(layout: layout) {
                 if !store.removeRail(at: point) {
@@ -1178,44 +1329,55 @@ struct MapScene: View {
             }
             return
         }
-        let existing = layout.railIndex
-        let preview = railPreview(layout: layout)
-        var failed = 0
-        var added: [GridPoint] = []
-        for cell in preview.cells {
-            if store.setRail(cell: cell) {
-                if existing[cell.point] == nil {
-                    added.append(cell.point)
-                }
-            } else {
-                failed += 1
-            }
-        }
-        lastStrokeNewCells = added
-        if failed > 0 {
-            message = "\(Copy.noCash) ×\(failed)"
-        } else if !preview.blocked.isEmpty {
-            message = "敷けない ×\(preview.blocked.count)"
+        // 敷くストロークは下書きに足すだけ（課金は確定ボタンの時。1 セルだけのなぞりは今までどおり何もしない）
+        guard railStroke.count >= 2 else { return }
+        railDraft.append(RailDraftStroke(points: railStroke))
+        message = nil
+    }
+
+    /// 下書きを確定する（trackDRAG S2 §3.2）。総額が所持金を超えれば 1 セルも敷かない（一部だけ敷く挙動は廃止）
+    private func confirmRailDraft(layout: FloorLayout) {
+        let draft = railDraftResult(layout: layout, includePending: false)
+        guard !draft.cells.isEmpty else { return }
+        switch store.commitRailPlan(rails: draft.cells, kind: .manualRails) {
+        case .railsOnly, .built:
+            railDraft = []
+            message = nil
+        case .insufficientCash:
+            message = Copy.noCash
+        case .failed:
+            message = Copy.cannotLay
         }
     }
 
-    /// 直前の敷設ストロークで新規に敷いたセルを撤去する（全額返金。1段のみ）
-    private func undoLastStroke() {
-        let rails = store.state.fab.layout?.railIndex ?? [:]
-        var failed = 0
-        for point in lastStrokeNewCells where rails[point] != nil {
-            if !store.removeRail(at: point) {
-                failed += 1
-            }
+    /// レールバーの ↶（trackDRAG S2 §3.3）：下書きにストロークがあれば最後のストロークを外す（お金は動かない）。
+    /// 下書きが空なら確定済みのスタックの末尾を戻す（つなぐ・配置・手動レールのどれでも。常設の丸ボタンと同じ）
+    private func undoRailStep() {
+        if !railDraft.isEmpty {
+            railDraft.removeLast()
+            message = nil
+            return
         }
-        lastStrokeNewCells = []
-        message = failed > 0 ? "×\(failed) \(Copy.stockerFull)" : nil
+        let refundYen = store.topBuildUndoPlan?.refundYen ?? 0
+        switch store.undoTopBuild() {
+        case nil:
+            message = nil
+            if refundYen > 0 {
+                store.enqueue(.info("+" + MoneyFormat.yen(refundYen), isError: false))
+            }
+        case .stockerFull?:
+            message = Copy.stockerFull
+        case .blocked?:
+            // 戻せない段は GameStore が捨てる。理由は出さない（段数が減るだけ。§5-6）
+            break
+        }
     }
 
     private func railModeChanged(_ isOn: Bool) {
         railStroke = []
         strokeCancelled = false
-        lastStrokeNewCells = []
+        // 下書きはレールモードに入る時も抜ける時も捨てる（課金していないので何も失わない。§3.2）
+        railDraft = []
         railTool = .draw
         message = nil
         // 初めてレールモードに入った時だけ、バーの上に操作の案内を 4 秒出す（ui-redesign §3.10）
@@ -1230,6 +1392,10 @@ struct MapScene: View {
         }
         if isOn && ghostActive {
             cancelGhost()
+        }
+        // つなぐの下書きはレールモードに入ったら捨てる（課金していないので何も失わない）
+        if isOn {
+            cancelConnect()
         }
     }
 
@@ -1384,6 +1550,7 @@ struct MapScene: View {
         ghostOrigin = nil
         ghostRotation = 0
         message = nil
+        cancelConnect()
         if store.railMode {
             store.railMode = false
         }
@@ -1428,6 +1595,9 @@ struct MapScene: View {
                 placement = nil
                 selectedToolId = toolId
             }
+        case .railsOnly:
+            // 装置の確定（buildAndConnect）では来ない。レールだけの確定（trackDRAG S0 の commitRailPlan）の結果
+            finishGhost()
         case .insufficientCash:
             message = Copy.noCash
         case .failed:
@@ -1486,17 +1656,295 @@ struct MapScene: View {
             }
         }
         if store.railMode {
-            switch railTool {
-            case .erase:
-                overlay.eraseCells = eraseTargets(layout: layout)
-            case .draw:
-                let preview = railPreview(layout: layout)
-                overlay.strokeCells = preview.cells.map { $0.point }
-                overlay.blockedCells = preview.blocked
+            // 下書き（trackDRAG S2）は道具によらず計画レールの描き方で出す。敷くなぞり中はそのストロークも足す
+            let draft = railDraftResult(layout: layout, includePending: true)
+            overlay.strokeCells = draft.cells.map { $0.point }
+            overlay.blockedCells = draft.blocked
+            if railTool == .erase {
+                overlay.eraseCells = eraseTargets(layout: layout) + draftEraseTargets(layout: layout)
             }
             overlay.portCells = portCandidates(layout: layout, data: data)
         }
+        if !store.railMode && !ghostActive {
+            applyConnectOverlay(&overlay, layout: layout)
+        }
         return overlay
+    }
+
+    // MARK: つなぐドラッグ（trackDRAG S1、design/connect-drag-plan-2026-12-07.md §2）
+
+    /// 装置のつまみの位置（セル単位）：フットプリントの東辺の中央から半セル外。そのセルが未購入なら南・西・北の順
+    private func connectKnobUnit(tool: ToolInstance, layout: FloorLayout) -> CGPoint? {
+        let size = FloorLayout.footprintSize(modelId: tool.modelId, rotation: tool.rotation)
+        let x0 = CGFloat(tool.origin.x)
+        let y0 = CGFloat(tool.origin.y)
+        let w = CGFloat(size.width)
+        let d = CGFloat(size.depth)
+        let candidates = [
+            CGPoint(x: x0 + w + 0.5, y: y0 + d / 2),
+            CGPoint(x: x0 + w / 2, y: y0 + d + 0.5),
+            CGPoint(x: x0 - 0.5, y: y0 + d / 2),
+            CGPoint(x: x0 + w / 2, y: y0 - 0.5),
+        ]
+        return candidates.first { unit in
+            layout.isPurchased(cell: GridPoint(x: Int(unit.x.rounded(.down)), y: Int(unit.y.rounded(.down))))
+        }
+    }
+
+    /// 始点の印の位置（セル単位）：装置はつまみ、レールはセルの中心
+    private func connectStartUnit(_ end: LinePlanner.ConnectEnd, layout: FloorLayout) -> CGPoint? {
+        switch end {
+        case .tool(let id):
+            guard let tool = store.state.fab.placed.first(where: { $0.id == id }) else { return nil }
+            return connectKnobUnit(tool: tool, layout: layout)
+        case .rail(let point):
+            return CGPoint(x: CGFloat(point.x) + 0.5, y: CGFloat(point.y) + 0.5)
+        }
+    }
+
+    /// つまみ（§2.1）：通常モードで、選択中の装置（ToolCard が出ている）か、開いているレールカードのセルにだけ出す
+    private func connectKnob(layout: FloorLayout) -> (end: LinePlanner.ConnectEnd, unit: CGPoint)? {
+        guard !store.railMode, !ghostActive, connectDraft == nil else { return nil }
+        if let id = selectedToolId {
+            guard let tool = store.state.fab.placed.first(where: { $0.id == id }),
+                  let unit = connectKnobUnit(tool: tool, layout: layout) else { return nil }
+            return (.tool(id), unit)
+        }
+        if case .rail(let cell)? = store.activeCard,
+           let start = LinePlanner.resolveConnectEnd(at: cell, role: .start, from: nil, layout: layout,
+                                                     tools: store.state.fab.placed),
+           let unit = connectStartUnit(start, layout: layout) {
+            return (start, unit)
+        }
+        return nil
+    }
+
+    /// 未接続の装置のつまみ（シボ条件(2)）：layoutProblems の入口・出口の未接続から対象を導く（FloorDrawData のグレーのランプ・
+    /// 切断プラグと同じ集合）。選択中の装置は connectKnob で出すので除く。並びは placed の順
+    private func unconnectedToolKnobs(layout: FloorLayout) -> [(end: LinePlanner.ConnectEnd, unit: CGPoint)] {
+        guard !store.railMode, !ghostActive, connectDraft == nil else { return [] }
+        var unconnected = Set<UUID>()
+        for problem in store.layoutProblems {
+            switch problem {
+            case .unconnectedInput(let toolId, _), .unconnectedOutput(let toolId, _):
+                unconnected.insert(toolId)
+            case .lineBreak:
+                break
+            }
+        }
+        guard !unconnected.isEmpty else { return [] }
+        var knobs: [(end: LinePlanner.ConnectEnd, unit: CGPoint)] = []
+        for tool in store.state.fab.placed where unconnected.contains(tool.id) && tool.id != selectedToolId {
+            if let unit = connectKnobUnit(tool: tool, layout: layout) {
+                knobs.append((.tool(tool.id), unit))
+            }
+        }
+        return knobs
+    }
+
+    /// 終点の強調の矩形（装置はフットプリント、レールはそのセル）
+    private func connectEndRect(_ end: LinePlanner.ConnectEnd, layout: FloorLayout)
+        -> (origin: GridPoint, width: Int, depth: Int)? {
+        switch end {
+        case .tool(let id):
+            guard let tool = store.state.fab.placed.first(where: { $0.id == id }) else { return nil }
+            let size = FloorLayout.footprintSize(modelId: tool.modelId, rotation: tool.rotation)
+            return (tool.origin, size.width, size.depth)
+        case .rail(let point):
+            return (point, 1, 1)
+        }
+    }
+
+    /// タッチの始点がつまみ（下書き中は終点の印）の当たり判定に入っていれば、つなぐドラッグの始点
+    private func connectGrab(at location: CGPoint, geometry: FloorGridGeometry,
+                             layout: FloorLayout) -> LinePlanner.ConnectEnd? {
+        if let draft = connectDraft {
+            guard let end = connectEndRect(draft.plan.to, layout: layout) else { return nil }
+            let rect = geometry.rect(origin: end.origin, width: end.width, depth: end.depth)
+            return Self.expandedHitRect(rect).contains(location) ? draft.plan.from : nil
+        }
+        if let knob = connectKnob(layout: layout) {
+            let center = geometry.point(unit: knob.unit)
+            if hypot(location.x - center.x, location.y - center.y) <= Self.connectKnobHitRadius {
+                return knob.end
+            }
+        }
+        // 未接続の装置のつまみ（シボ条件(2)）：同じ当たり判定。掴んでも選択は変えない
+        for knob in unconnectedToolKnobs(layout: layout) {
+            let center = geometry.point(unit: knob.unit)
+            if hypot(location.x - center.x, location.y - center.y) <= Self.connectKnobHitRadius {
+                return knob.end
+            }
+        }
+        return nil
+    }
+
+    /// ドラッグ中：指のセルから終点を決め、終点が前回と変わった時だけ計画する（§2.4）。
+    /// 直前の計算が 50ms を超えていたら、同じ終点に 100ms 留まってから計算する（待つ間は直前の計画を薄く描く）
+    private func updateConnectTarget(from: LinePlanner.ConnectEnd, cell: GridPoint, layout: FloorLayout) {
+        let end = LinePlanner.resolveConnectEnd(at: cell, role: .end, from: from, layout: layout,
+                                                tools: store.state.fab.placed)
+        guard var hover = connectHover, hover.to != end else { return }
+        hover.to = end
+        guard let end, end != from else {
+            hover.plan = nil
+            hover.stale = false
+            connectHover = hover
+            return
+        }
+        if store.hasConnectionPlan(from: from, to: end) || store.lastConnectPlanSeconds <= Self.connectThrottleSeconds {
+            hover.plan = store.connectionPlan(from: from, to: end)
+            hover.stale = false
+        } else {
+            hover.stale = hover.plan != nil
+            let touchId = touch?.id
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.connectSettleSeconds) {
+                guard let current = touch, current.id == touchId, current.mode == .connect(from: from),
+                      var latest = connectHover, latest.to == end else { return }
+                latest.plan = store.connectionPlan(from: from, to: end)
+                latest.stale = false
+                connectHover = latest
+            }
+        }
+        connectHover = hover
+    }
+
+    /// 離した時（§2.1）：終点なし・始点と同じなら何もしない（下書きがあればそのまま）。終点があれば下書きにする
+    private func finishConnectDrag(from: LinePlanner.ConnectEnd) {
+        let hover = connectHover
+        connectHover = nil
+        guard let to = hover?.to, to != from else { return }
+        connectDraft = makeConnectDraft(store.connectionPlan(from: from, to: to))
+        message = nil
+    }
+
+    private func makeConnectDraft(_ plan: LinePlanner.ConnectPlan) -> ConnectDraft {
+        // ライン WPH の From→To は確定できる判定の時だけ、離した時に 1 回だけ計算する（§2.4）
+        let preview = plan.canCommit ? store.railPlanPreview(rails: plan.rails) : nil
+        return ConnectDraft(plan: plan, preview: preview, layoutRevision: store.layoutRevision)
+    }
+
+    /// 下書きの確定（§2.1）：確定の直前に今の state で判定し直し、赤に変わっていたら確定せず下書きを作り直す。
+    /// 通れば store.commitRailPlan(kind: .connect)。成功したら通常モードへ（選択はそのまま）
+    private func confirmConnection() {
+        guard let draft = connectDraft else { return }
+        let plan = draft.plan
+        if plan.verdict == .notNeeded {
+            cancelConnect()
+            return
+        }
+        if store.layoutRevision != draft.layoutRevision {
+            // 下書きの後にレイアウトが変わった：計画が変わるなら作り直して見せる（確定はしない）
+            let fresh = store.connectionPlan(from: plan.from, to: plan.to)
+            if fresh != plan {
+                connectDraft = makeConnectDraft(fresh)
+                return
+            }
+        }
+        if case .blocked = store.evaluateConnection(rails: plan.rails, from: plan.from, to: plan.to) {
+            connectDraft = makeConnectDraft(store.connectionPlan(from: plan.from, to: plan.to))
+            return
+        }
+        switch store.commitRailPlan(rails: plan.rails, kind: .connect) {
+        case .railsOnly, .built:
+            connectDraft = nil
+            message = nil
+        case .insufficientCash:
+            message = Copy.noCash
+        case .failed:
+            message = Copy.cannotLay
+        }
+    }
+
+    /// 下書き・ドラッグを捨てる（課金は一度もしていない）
+    private func cancelConnect() {
+        connectDraft = nil
+        connectHover = nil
+        if case .connect? = touch?.mode { touch?.mode = .pan }
+    }
+
+    /// 判定の色（§2.3）
+    static func connectTone(_ verdict: LinePlanner.ConnectVerdict) -> ConnectTone {
+        switch verdict {
+        case .notNeeded, .flows: return .ok
+        case .flowsWithNote: return .note
+        case .blocked: return .blocked
+        }
+    }
+
+    static func connectColor(_ tone: ConnectTone) -> Color {
+        switch tone {
+        case .ok: return .blue
+        case .note: return .yellow
+        case .blocked: return .red
+        }
+    }
+
+    /// 工程順バッジと同じ丸数字（1〜20。それ以外は数字のまま）
+    static func circledRank(_ rank: Int) -> String {
+        guard (1...20).contains(rank), let scalar = Unicode.Scalar(UInt32(0x2460 + rank - 1)) else { return "\(rank)" }
+        return String(Character(scalar))
+    }
+
+    /// 終点の脇の札（§2.3 の表）。文字は「経路なし」以外は既存の語、ほかはアイコンと数字
+    private func connectTag(_ plan: LinePlanner.ConnectPlan) -> ConnectTag? {
+        switch plan.verdict {
+        case .notNeeded:
+            return ConnectTag(tone: .ok, systemImage: "checkmark", text: nil)
+        case .flows:
+            return ConnectTag(tone: .ok, systemImage: nil,
+                              text: MoneyFormat.yen(Double(plan.newCellCount) * Engine.railCellCostYen))
+        case .flowsWithNote(.outOfOrder(let fromRank, let toRank)):
+            return ConnectTag(tone: .note, systemImage: nil,
+                              text: "\(Self.circledRank(fromRank))→\(Self.circledRank(toRank))")
+        case .flowsWithNote(.viaStocker):
+            return ConnectTag(tone: .note, systemImage: "archivebox", text: nil)
+        case .blocked(.noRoute):
+            return ConnectTag(tone: .blocked, systemImage: nil, text: Copy.noRoute)
+        case .blocked(.unconnected):
+            return ConnectTag(tone: .blocked, systemImage: "powerplug", text: Copy.unconnected)
+        case .blocked(.noDestination):
+            return ConnectTag(tone: .blocked, systemImage: nil, text: Copy.noDestination)
+        case .blocked(.invalidEnd):
+            // 終点の印を赤にするだけ（文字なし）
+            return nil
+        }
+    }
+
+    /// つなぐドラッグの描画の値（ドラッグ中・下書き・つまみ）
+    private func applyConnectOverlay(_ overlay: inout FloorEditOverlay, layout: FloorLayout) {
+        if case .connect(let from)? = touch?.mode, let hover = connectHover {
+            let start = connectStartUnit(from, layout: layout)
+            overlay.connectKnob = start
+            if let to = hover.to {
+                overlay.connectEndRect = connectEndRect(to, layout: layout)
+                if let plan = hover.plan {
+                    overlay.connectCells = plan.rails.map { $0.point }
+                    overlay.connectTone = Self.connectTone(plan.verdict)
+                    overlay.connectStale = hover.stale
+                    if !hover.stale && plan.to == to {
+                        overlay.connectEndTone = Self.connectTone(plan.verdict)
+                        overlay.connectTag = connectTag(plan)
+                    }
+                }
+            } else {
+                // 終点が決まっていない間は、つまみから指までのゴム紐
+                overlay.connectRubberFrom = start
+                overlay.connectRubberTo = FloorGridGeometry(zoom: zoom, pan: panOffset).unit(hover.finger)
+            }
+        } else if let draft = connectDraft {
+            overlay.connectCells = draft.plan.rails.map { $0.point }
+            overlay.connectTone = Self.connectTone(draft.plan.verdict)
+            overlay.connectEndRect = connectEndRect(draft.plan.to, layout: layout)
+            overlay.connectEndTone = Self.connectTone(draft.plan.verdict)
+            overlay.connectTag = connectTag(draft.plan)
+            overlay.connectKnob = connectStartUnit(draft.plan.from, layout: layout)
+        } else {
+            if let knob = connectKnob(layout: layout) {
+                overlay.connectKnob = knob.unit
+            }
+            overlay.unconnectedKnobs = unconnectedToolKnobs(layout: layout).map { $0.unit }
+        }
     }
 
     // MARK: 施設帯・売地（位置は layout.parcels から View 側で導出。FloorLayout には何も足さない）
@@ -1754,9 +2202,7 @@ struct MapScene: View {
                 if railCoachVisible {
                     barNotice("なぞって敷く・2本指で移動", isError: false)
                 }
-                if let message {
-                    barNotice(message, isError: true)
-                }
+                railNotice(layout: layout)
                 railBar(layout: layout)
             } else if let ghost = ghostStatus(layout: layout) {
                 // line-build U4：確定ボタンは総額（装置＋計画レールの新設セル）、バーの上の 1 行はプレビュー
@@ -1773,9 +2219,99 @@ struct MapScene: View {
                     previewNotice(preview, stale: shown.stale)
                 }
                 placementBar(layout: layout, ghost: ghost, totalYen: totalYen)
+            } else if let draft = connectDraft {
+                // つなぐの下書き（trackDRAG S1 §2.1）：バーの上の 1 行は、確定できる判定なら From→To、赤なら理由
+                connectNotice(draft)
+                connectBar(draft)
             }
         }
         .frame(width: size.width, height: barBottom)
+    }
+
+    /// 下書きの総額（新設セル × 200 万円）
+    private func connectTotalYen(_ plan: LinePlanner.ConnectPlan) -> Double {
+        Double(plan.newCellCount) * Engine.railCellCostYen
+    }
+
+    /// 下書きのバーの上の 1 行（§2.1・§2.3）：失敗 → 赤の理由 → 資金不足 → ライン WPH の From→To
+    @ViewBuilder
+    private func connectNotice(_ draft: ConnectDraft) -> some View {
+        let plan = draft.plan
+        if let message {
+            barNotice(message, isError: true)
+        } else if case .blocked(let block) = plan.verdict {
+            switch block {
+            case .noRoute:
+                barNotice(Copy.noRoute, isError: true)
+            case .unconnected:
+                Label(Copy.unconnected, systemImage: "powerplug")
+                    .font(.caption.bold())
+                    .foregroundStyle(Color.red)
+                    .lineLimit(1)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .padding(.horizontal, 12)
+            case .noDestination:
+                barNotice(Copy.noDestination, isError: true)
+            case .invalidEnd:
+                EmptyView()
+            }
+        } else if plan.canCommit && connectTotalYen(plan) > store.state.cashYen {
+            barNotice(Copy.noCash, isError: true)
+        } else if let preview = draft.preview {
+            FromTo(from: preview.lineWPHBefore, to: preview.lineWPHAfter, systemImage: "speedometer", label: "ライン")
+                .font(.caption.bold())
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(.ultraThinMaterial, in: Capsule())
+                .padding(.horizontal, 12)
+                .transition(.opacity)
+        }
+    }
+
+    /// 下書きのバー（§2.1）：キャンセル（56×52）／確定（残り全幅、文字は総額）。
+    /// 赤の判定と所持金不足では押せない。もう流れている（notNeeded）時は ✓ だけで閉じる
+    private func connectBar(_ draft: ConnectDraft) -> some View {
+        let plan = draft.plan
+        let totalYen = connectTotalYen(plan)
+        let notNeeded = plan.verdict == .notNeeded
+        let canConfirm = notNeeded || (plan.canCommit && totalYen <= store.state.cashYen)
+        return HStack(spacing: 8) {
+            barIconButton("xmark", label: Copy.cancel, width: 56, height: 52) {
+                cancelConnect()
+                message = nil
+            }
+            Button {
+                confirmConnection()
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark")
+                    if !notNeeded {
+                        Text(MoneyFormat.yen(totalYen))
+                            .monospacedDigit()
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.7)
+                    }
+                }
+                .font(.headline)
+                .foregroundStyle(.white)
+                .frame(maxWidth: .infinity, minHeight: 52)
+                .background(RoundedRectangle(cornerRadius: 12)
+                    .fill(canConfirm ? Color.accentColor : Color.gray.opacity(0.5)))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!canConfirm)
+            .accessibilityLabel(Text(notNeeded ? Copy.done : MoneyFormat.yen(totalYen)))
+            .padding(.leading, 8)
+        }
+        .padding(.horizontal, 12)
+        .frame(maxWidth: .infinity)
+        .frame(height: Self.dockHeight)
+        .background(.ultraThinMaterial)
     }
 
     /// バーの上の 1 行（置けない理由・失敗・初回案内）
@@ -1905,9 +2441,16 @@ struct MapScene: View {
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
-    /// レールバー：敷く／消す の 2 択（各 56×44）、中央にプレビュー数値、戻す（44）、完了（prominent、56×44）。説明文は出さない
+    /// レールバー（trackDRAG S2 §3.2）：敷く／消す（各 56×44）、↶（44×44）、✕（44×44、下書きがある時だけ）、
+    /// ✓（最小 88×44、prominent。下書きが無ければ完了、あれば総額で確定）。説明文は出さない
     private func railBar(layout: FloorLayout) -> some View {
-        HStack(spacing: 8) {
+        let draft = railDraftResult(layout: layout, includePending: false)
+        let totalYen = railDraftTotalYen(draft)
+        let hasDraft = !railDraft.isEmpty
+        let canCommit = !draft.cells.isEmpty && totalYen <= store.state.cashYen
+        let stackCount = store.buildStack.count
+        let canUndo = hasDraft || stackCount > 0
+        return HStack(spacing: 8) {
             HStack(spacing: 4) {
                 barIconButton("pencil", label: "敷く", width: 56, height: 44, isSelected: railTool == .draw) {
                     railTool = .draw
@@ -1916,15 +2459,58 @@ struct MapScene: View {
                     railTool = .erase
                 }
             }
-            railPreviewText(layout: layout)
-                .frame(maxWidth: .infinity)
-            barIconButton("arrow.uturn.backward", label: "戻す", width: 44, height: 44) {
-                undoLastStroke()
+            Spacer(minLength: 0)
+            // ↶：下書きの最後のストローク → 確定済みのスタックの末尾（§3.3）。下書きが空の時は段数のバッジ
+            barIconButton("arrow.uturn.backward", label: hasDraft || stackCount == 0 ? "戻す" : "戻す \(stackCount)",
+                          width: 44, height: 44) {
+                undoRailStep()
             }
-            .disabled(lastStrokeNewCells.isEmpty)
-            .opacity(lastStrokeNewCells.isEmpty ? 0.4 : 1)
-            barIconButton("checkmark", label: "完了", width: 56, height: 44, isProminent: true) {
-                store.railMode = false
+            .overlay(alignment: .topTrailing) {
+                if !hasDraft && stackCount > 0 {
+                    Text("\(stackCount)")
+                        .font(.caption2.bold().monospacedDigit())
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 4)
+                        .frame(minWidth: 16, minHeight: 16)
+                        .background(Capsule().fill(Color.accentColor))
+                        .offset(x: 4, y: -4)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            }
+            .disabled(!canUndo)
+            .opacity(canUndo ? 1 : 0.4)
+            if hasDraft {
+                barIconButton("xmark", label: Copy.cancel, width: 44, height: 44) {
+                    railDraft = []
+                    message = nil
+                }
+            }
+            if hasDraft {
+                Button {
+                    confirmRailDraft(layout: layout)
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "checkmark")
+                        Text(MoneyFormat.yen(totalYen))
+                            .monospacedDigit()
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.6)
+                    }
+                    .font(.headline)
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 8)
+                    .frame(minWidth: 88, minHeight: 44)
+                    .background(RoundedRectangle(cornerRadius: 12)
+                        .fill(canCommit ? Color.accentColor : Color.gray.opacity(0.5)))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!canCommit)
+            } else {
+                barIconButton("checkmark", label: Copy.done, width: 88, height: 44, isProminent: true) {
+                    store.railMode = false
+                }
             }
         }
         .padding(.horizontal, 12)
@@ -1933,28 +2519,48 @@ struct MapScene: View {
         .background(.ultraThinMaterial)
     }
 
-    /// なぞり中のプレビュー：敷設中「+3 600万円」（資金不足は赤）、消去中「−2 +400万円」。なぞっていない間は出さない
+    /// レールバーの上の 1 行（trackDRAG S2 §3.2）。なぞり中は数字（敷く：下書き全体の「+新設セル数 総額」、
+    /// 消す：「−撤去数 +返金」）、それ以外は 失敗の語 → 資金不足 → 敷けない ×n の順に 1 つだけ
     @ViewBuilder
-    private func railPreviewText(layout: FloorLayout) -> some View {
+    private func railNotice(layout: FloorLayout) -> some View {
         if !railStroke.isEmpty {
-            switch railTool {
-            case .draw:
-                let preview = railPreview(layout: layout)
-                let cost = Double(preview.newCount) * Engine.railCellCostYen
-                Text("+\(preview.newCount) \(MoneyFormat.yen(cost))")
-                    .font(.subheadline.bold().monospacedDigit())
-                    .foregroundStyle(cost > store.state.cashYen ? Color.red : Color.primary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.7)
-            case .erase:
-                let targets = eraseTargets(layout: layout)
-                let refund = Engine.railRefundYen(state: store.state, points: targets)
-                Text("−\(targets.count) +\(MoneyFormat.yen(refund))")
-                    .font(.subheadline.bold().monospacedDigit())
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.7)
+            railPreviewText(layout: layout)
+        } else if let message {
+            barNotice(message, isError: true)
+        } else if !railDraft.isEmpty {
+            let draft = railDraftResult(layout: layout, includePending: false)
+            if railDraftTotalYen(draft) > store.state.cashYen {
+                barNotice(Copy.noCash, isError: true)
+            } else if !draft.blocked.isEmpty {
+                barNotice("\(Copy.cannotLay) ×\(draft.blocked.count)", isError: true)
             }
         }
+    }
+
+    /// なぞり中の数字：敷設中は下書き全体の「+3 600万円」（資金不足は赤）、消去中「−2 +400万円」
+    private func railPreviewText(layout: FloorLayout) -> some View {
+        let text: String
+        var isError = false
+        switch railTool {
+        case .draw:
+            let draft = railDraftResult(layout: layout, includePending: true)
+            let cost = railDraftTotalYen(draft)
+            text = "+\(draft.newCount) \(MoneyFormat.yen(cost))"
+            isError = cost > store.state.cashYen
+        case .erase:
+            let targets = eraseTargets(layout: layout)
+            let refund = Engine.railRefundYen(state: store.state, points: targets)
+            text = "−\(targets.count) +\(MoneyFormat.yen(refund))"
+        }
+        return Text(text)
+            .font(.subheadline.bold().monospacedDigit())
+            .foregroundStyle(isError ? Color.red : Color.primary)
+            .lineLimit(1)
+            .minimumScaleFactor(0.7)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(.ultraThinMaterial, in: Capsule())
+            .padding(.horizontal, 12)
     }
 
     // MARK: 描画
@@ -2556,6 +3162,11 @@ struct MapScene: View {
             context.fill(Path(rect), with: .color(Color.red.opacity(0.35)))
             context.stroke(Path(rect), with: .color(Color.red), lineWidth: 1.5)
         }
+        // つなぐドラッグ（trackDRAG S1 §2.1・§2.3）：計画レールを判定の色で、終点の強調と札、ゴム紐、つまみ
+        if !overlay.connectCells.isEmpty || overlay.connectEndRect != nil || overlay.connectKnob != nil
+            || !overlay.unconnectedKnobs.isEmpty {
+            drawConnectOverlay(context, overlay: overlay, geometry: g)
+        }
 
         // 9. デッドロック ビネット（§3.1）：画面外周の赤い内側ストロークを 1.5 秒周期で脈動
         if data.isDeadlocked {
@@ -2565,6 +3176,73 @@ struct MapScene: View {
                                with: .color(Color.red.opacity(pulse * alpha)), lineWidth: width)
             }
         }
+    }
+
+    /// つなぐドラッグの描画（trackDRAG S1）。計画レールは今の計画レールと同じセルいっぱいの塗りで、色だけ判定で変える
+    private func drawConnectOverlay(_ context: GraphicsContext, overlay: FloorEditOverlay, geometry g: FloorGridGeometry) {
+        let cs = g.cellSize
+        if !overlay.connectCells.isEmpty {
+            let color = Self.connectColor(overlay.connectTone)
+            let opacity = overlay.connectStale ? 0.15 : (overlay.connectTone == .ok ? 0.3 : 0.4)
+            var cells = Path()
+            for point in overlay.connectCells {
+                cells.addRect(g.rect(origin: point, width: 1, depth: 1).insetBy(dx: 1, dy: 1))
+            }
+            context.fill(cells, with: .color(color.opacity(opacity)))
+        }
+        if let end = overlay.connectEndRect {
+            let rect = g.rect(origin: end.origin, width: end.width, depth: end.depth).insetBy(dx: -2, dy: -2)
+            let color = overlay.connectEndTone.map { Self.connectColor($0) } ?? Color.accentColor
+            context.stroke(Path(roundedRect: rect, cornerRadius: cs * 0.2), with: .color(color), lineWidth: 2.5)
+            if let tag = overlay.connectTag {
+                drawConnectTag(context, tag: tag, anchor: CGPoint(x: rect.maxX, y: rect.minY), cellSize: cs)
+            }
+        }
+        if let from = overlay.connectRubberFrom, let to = overlay.connectRubberTo {
+            var line = Path()
+            line.move(to: g.point(unit: from))
+            line.addLine(to: g.point(unit: to))
+            context.stroke(line, with: .color(Color.accentColor),
+                           style: StrokeStyle(lineWidth: 2, lineCap: .round, dash: [6, 4]))
+        }
+        // 未接続の装置のつまみ（シボ条件(2)）も選択時のつまみと同じ見た目（操作が同じなので描き分けない）
+        for knob in overlay.unconnectedKnobs {
+            drawConnectKnob(context, at: g.point(unit: knob))
+        }
+        if let knob = overlay.connectKnob {
+            drawConnectKnob(context, at: g.point(unit: knob))
+        }
+    }
+
+    /// つまみ 1 個（画面座標の中心）：強調色の丸に白い縁と link のアイコン
+    private func drawConnectKnob(_ context: GraphicsContext, at center: CGPoint) {
+        let r = Self.connectKnobDiameter / 2
+        let circle = Path(ellipseIn: CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2))
+        context.fill(circle, with: .color(Color.accentColor))
+        context.stroke(circle, with: .color(Color.white), lineWidth: 1.5)
+        context.draw(Text(Image(systemName: "link")).font(.system(size: r, weight: .bold)).foregroundColor(.white),
+                     at: center)
+    }
+
+    /// 終点の脇の札：判定の色のカプセルに、アイコンと短い文字（総額・工程順・既存の語）
+    private func drawConnectTag(_ context: GraphicsContext, tag: ConnectTag, anchor: CGPoint, cellSize cs: CGFloat) {
+        var text = Text("")
+        if let icon = tag.systemImage {
+            text = text + Text(Image(systemName: icon))
+        }
+        if let label = tag.text {
+            text = text + Text(tag.systemImage == nil ? label : " " + label)
+        }
+        let textColor: Color = tag.tone == .note ? .black : .white
+        let resolved = context.resolve(text.font(.system(size: max(cs * 0.42, 10), weight: .bold))
+            .foregroundColor(textColor))
+        let size = resolved.measure(in: CGSize(width: 400, height: 200))
+        let pad: CGFloat = 5
+        let rect = CGRect(x: anchor.x - size.width / 2 - pad, y: anchor.y - size.height - pad * 2 - 2,
+                          width: size.width + pad * 2, height: size.height + pad * 2)
+        context.fill(Path(roundedRect: rect, cornerRadius: rect.height / 2),
+                     with: .color(Self.connectColor(tag.tone).opacity(0.92)))
+        context.draw(resolved, at: CGPoint(x: rect.midX, y: rect.midY))
     }
 
     /// FOUP（暫定：ベージュの小矩形）

@@ -73,9 +73,23 @@ struct ContentView: View {
                 }
                 Spacer(minLength: 0)
                 VStack(spacing: 8) {
-                    if chipsVisible, !quickActions.isEmpty {
-                        QuickActionChips(actions: quickActions) { action in handleQuickAction(action) }
-                            .transition(.opacity)
+                    // 常設の「戻す」（trackDRAG S0 §1.8）はチップの行の左端。チップを隠す条件（chipsVisible）には従わない
+                    if undoVisible || (chipsVisible && !quickActions.isEmpty) {
+                        HStack(spacing: 0) {
+                            if undoVisible {
+                                UndoStackButton(count: store.buildStack.count,
+                                                dropsToStorage: store.topBuildDropsToStorage,
+                                                onTap: { undoTopBuild() })
+                                    .padding(.leading, 12)
+                                    .transition(.opacity)
+                            }
+                            if chipsVisible, !quickActions.isEmpty {
+                                QuickActionChips(actions: quickActions) { action in handleQuickAction(action) }
+                                    .transition(.opacity)
+                            } else {
+                                Spacer(minLength: 0)
+                            }
+                        }
                     }
                     // 配置中・レールモード中は下部カードを出さない（バーが下端を使う、§1.2・§3.10）
                     if store.mapMode == .normal {
@@ -253,6 +267,30 @@ struct ContentView: View {
     private var chipsVisible: Bool {
         store.activeCard == nil && store.selectedToolId == nil && store.trackedLotId == nil
             && store.mapMode == .normal && placement == nil
+    }
+
+    /// 常設の「戻す」を出す（trackDRAG S0 §1.8）：スタックが空でなく、通常モード（配置中・レールモード中でない）。
+    /// ToolCard が出ている時も出す（確定直後は新しい装置が選ばれて ToolCard が出るため）
+    private var undoVisible: Bool {
+        !store.buildStack.isEmpty && store.mapMode == .normal && placement == nil
+    }
+
+    /// 末尾の段を戻す。返金があれば額だけをバナーに出し、ストッカーが満杯なら既存の語で知らせる。
+    /// 戻せなかった段（blocked）は GameStore が捨てるので、理由は出さない（段数が減るだけ。§5-6）
+    private func undoTopBuild() {
+        let refundYen = store.topBuildUndoPlan?.refundYen ?? 0
+        withAnimation {
+            switch store.undoTopBuild() {
+            case nil:
+                if refundYen > 0 {
+                    store.enqueue(.info("+" + MoneyFormat.yen(refundYen), isError: false))
+                }
+            case .stockerFull?:
+                store.enqueue(.info("ストッカー満杯", isError: true))
+            case .blocked?:
+                break
+            }
+        }
     }
 
     /// 投入口カード。面 1（targetNodeId == nil）と面 2（ノード移行の確認）は MapCard の .entry／.nodeSwitch で切り替える
