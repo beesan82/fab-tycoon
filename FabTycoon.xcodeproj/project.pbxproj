@@ -35,8 +35,6 @@
 		B10000000000000000000026 /* GoalStrip.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000026 /* GoalStrip.swift */; };
 		B10000000000000000000027 /* QuickActionChips.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000027 /* QuickActionChips.swift */; };
 		B10000000000000000000028 /* BannerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000028 /* BannerView.swift */; };
-		B10000000000000000000032 /* FieldNoteToast.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000032 /* FieldNoteToast.swift */; };
-		B10000000000000000000033 /* MarketEventToast.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000033 /* MarketEventToast.swift */; };
 		B10000000000000000000029 /* ManageCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000029 /* ManageCard.swift */; };
 		B1000000000000000000002A /* EntryCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000000000000000000002A /* EntryCard.swift */; };
 		B1000000000000000000002B /* ShippingCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000000000000000000002B /* ShippingCard.swift */; };
@@ -77,8 +75,6 @@
 		A10000000000000000000026 /* GoalStrip.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GoalStrip.swift; sourceTree = "<group>"; };
 		A10000000000000000000027 /* QuickActionChips.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuickActionChips.swift; sourceTree = "<group>"; };
 		A10000000000000000000028 /* BannerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BannerView.swift; sourceTree = "<group>"; };
-		A10000000000000000000032 /* FieldNoteToast.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FieldNoteToast.swift; sourceTree = "<group>"; };
-		A10000000000000000000033 /* MarketEventToast.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MarketEventToast.swift; sourceTree = "<group>"; };
 		A10000000000000000000029 /* ManageCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ManageCard.swift; sourceTree = "<group>"; };
 		A1000000000000000000002A /* EntryCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EntryCard.swift; sourceTree = "<group>"; };
 		A1000000000000000000002B /* ShippingCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShippingCard.swift; sourceTree = "<group>"; };
@@ -170,8 +166,6 @@
 				A10000000000000000000026 /* GoalStrip.swift */,
 				A10000000000000000000027 /* QuickActionChips.swift */,
 				A10000000000000000000028 /* BannerView.swift */,
-				A10000000000000000000032 /* FieldNoteToast.swift */,
-				A10000000000000000000033 /* MarketEventToast.swift */,
 				A10000000000000000000029 /* ManageCard.swift */,
 				A1000000000000000000002A /* EntryCard.swift */,
 				A1000000000000000000002B /* ShippingCard.swift */,
@@ -286,8 +280,6 @@
 				B10000000000000000000026 /* GoalStrip.swift in Sources */,
 				B10000000000000000000027 /* QuickActionChips.swift in Sources */,
 				B10000000000000000000028 /* BannerView.swift in Sources */,
-				B10000000000000000000032 /* FieldNoteToast.swift in Sources */,
-				B10000000000000000000033 /* MarketEventToast.swift in Sources */,
 				B10000000000000000000029 /* ManageCard.swift in Sources */,
 				B1000000000000000000002A /* EntryCard.swift in Sources */,
 				B1000000000000000000002B /* ShippingCard.swift in Sources */,
