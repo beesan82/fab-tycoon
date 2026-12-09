@@ -72,6 +72,37 @@ struct ParcelCoord: Codable, Equatable, Hashable {
     var y: Int
 }
 
+enum LinkNode: Codable, Hashable {
+    case entry, stocker, shipping
+    case tool(UUID)
+}
+
+enum TransportMode: String, Codable, CaseIterable, Hashable {
+    case manual, efem, oht
+
+    var title: String {
+        switch self {
+        case .manual: return "人搬入"
+        case .efem: return "EFEM直結"
+        case .oht: return "OHT"
+        }
+    }
+
+    var capacity: Int {
+        switch self {
+        case .manual: return 1
+        case .efem: return 2
+        case .oht: return 4
+        }
+    }
+}
+
+struct TransportLink: Codable, Equatable, Hashable {
+    let from: LinkNode
+    let to: LinkNode
+    var mode: TransportMode
+}
+
 struct FloorLayout: Codable, Equatable {
     /// 1区画の一辺（セル）
     static let parcelSize = 8
@@ -87,7 +118,8 @@ struct FloorLayout: Codable, Equatable {
     static let shippingSize: (width: Int, depth: Int) = (1, 2)
 
     var parcels: Set<ParcelCoord>
-    var rails: [RailCell]
+    var rails: [RailCell] = [] // v4 migration input
+    var links: [TransportLink] = []
     var stocker: Stocker
     var entry: EntryPort
     var shipping: ShippingPort
@@ -97,6 +129,7 @@ struct FloorLayout: Codable, Equatable {
     var paidRailPoints: Set<GridPoint> = []
 
     enum CodingKeys: String, CodingKey {
+        case links
         case parcels
         case rails
         case stocker
@@ -192,8 +225,16 @@ struct FloorLayout: Codable, Equatable {
         if footprint.contains(where: { toolCells.contains($0) }) { return "他の装置と重なっています" }
         let facilities = facilityCells()
         if footprint.contains(where: { facilities.contains($0) }) { return "固定設備と重なっています" }
-        let railCells = railIndex
-        if footprint.contains(where: { railCells[$0] != nil }) { return "レールと重なっています（先にレールを撤去してください）" }
+        let attached = links.filter { $0.mode == .efem && ($0.from == .tool(tool.id) || $0.to == .tool(tool.id)) }
+        if !attached.isEmpty {
+            var moving = tool
+            moving.origin = origin
+            moving.rotation = rotation
+            let moved = tools.filter { $0.id != tool.id } + [moving]
+            if attached.contains(where: { linkError(for: $0, tools: moved) != nil }) {
+                return "EFEM直結の範囲外です。先に搬送方式を変更してください"
+            }
+        }
         return nil
     }
 
@@ -234,42 +275,130 @@ struct FloorLayout: Codable, Equatable {
         return nil
     }
 
-    /// レールを point に置けない理由。既存レールの置き換えは可
-    func railPlacementError(at point: GridPoint, among tools: [ToolInstance]) -> String? {
-        if !isPurchased(cell: point) { return "購入済みの区画の外です" }
-        if tools.contains(where: { cells(of: $0).contains(point) }) { return "装置と重なっています" }
-        if facilityCells().contains(point) { return "固定設備と重なっています" }
-        return nil
-    }
 
-    /// 同じ位置にレールがあれば置き換える
-    @discardableResult
-    mutating func setRail(_ cell: RailCell, among tools: [ToolInstance]) -> Bool {
-        guard railPlacementError(at: cell.point, among: tools) == nil else { return false }
-        if let index = rails.firstIndex(where: { $0.point == cell.point }) {
-            rails[index] = cell
-        } else {
-            rails.append(cell)
-        }
-        return true
-    }
-
-    @discardableResult
-    mutating func removeRail(at point: GridPoint) -> Bool {
-        guard let index = rails.firstIndex(where: { $0.point == point }) else { return false }
-        rails.remove(at: index)
-        paidRailPoints.remove(point)
-        return true
-    }
 }
 
 // 旧セーブ互換：paidRailPoints を欠いていても読めるようにする。
 // extension に置くことで memberwise init を残す
 extension FloorLayout {
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(parcels, forKey: .parcels)
+        try c.encode(links, forKey: .links)
+        try c.encode(stocker, forKey: .stocker)
+        try c.encode(entry, forKey: .entry)
+        try c.encode(shipping, forKey: .shipping)
+        if !rails.isEmpty { // also supports round-tripping a legacy fixture
+            try c.encode(rails, forKey: .rails)
+            try c.encode(paidRailPoints, forKey: .paidRailPoints)
+        }
+    }
+
+    func footprint(of node: LinkNode, tools: [ToolInstance]) -> [GridPoint] {
+        switch node {
+        case .entry: return entryCells()
+        case .shipping: return shippingCells()
+        case .stocker: return stockerCells()
+        case .tool(let id): return tools.first { $0.id == id }.map { cells(of: $0) } ?? []
+        }
+    }
+
+    /// Centre-to-centre Euclidean distance, in floor cells.
+    func distance(for link: TransportLink, tools: [ToolInstance]) -> Double {
+        func centre(_ node: LinkNode) -> (Double, Double)? {
+            let cells = footprint(of: node, tools: tools)
+            guard let a = cells.first, let b = cells.last else { return nil }
+            return (Double(a.x + b.x) / 2, Double(a.y + b.y) / 2)
+        }
+        guard let a = centre(link.from), let b = centre(link.to) else { return .infinity }
+        return hypot(a.0 - b.0, a.1 - b.1)
+    }
+
+    func travelMinutes(for link: TransportLink, tools: [ToolInstance]) -> Double {
+        let d = distance(for: link, tools: tools)
+        switch link.mode {
+        case .manual: return 3 + 2.4 * d
+        case .efem: return 1 + 0.5 * d
+        case .oht: return 4 + 0.8 * d
+        }
+    }
+
+    func installCost(for link: TransportLink, tools: [ToolInstance]) -> Double {
+        let cells = ceil(distance(for: link, tools: tools))
+        switch link.mode {
+        case .manual: return 200_000 + cells * 50_000
+        case .efem: return 3_000_000 + cells * 200_000
+        case .oht: return 5_000_000 + cells * 500_000
+        }
+    }
+
+    func linkError(for link: TransportLink, tools: [ToolInstance]) -> String? {
+        guard link.from != link.to, link.from != .shipping, link.to != .entry else { return "ポートの向きを確認してください" }
+        let d = distance(for: link, tools: tools)
+        guard d.isFinite else { return "接続先の設備がありません" }
+        if link.mode == .efem {
+            guard case .tool = link.from, case .tool = link.to, d <= 5 else {
+                return "EFEM直結は中心間5セル以内の装置同士に使用できます"
+            }
+        }
+        return nil
+    }
+
+    /// A legacy line can be running any supported product or lithography class.
+    private static let productionPairs: Set<[ProcessType]> = {
+        var pairs = Set<[ProcessType]>()
+        for node in Catalog.nodes where Catalog.playableNodeIds.contains(node.id) {
+            for litho in LithoClass.allCases {
+                let steps = RouteBuilder.routeSteps(node: node, lithoClass: litho)
+                for (a, b) in zip(steps, steps.dropFirst()) { pairs.insert([a, b]) }
+            }
+        }
+        return pairs
+    }()
+
+    /// Only recipe handoffs and buffer movements can carry a lot. Picking
+    /// these from the old directed reachability graph avoids phantom shortcuts.
+    mutating func connectProduction(tools: [ToolInstance], newTool: UUID? = nil, migrate: Bool = false) {
+        let graph = RailGraph(layout: self)
+        let nodes: [LinkNode] = [.entry, .stocker, .shipping] + tools.map { .tool($0.id) }
+        var reachable: [LinkNode: Set<GridPoint>] = [:]
+        var ports: [LinkNode: [GridPoint]] = [:]
+        if migrate {
+            for node in nodes {
+                let p = graph.portCells(footprint: footprint(of: node, tools: tools))
+                ports[node] = p
+                reachable[node] = graph.reachableCells(from: p)
+            }
+        }
+        let processes = Dictionary(uniqueKeysWithValues: tools.compactMap { tool in
+            Catalog.model(id: tool.modelId).map { (LinkNode.tool(tool.id), $0.process) }
+        })
+        let steps = RouteBuilder.routeSteps(node: Catalog.defaultNode, lithoClass: nil)
+        let pairs = Self.productionPairs
+        for a in nodes where a != .shipping {
+            for b in nodes where a != b && b != .entry {
+                if let id = newTool, a != .tool(id), b != .tool(id) { continue }
+                let useful: Bool
+                if a == .stocker || b == .stocker { useful = true }
+                else if a == .entry { useful = processes[b] == steps.first }
+                else if b == .shipping { useful = processes[a] == steps.last }
+                else if let x = processes[a], let y = processes[b] { useful = pairs.contains([x, y]) }
+                else { useful = false }
+                guard useful else { continue }
+                if migrate, (reachable[a] ?? []).isDisjoint(with: ports[b] ?? []) { continue }
+                if !links.contains(where: { $0.from == a && $0.to == b }) {
+                    links.append(TransportLink(from: a, to: b, mode: .manual))
+                }
+            }
+        }
+        if migrate { rails.removeAll(); paidRailPoints.removeAll() }
+    }
+
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         parcels = try container.decode(Set<ParcelCoord>.self, forKey: .parcels)
-        rails = try container.decode([RailCell].self, forKey: .rails)
+        rails = try container.decodeIfPresent([RailCell].self, forKey: .rails) ?? []
+        links = try container.decodeIfPresent([TransportLink].self, forKey: .links) ?? []
         stocker = try container.decode(Stocker.self, forKey: .stocker)
         entry = try container.decode(EntryPort.self, forKey: .entry)
         shipping = try container.decode(ShippingPort.self, forKey: .shipping)
@@ -408,7 +537,7 @@ enum LayoutProblem: Equatable {
         case .lineBreak(let from, let to):
             let fromName = from?.displayName ?? "投入口"
             let toName = to?.displayName ?? "出荷口"
-            return "\(fromName) → \(toName) のレールが足りません"
+            return "\(fromName) → \(toName) の搬送リンクが足りません"
         case .unconnectedInput(_, let modelId):
             return "\(Self.modelName(modelId)) が未接続です（入口）"
         case .unconnectedOutput(_, let modelId):
@@ -433,113 +562,54 @@ struct LayoutAnalysis {
     }
 
     /// 施設ノード（投入口・ストッカー・出荷口・装置）
-    private enum Node: Hashable {
-        case entry, stocker, shipping
-        case tool(UUID)
-    }
-
-    private struct ProcessPair: Hashable {
-        var from: ProcessType
-        var to: ProcessType
-    }
+    private typealias Node = LinkNode
 
     static func analyze(layout: FloorLayout, tools: [ToolInstance], nodeId: String, lithoClass: LithoClass) -> LayoutAnalysis {
-        let graph = RailGraph(layout: layout)
         let placedTools = tools.filter { Catalog.model(id: $0.modelId) != nil }
-
-        // 施設ノードとポートセル
-        var nodes: [Node] = [.entry, .stocker, .shipping]
-        var ports: [Node: [GridPoint]] = [
-            .entry: graph.portCells(footprint: layout.entryCells()),
-            .stocker: graph.portCells(footprint: layout.stockerCells()),
-            .shipping: graph.portCells(footprint: layout.shippingCells()),
-        ]
-        for tool in placedTools {
-            nodes.append(.tool(tool.id))
-            ports[.tool(tool.id)] = graph.portCells(footprint: layout.cells(of: tool))
-        }
-
-        // 施設間エッジ F→G：F のポートから G のポートへレール経路がある（F ≠ G）。
-        // shortestPath(...) != nil と同値な到達集合で判定する
+        let nodes: [Node] = [.entry, .stocker, .shipping] + placedTools.map { .tool($0.id) }
+        let valid = Set(nodes)
         var edges: [Node: Set<Node>] = [:]
-        for f in nodes {
-            let reachable = graph.reachableCells(from: ports[f] ?? [])
-            var targets = Set<Node>()
-            for g in nodes where g != f {
-                if (ports[g] ?? []).contains(where: { reachable.contains($0) }) {
-                    targets.insert(g)
-                }
-            }
-            edges[f] = targets
+        for link in layout.links where valid.contains(link.from) && valid.contains(link.to) {
+            edges[link.from, default: []].insert(link.to)
         }
-        func edge(_ f: Node, _ g: Node) -> Bool { edges[f]?.contains(g) ?? false }
-
-        // 投入口から辿れる施設・出荷口へ辿れる施設
-        var fromEntry: Set<Node> = [.entry]
-        var queue: [Node] = [.entry]
-        while let node = queue.popLast() {
-            for next in nodes where edge(node, next) && !fromEntry.contains(next) {
-                fromEntry.insert(next)
-                queue.append(next)
+        func reachable(from seed: Node, through links: [Node: Set<Node>]) -> Set<Node> {
+            var seen: Set<Node> = [seed]
+            var pending = [seed]
+            while let node = pending.popLast() {
+                for next in links[node] ?? [] where seen.insert(next).inserted { pending.append(next) }
             }
+            return seen
         }
-        var toShipping: Set<Node> = [.shipping]
-        queue = [.shipping]
-        while let node = queue.popLast() {
-            for prev in nodes where edge(prev, node) && !toShipping.contains(prev) {
-                toShipping.insert(prev)
-                queue.append(prev)
-            }
+        var incoming: [Node: Set<Node>] = [:]
+        for (source, targets) in edges {
+            for target in targets { incoming[target, default: []].insert(source) }
         }
-
-        // ルートの連続ペア
+        let fromEntry = reachable(from: .entry, through: edges)
+        let toShipping = reachable(from: .shipping, through: incoming)
         let steps = RouteBuilder.routeSteps(node: Catalog.node(id: nodeId) ?? Catalog.defaultNode, lithoClass: lithoClass)
-        func candidates(_ process: ProcessType) -> [ToolInstance] {
-            placedTools.filter { tool in
-                guard let model = Catalog.model(id: tool.modelId) else { return false }
-                return model.process == process && model.supports(nodeId: nodeId)
-            }
+        var candidates: [ProcessType: Set<Node>] = [:]
+        for tool in placedTools {
+            guard let model = Catalog.model(id: tool.modelId), model.supports(nodeId: nodeId) else { continue }
+            candidates[model.process, default: []].insert(.tool(tool.id))
         }
-        func connected(_ p: ProcessType, _ q: ProcessType) -> Bool {
-            for a in candidates(p) {
-                for b in candidates(q) {
-                    let na = Node.tool(a.id)
-                    let nb = Node.tool(b.id)
-                    if a.id == b.id {
-                        if edge(na, .stocker) && edge(.stocker, na) { return true }
-                    } else if edge(na, nb) || (edge(na, .stocker) && edge(.stocker, nb)) {
-                        return true
-                    }
-                }
-            }
-            return false
-        }
-
+        // Carry the actual set of machines reachable at each step. Independent
+        // successes at two different machines of the same class cannot form a line.
+        var frontier: Set<Node> = [.entry]
+        var previous: ProcessType?
         var problems: [LayoutProblem] = []
-        if let first = steps.first {
-            let ok = candidates(first).contains { b in
-                let nb = Node.tool(b.id)
-                return edge(.entry, nb) || (edge(.entry, .stocker) && edge(.stocker, nb))
+        for process in steps.map(Optional.some) + [nil] {
+            let eligible = process.map { candidates[$0] ?? [] } ?? [.shipping]
+            var next = Set<Node>()
+            for source in frontier { next.formUnion(edges[source] ?? []) }
+            if next.contains(.stocker) { next.formUnion(edges[.stocker] ?? []) }
+            frontier = next.intersection(eligible)
+            if frontier.isEmpty {
+                let problem = LayoutProblem.lineBreak(from: previous, to: process)
+                if !problems.contains(problem) { problems.append(problem) }
+                // Continue on the far side to report independent downstream gaps.
+                frontier = eligible
             }
-            if !ok { problems.append(.lineBreak(from: nil, to: first)) }
-        }
-        var seenPairs = Set<ProcessPair>()
-        if steps.count >= 2 {
-            for i in 0..<(steps.count - 1) {
-                let pair = ProcessPair(from: steps[i], to: steps[i + 1])
-                guard !seenPairs.contains(pair) else { continue }
-                seenPairs.insert(pair)
-                if !connected(pair.from, pair.to) {
-                    problems.append(.lineBreak(from: pair.from, to: pair.to))
-                }
-            }
-        }
-        if let last = steps.last {
-            let ok = candidates(last).contains { a in
-                let na = Node.tool(a.id)
-                return edge(na, .shipping) || (edge(na, .stocker) && edge(.stocker, .shipping))
-            }
-            if !ok { problems.append(.lineBreak(from: last, to: nil)) }
+            previous = process
         }
 
         // 未接続装置（toolId 文字列順）
@@ -588,85 +658,20 @@ enum LayoutTemplate {
         return points
     }()
 
-    /// 本線の Y。感度測定用に定数化（6 で最終案と完全一致）
+    /// 装置を並べる中央通路の行。セーブ移行時も装置位置を維持する。
     static let templateLaneY = 6
 
-    /// 初期装備（L1×2, D1×2, E1×3, I1, C1, Q1, P1）の 16×16 テンプレート（トラックLINE：一直線型・最終案）。
-    /// 蛇行型（トラックE）も実機FBで「蛇行でも輪っかに見える。ラインは一直線がいい」とされたため、
-    /// 本線を 1 本の直線に組み替えた。トポロジーは従来どおり 1 本の有向循環路のまま
-    /// （一方向・1セル1ロット搬送では循環路が無いと上流へ戻る再入ロットと正面衝突して凍結するため）。
-    /// ワンパス化（再入ごとに装置を並べ直す直列ライン）は、初期装備 11 台では再入回数に対して装置が
-    /// 足りず不可能だった。見た目だけを「一直線の本線＋目立たない戻り」に変えている。
-    /// 構成は本線 16 セル＋戻りレーン 32 セルの計 48 セル：
-    /// - 本線（y=6、東向き、(0,6)〜(15,6) の一直線）。両岸に装置を並べ、ポートは全て y=6 に接する
-    /// - 戻りレーン：本線東端 (15,6) から東端 x=15 を南下し、南端 y=15 を西へ、西端 x=0 を北上して
-    ///   本線始端 (0,6) へ合流する細い 1 レーン（再入＝次層の成膜へ戻る循環専用）
-    /// 設計の経緯：
-    /// - 第1案（本線 y=8・ストッカー南東隅 (13,13)、岸ごとに西→東で工程順）は定常スループットが
-    ///   5.500 WPH まで低下した（蛇行型は 7.458）。原因は (1) ストッカーが遠く払い出しが滞って WIP の
-    ///   大半がストッカーに滞留したこと、(2) 露光→エッチング等の主要遷移で毎回ループ全周の搬送を払う
-    ///   配置だったこと
-    /// - 第2案（本線 y=8・ポートの x 順を工程順に寄せ、ストッカーを投入口脇の南西 (1,9)）は運転点 WIP49 で
-    ///   完全に凍結した。凍結時はレール上のロットの大半が成膜行きで、成膜ポートからストッカーへの退避経路が
-    ///   長すぎた（D1 (3,6) のポート (3,8),(4,8) からストッカーのポートまで前方距離が約 34 セル）
-    /// - 第2.5案（ストッカー (3,9) と P1 を入れ替え、成膜ポートからの退避距離を 3 セル以内に）は短期の定常が
-    ///   7.562 WPH で帯内だったが、オフライン進行の長期ラン（約 76,000 step）でレール全セルが埋まって凍結した。
-    ///   44 セルではキューの逃げ場が足りない
-    /// - 最終案（本テンプレート）：本線を y=6 に上げて戻りレーンを 32 セルに伸ばし、レール 48 セル・
-    ///   運転点 53（operatingWipCap = レール数 + 5）にした。長期ラン 200,000 step でも凍結せず、
-    ///   定常 7.688 WPH・検出率 0.7811（いずれも従来の判定帯内）
-    /// 装置の x 順・岸の振り分け・回転は第2.5案から不変。28nm ルート（72 ステップ）の遷移頻度（成膜→露光 ×15、
-    /// 露光→エッチング ×15、エッチング→注入 ×8、エッチング→CMP ×5、成膜への帰還は注入 ×7・エッチング ×6・
-    /// CMP ×4・検査 ×2 の計 ×19 等）に基づき、本線上のポートの x 順を工程順に寄せている。成膜（西端）→露光→
-    /// エッチング→注入→CMP→検査 と東へ進み、成膜への帰還は東端から戻りレーンで帰るのが搬送総量を最小化する：
-    ///   - 北岸は西→東で D1 (1,4)・(3,4) → L1 (5,2)・(8,2) → C1 (11,4) → Q1 (13,4)（成膜 → 露光 → CMP → 検査）
-    ///   - 南岸は西→東で P1 (1,7) → ストッカー (3,7) → E1 (5,7)・(7,7)・(9,7) → I1 (11,7)
-    ///     （PKG → ストッカー → エッチング → 注入。E1 は露光の x 範囲と重ね、露光の出口から前方にあるエッチを選べる）
-    /// 露光 L1 は回転 90 で置く（3 幅×4 奥行、origin y=2 で南辺 y=5 が本線に接する）。4×3 のままでは
-    /// 北岸に 2 台と CMP・検査が収まらないため。PKG はルート末尾の 1 回だけなので搬送への影響は小さい。
-    /// 投入口は本線始端の北 (0,4) で、ポート (0,6) がそのまま成膜 D1 のポートと重なり、
-    /// 「入口のすぐ先が成膜」に見える。出荷口は本線東端の北 (15,4) で、ポートは (15,6)。
-    /// ストッカーは南岸 (3,7) に置き、ポート (3,6),(4,6) を成膜 D1 (3,4) のポートと重ねる。全ての成膜ポートから
-    /// 退避距離は 3 セル以内、払い出し先の成膜・露光・エッチングへも 0〜2 セル。P1 (1,7) のポート (1,6),(2,6) は
-    /// D1 (1,4) のポートと重なるが、PKG はルート末尾の 1 回だけなので無害。
-    /// 固定設備の位置は §2.6 の概念図から精密化した
+    /// 初期の11台を既存の16×16設備配置に置き、工程間とストッカーへのリンクを設ける。
     static func starter16(equipment: [EquipmentInstance]) -> (layout: FloorLayout, placed: [ToolInstance], stored: [ToolInstance]) {
         let laneY = templateLaneY
-        var rails: [RailCell] = []
-        func rail(_ x: Int, _ y: Int, _ direction: RailDirection, _ kind: RailCellKind) {
-            rails.append(RailCell(point: GridPoint(x: x, y: y), direction: direction, kind: kind))
-        }
-        // 本線（y=6、東向き、一直線）。(0,6) は戻りレーンから北上して入る合流角、(15,6) は南への折れ角
-        rail(0, laneY, .east, .corner)
-        for x in 1...14 { rail(x, laneY, .east, .straight) }
-        rail(15, laneY, .south, .corner)
-        // 戻りレーン：東端 x=15 を南下
-        for y in (laneY + 1)...14 { rail(15, y, .south, .straight) }
-        // 南端 y=15 を西へ
-        rail(15, 15, .west, .corner)
-        for x in stride(from: 14, through: 1, by: -1) { rail(x, 15, .west, .straight) }
-        // 西端 x=0 を北上して本線始端 (0,6) へ合流
-        rail(0, 15, .north, .corner)
-        for y in stride(from: 14, through: laneY + 1, by: -1) { rail(0, y, .north, .straight) }
-
-        let layout = FloorLayout(
+        var layout = FloorLayout(
             parcels: FloorLayout.initialParcels,
-            rails: rails,
-            // ストッカー (3,7)〜(4,8)：ポートセル (3,6),(4,6)（本線、成膜 D1 (3,4) のポートと共有）
             stocker: Stocker(origin: GridPoint(x: 3, y: laneY + 1)),
-            // 投入口 (0,4)〜(0,5)：ポートセル (0,6)（本線始端＝成膜ポートと共有）
             entry: EntryPort(origin: GridPoint(x: 0, y: laneY - 2)),
-            // 出荷口 (15,4)〜(15,5)：ポートセル (15,6)（本線東端）
             shipping: ShippingPort(origin: GridPoint(x: 15, y: laneY - 2))
         )
 
-        // 装置スロット（modelId ごとに出現順に、origin と回転のペアで割り当てる）。最終案：本線 y=6 を挟み、
-        // ポートの x 順をルート遷移頻度に沿った工程順に寄せる（x 順・岸・回転は第2.5案から不変）。
-        // 北岸は D1 → L1 → C1 → Q1（成膜 → 露光 → CMP → 検査）、南岸は P1 → ストッカー → E1 → I1
-        // （PKG → ストッカー → エッチング → 注入）。P1 (1,7) のポート (1,6),(2,6) は D1 と重なるが
-        // PKG はルート末尾の 1 回だけなので無害。
-        // L1 は回転 90 で 3×4 になり origin y=2 で南辺 y=5 が本線に接する（4×3 では北岸に収まらない）。
-        // E1 は露光の x 範囲 5〜10 と重ね、I1 は 4×2 で南岸 x11〜14 を占める
+        // 配置は機種ごとの出現順。L1 は2台を収めるため90度回転する。
         let slots: [String: [(origin: GridPoint, rotation: Int)]] = [
             "D1": [(GridPoint(x: 1, y: laneY - 2), 0), (GridPoint(x: 3, y: laneY - 2), 0)],
             "L1": [(GridPoint(x: 5, y: laneY - 4), 90), (GridPoint(x: 8, y: laneY - 4), 90)],
@@ -722,6 +727,7 @@ enum LayoutTemplate {
         }
 
         let placed = tools.indices.compactMap { placedByIndex[$0] }
+        layout.connectProduction(tools: placed)
         return (layout, placed, stored)
     }
 }

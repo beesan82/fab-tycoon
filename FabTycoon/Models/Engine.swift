@@ -895,6 +895,9 @@ enum Engine {
         snapshot.lots[index].location = .stocker
         snapshot.lots[index].destination = nil
         snapshot.lots[index].destinationToolId = nil
+        snapshot.lots[index].linkMode = nil
+        snapshot.lots[index].linkOrigin = nil
+        snapshot.lots[index].linkTravelMinutes = nil
         snapshot.lots[index].path = []
         snapshot.lots[index].stockerHandlingUntilGameMin = snapshot.currentGameMin + snapshot.stocker.handlingGameMin
         snapshot.stocker.lotIds.append(snapshot.lots[index].id)
@@ -918,11 +921,6 @@ enum Engine {
         }
         state.fab.sim = snapshot
         return true
-    }
-
-    /// WIP 上限の運転点をレイアウトに合わせる（レール編集後）
-    private static func syncWipCap(state: inout GameState) {
-        state.fab.sim?.wipCap = SimCore.operatingWipCap(layout: state.fab.layout)
     }
 
     // MARK: ライン状態（ビュー・検証用）
@@ -1038,6 +1036,7 @@ enum Engine {
         if state.fab.layout != nil {
             if let placedTool = autoPlaced(state: state, tool: tool) {
                 state.fab.placed.append(placedTool)
+                state.fab.layout?.connectProduction(tools: state.fab.placed, newTool: placedTool.id)
             } else {
                 state.fab.storedEquipment.append(instance)
             }
@@ -1073,16 +1072,10 @@ enum Engine {
         return true
     }
 
-    /// 自動配置の位置（§2.4 の配置可＋入口・出口とも接続できる）。レイアウトが無い・接続できる空きが無ければ nil。
+    /// 購入済み区画内の空きを探し、自動購入では設置後に工程リンクを付ける。
     /// 走査は y 昇順 → x 昇順（購入済み区画の広がり範囲内）、各原点で回転 0 → 90。最初に見つかった候補を返す
     static func autoPlaceOrigin(state: GameState, tool: ToolInstance) -> (origin: GridPoint, rotation: Int)? {
         guard let layout = state.fab.layout else { return nil }
-        let graph = RailGraph(layout: layout)
-        let stockerPorts = graph.portCells(footprint: layout.stockerCells())
-        // 入口側：投入口・ストッカーのポートから到達できるセル
-        let fromEntry = graph.reachableCells(from: graph.portCells(footprint: layout.entryCells()) + stockerPorts)
-        // 出口側：出荷口・ストッカーのポート
-        let exitPorts = Set(graph.portCells(footprint: layout.shippingCells()) + stockerPorts)
         let extent = floorExtent(layout)
         for y in 0..<extent.height {
             for x in 0..<extent.width {
@@ -1090,11 +1083,6 @@ enum Engine {
                 for rotation in [0, 90] {
                     guard layout.placed(tool, origin: origin, rotation: rotation, among: state.fab.placed) != nil
                     else { continue }
-                    let footprint = FloorLayout.cells(
-                        origin: origin, size: FloorLayout.footprintSize(modelId: tool.modelId, rotation: rotation))
-                    let ports = graph.portCells(footprint: footprint)
-                    guard ports.contains(where: { fromEntry.contains($0) }) else { continue }
-                    guard !graph.reachableCells(from: ports).isDisjoint(with: exitPorts) else { continue }
                     return (origin: origin, rotation: rotation)
                 }
             }
@@ -1146,6 +1134,7 @@ enum Engine {
         adoptLegacyInstalledTools(state: &state)
         if let index = state.fab.placed.firstIndex(where: { $0.id == instanceId }) {
             let refund = sellRefundYen(instance: equipmentInstance(state.fab.placed[index]))
+            discardLinks(state: &state, toolId: instanceId)
             state.fab.placed.remove(at: index)
             state.cashYen += refund
             return true
@@ -1169,6 +1158,7 @@ enum Engine {
         guard let index = state.fab.placed.firstIndex(where: { $0.id == instanceId }),
               evacuatePortLots(state: &state, toolId: instanceId)
         else { return false }
+        discardLinks(state: &state, toolId: instanceId)
         let tool = state.fab.placed.remove(at: index)
         state.fab.storedEquipment.append(equipmentInstance(tool))
         return true
@@ -1182,6 +1172,7 @@ enum Engine {
         else { return false }
         state.fab.storedEquipment.remove(at: index)
         state.fab.placed.append(tool)
+        state.fab.layout?.connectProduction(tools: state.fab.placed, newTool: tool.id)
         return true
     }
 
@@ -1232,68 +1223,32 @@ enum Engine {
         detachEquipment(state: &state, instanceId: toolId)
     }
 
-    // MARK: レール編集（§3.1・§9-9）
-
-    /// レール1セルの敷設費（200万円）。撤去の返金は購入したセルだけ全額で、テンプレート等の
-    /// 無償セルは 0（P6先行分：無償レールの売却益の抜け穴対策）。補助金の累計設備投資には数えない
-    static let railCellCostYen = 2_000_000.0
-
-    /// 撤去時の返金額。購入記録（layout.paidRailPoints）にあるセルだけ railCellCostYen、無償分は 0
-    static func railRefundYen(state: GameState, at point: GridPoint) -> Double {
-        guard let layout = state.fab.layout, layout.railIndex[point] != nil else { return 0 }
-        return layout.paidRailPoints.contains(point) ? railCellCostYen : 0
+    private static func discardLinks(state: inout GameState, toolId: UUID) {
+        state.fab.layout?.links.removeAll { $0.from == .tool(toolId) || $0.to == .tool(toolId) }
     }
 
-    /// 複数セルの撤去時の返金額合計（ビューのプレビュー表示用）
-    static func railRefundYen(state: GameState, points: [GridPoint]) -> Double {
-        points.reduce(0) { $0 + railRefundYen(state: state, at: $1) }
-    }
-
-    /// レールを敷く・描き替える。既存セルの描き替えは無償（購入記録もそのまま）、新規セルは railCellCostYen
     @discardableResult
-    static func setRail(state: inout GameState, cell: RailCell) -> Bool {
-        guard var layout = state.fab.layout else { return false }
-        let existing = layout.railIndex[cell.point]
-        if let existing = existing, existing.direction == cell.direction, existing.kind == cell.kind { return true }
-        let isNew = existing == nil
-        if isNew && state.cashYen < railCellCostYen { return false }
-        guard layout.setRail(cell, among: state.fab.placed) else { return false }
-        if isNew {
-            layout.paidRailPoints.insert(cell.point)
+    static func setLink(state: inout GameState, link: TransportLink) -> Bool {
+        guard var layout = state.fab.layout, layout.linkError(for: link, tools: state.fab.placed) == nil else { return false }
+        let index = layout.links.firstIndex { $0.from == link.from && $0.to == link.to }
+        if let index, layout.links[index] == link { return false }
+        let cost = layout.installCost(for: link, tools: state.fab.placed)
+        guard state.cashYen >= cost else { return false }
+        if let index {
+            layout.links[index] = link
+        } else {
+            layout.links.append(link)
+            state.stats.railCellsBuilt += 1 // historical save key, now counts player-built links
         }
+        state.cashYen -= cost
         state.fab.layout = layout
-        if isNew {
-            state.cashYen -= railCellCostYen
-            state.stats.railCellsBuilt += 1
-        }
-        syncWipCap(state: &state)
         return true
     }
 
-    /// レールを撤去する。返金は購入したセルだけ全額、無償セルは 0。
-    /// そのセルを通るレール上のロットはストッカーへ手運びし、
-    /// ストッカーに収まらなければ撤去できない（§3.1）
     @discardableResult
-    static func removeRail(state: inout GameState, at point: GridPoint) -> Bool {
-        guard var layout = state.fab.layout, layout.railIndex[point] != nil else { return false }
-        let refundYen = layout.paidRailPoints.contains(point) ? railCellCostYen : 0
-        if var snapshot = state.fab.sim {
-            let indices = snapshot.lots.indices.filter { index in
-                guard case .rail = snapshot.lots[index].location else { return false }
-                return snapshot.lots[index].path.contains(point)
-            }
-            if !indices.isEmpty {
-                guard snapshot.stocker.lotIds.count + indices.count <= snapshot.stocker.capacity else { return false }
-                for index in indices {
-                    handCarryToStocker(&snapshot, lotIndex: index)
-                }
-                state.fab.sim = snapshot
-            }
-        }
-        layout.removeRail(at: point)
-        state.fab.layout = layout
-        state.cashYen += refundYen
-        syncWipCap(state: &state)
+    static func removeLink(state: inout GameState, from: LinkNode, to: LinkNode) -> Bool {
+        guard let index = state.fab.layout?.links.firstIndex(where: { $0.from == from && $0.to == to }) else { return false }
+        state.fab.layout?.links.remove(at: index)
         return true
     }
 
@@ -2270,49 +2225,43 @@ extension Engine {
         } && derived.lineWPH > 0
     }
 
-    /// 滞留があるか：レール上で止まっているロット（.rail で progress >= 0.999）がある、またはデッドロック中
+    /// 行き先で空きを待つロットがある、または長時間進捗が無い。
     private static func hasRailStall(state: GameState) -> Bool {
         let stopped = state.fab.sim?.lots.contains { lot in
-            if case .rail(_, let progress) = lot.location { return progress >= 0.999 }
+            if case .inTransit(let remaining, _) = lot.location { return remaining <= 0 }
             return false
         } ?? false
         return stopped || isSimDeadlocked(state: state)
     }
 
-    /// レール網の「環」の数。RailGraph の exits を向きを問わない無向グラフとみなし、
-    /// 循環数（辺の数 − 頂点の数 ＋ 連結成分の数）で数える。頂点は exits の始点・終点に現れるレールセルのみ、
-    /// 辺は重複を除いた無向ペア。単純な一つの環なら 1、木（行き止まりのある一本道など）なら 0 になる。
+    /// 搬送網の独立した環の数。往復のリンクは別々の辺として数える。
     /// レイアウトが無ければ 0
     static func railLoopCount(state: GameState) -> Int {
         guard let layout = state.fab.layout else { return 0 }
-        let graph = RailGraph(layout: layout)
-        var vertices = Set<GridPoint>()
-        var edges = Set<[GridPoint]>()
-        var neighbors: [GridPoint: [GridPoint]] = [:]
-        for point in graph.cells.keys {
-            for exit in graph.exits(of: point) where exit.to != point && graph.cells[exit.to] != nil {
-                let pair = [point, exit.to].sorted { ($0.y, $0.x) < ($1.y, $1.x) }
-                guard edges.insert(pair).inserted else { continue }
-                vertices.insert(point)
-                vertices.insert(exit.to)
-                neighbors[point, default: []].append(exit.to)
-                neighbors[exit.to, default: []].append(point)
-            }
+        var forward: [LinkNode: Set<LinkNode>] = [:]
+        var backward: [LinkNode: Set<LinkNode>] = [:]
+        for link in layout.links {
+            forward[link.from, default: []].insert(link.to)
+            backward[link.to, default: []].insert(link.from)
         }
-        var components = 0
-        var visited = Set<GridPoint>()
-        for seed in vertices where !visited.contains(seed) {
-            components += 1
-            visited.insert(seed)
-            var stack = [seed]
-            while let point = stack.popLast() {
-                for next in neighbors[point] ?? [] where !visited.contains(next) {
-                    visited.insert(next)
-                    stack.append(next)
-                }
+        func reachable(_ seed: LinkNode, via edges: [LinkNode: Set<LinkNode>]) -> Set<LinkNode> {
+            var seen: Set<LinkNode> = [seed]
+            var pending = [seed]
+            while let node = pending.popLast() {
+                for next in edges[node] ?? [] where seen.insert(next).inserted { pending.append(next) }
             }
+            return seen
         }
-        return edges.count - vertices.count + components
+        // Only edges within a strongly connected component can belong to a directed cycle.
+        var pending = Set(forward.keys).union(backward.keys)
+        var count = 0
+        while let seed = pending.first {
+            let component = reachable(seed, via: forward).intersection(reachable(seed, via: backward))
+            let edges = component.reduce(0) { $0 + (forward[$1] ?? []).intersection(component).count }
+            count += edges - component.count + 1
+            pending.subtract(component)
+        }
+        return count
     }
 
     /// 未達成のマイルストーンを評価し、達成したものを記録する。今回達成した id を返す
@@ -2414,13 +2363,13 @@ extension Engine {
             let current = state.fab.currentNodeId == nodeId ? MoneyFormat.percent(derived.lineYield) : "未移行"
             return (current, "\(name)で\(MoneyFormat.percent(target))")
         case .railCellsBuiltAtLeast(let target):
-            return ("\(state.stats.railCellsBuilt)セル", "\(target)セル")
+            return ("\(state.stats.railCellsBuilt)本", "\(target)本")
         case .completedLotsAtLeast(let target):
             return ("\(state.stats.completedLots)ロット", "\(target)ロット")
         case .lineConnected:
             return (achieved ? "達成" : "未達成", "ラインをつなぐ")
         case .returnLaneBuilt:
-            return (achieved ? "達成" : "未達成", "戻りレーンを完成させる")
+            return (achieved ? "達成" : "未達成", "搬送リンクで環を作る")
         case .railLoopsAtLeast(let target):
             return ("\(railLoopCount(state: state))本", "\(target)本")
         case .noStallForGameHours(let hours):
@@ -2695,88 +2644,22 @@ extension Engine {
         )
     }
 
-    /// 装置前の列の表示位置（deadlock-fix-plan §5.1）：列にいるロットの id → 描くセル。
-    /// 列のロット = location が .rail で最終セル（cellIndex == path.count - 1）にいて progress >= 0.999、
-    /// destination が .tool のロット。装置ごとに列のロットを sim.lots の並び（投入の古い順）に並べ、
-    /// 列のロットの中で最も長い path を 1 本選ぶ（同じ長さなら投入の最も古いロットの path）。
-    /// k 番目（0 始まり）をその path を後ろから k セル戻ったセル（path[count - 1 - k]）に置く。足りなければ先頭セル。
-    /// 列にいないロットは含めない。並びは sim.lots の順と path だけで決まり（決定的）、sim が無ければ空
+    /// Destination queues share an anchor at the tool input. The map may fan
+    /// out carriers at this anchor without relating the queue to floor cells.
     static func railQueueSlots(state: GameState) -> [UUID: GridPoint] {
         guard let sim = state.fab.sim else { return [:] }
-        // 装置の並びは初出順の配列で持ち、Set・辞書の反復順を使わない
-        var toolOrder: [UUID] = []
-        var queues: [UUID: [Lot]] = [:]
-        for lot in sim.lots {
-            guard case .rail(let cellIndex, let progress) = lot.location, progress >= 0.999,
-                  !lot.path.isEmpty, cellIndex == lot.path.count - 1,
-                  case .tool(let toolId)? = lot.destination else { continue }
-            if queues[toolId] == nil { toolOrder.append(toolId) }
-            queues[toolId, default: []].append(lot)
-        }
+        let origins = Dictionary(uniqueKeysWithValues: state.fab.placed.map { ($0.id, $0.origin) })
         var result: [UUID: GridPoint] = [:]
-        for toolId in toolOrder {
-            guard let queue = queues[toolId], let first = queue.first else { continue }
-            // 最も長い path（厳密に長い時だけ更新するので、同点は投入の最も古いロットが残る）
-            var basePath = first.path
-            for lot in queue.dropFirst() where lot.path.count > basePath.count {
-                basePath = lot.path
-            }
-            let last = basePath.count - 1
-            for (k, lot) in queue.enumerated() {
-                result[lot.id] = basePath[max(0, last - k)]
+        for lot in sim.lots {
+            if case .inTransit(let remaining, let id?) = lot.location, remaining <= 0 {
+                result[lot.id] = origins[id]
             }
         }
         return result
     }
 
-    /// レール滞留（§3.1 の熱色）：停止セル → そのセルが属する連続停止区間の長さ。
-    /// 停止ロット = location が .rail で progress >= 0.999 のロット（範囲外の cellIndex は無視）。
-    /// 置くセルは、装置前の列のロットなら railQueueSlots のセル、それ以外（途中のセルで止まったロット＝旧セーブ・
-    /// テスト、ストッカー・出荷口行きの最終セル）は lot.path[cellIndex]。熱色はこれで列の長さを表す（deadlock-fix-plan §5.1）。
-    /// 区間の定義：RailGraph の exits で隣り合う停止セル同士を向きを問わず（双方向に）結んだ連結成分。
-    /// 分岐・合流で複数方向に続く場合も、辿れる停止セルはすべて同じ1区間として数える。
-    /// 長さは区間内の停止セルの数（同一セルの重複は1つと数える）。sim・layout が無ければ空
     static func railCongestion(state: GameState) -> [GridPoint: Int] {
-        guard let sim = state.fab.sim, let layout = state.fab.layout else { return [:] }
-        let queueSlots = railQueueSlots(state: state)
-        var stopped = Set<GridPoint>()
-        for lot in sim.lots {
-            guard case .rail(let cellIndex, let progress) = lot.location, progress >= 0.999,
-                  lot.path.indices.contains(cellIndex) else { continue }
-            stopped.insert(queueSlots[lot.id] ?? lot.path[cellIndex])
-        }
-        guard !stopped.isEmpty else { return [:] }
-
-        // exits は一方向なので、停止セル間の辺を両向きに張った無向グラフにする
-        let graph = RailGraph(layout: layout)
-        var neighbors: [GridPoint: Set<GridPoint>] = [:]
-        for point in stopped {
-            for exit in graph.exits(of: point) where stopped.contains(exit.to) {
-                neighbors[point, default: []].insert(exit.to)
-                neighbors[exit.to, default: []].insert(point)
-            }
-        }
-
-        // 連結成分ごとに大きさを数える（走査は (y, x) 順で決定的）
-        var result: [GridPoint: Int] = [:]
-        for seed in stopped.sorted(by: { ($0.y, $0.x) < ($1.y, $1.x) }) where result[seed] == nil {
-            var component: [GridPoint] = [seed]
-            var visited: Set<GridPoint> = [seed]
-            var head = 0
-            while head < component.count {
-                let point = component[head]
-                head += 1
-                for next in (neighbors[point] ?? []).sorted(by: { ($0.y, $0.x) < ($1.y, $1.x) })
-                where !visited.contains(next) {
-                    visited.insert(next)
-                    component.append(next)
-                }
-            }
-            for point in component {
-                result[point] = component.count
-            }
-        }
-        return result
+        railQueueSlots(state: state).values.reduce(into: [:]) { $0[$1, default: 0] += 1 }
     }
 
     /// 寸断（lineBreak）の点線矢印のアンカー（§3.1）。from・to それぞれ：
@@ -2971,24 +2854,20 @@ extension Engine {
 /// 確定 1 回分の記録（trackDRAG S0）。GameStore のスタックに積む。保存しない
 struct BuildRecord: Equatable {
     /// UI の表示分けにだけ使う
-    enum Kind: Equatable { case placement, connect, manualRails }
+    enum Kind: Equatable { case placement, connect }
     let kind: Kind
     /// 装置の変化。レールだけの確定（つなぐ・手動レール）では nil
     let tool: BuildToolChange?
-    /// 新しく敷いたセル（確定後の向き・種類。照合に使う）
-    let newRails: [RailCell]
-    /// 描き替えた既存セルの確定前の値と確定後の値（同じ順）
-    let rewrittenBefore: [RailCell]
-    let rewrittenAfter: [RailCell]
-    /// 新設セルの敷設費の合計（newRails.count × railCellCostYen）
-    let railYen: Double
+    let linksBefore: [TransportLink]
+    let linksAfter: [TransportLink]
+    let linkYen: Double
     /// 確定時の gameHoursElapsed（返金の期限に使う）
     let gameHoursAtBuild: Double
     /// 確定時の totalReceivedYen + pendingGrantYen（補助金の申請・緊急交付を検出する）
     let subsidyMark: Double
 
     /// 装置もレールも変えていない（スタックに積まない）
-    var isEmpty: Bool { tool == nil && newRails.isEmpty && rewrittenAfter.isEmpty }
+    var isEmpty: Bool { tool == nil && linksBefore.isEmpty && linksAfter.isEmpty }
 }
 
 enum BuildToolChange: Equatable {
@@ -3029,12 +2908,12 @@ struct BuildUndoPlan: Equatable {
         case moveBack(origin: GridPoint, rotation: Int)
     }
     let toolAction: ToolAction
-    let railRefundYen: Double
+    let linkRefundYen: Double
 
-    /// 装置代（refundAndRemove の時だけ）＋ railRefundYen
+    /// 装置代（refundAndRemove の時だけ）＋ linkRefundYen
     var refundYen: Double {
-        if case .refundAndRemove(let price) = toolAction { return price + railRefundYen }
-        return railRefundYen
+        if case .refundAndRemove(let price) = toolAction { return price + linkRefundYen }
+        return linkRefundYen
     }
 }
 
@@ -3042,7 +2921,7 @@ struct BuildUndoPlan: Equatable {
 enum BuildUndoBlock: Error, Equatable {
     case toolMissing
     case toolMoved
-    case railsChanged
+    case linksChanged
 }
 
 /// 取り消しの失敗。blocked は buildUndoCheck と同じ理由、stockerFull は一時的（段は捨てない）
@@ -3057,35 +2936,6 @@ extension Engine {
 
     private static func normalizedRotation(_ rotation: Int) -> Int {
         ((rotation % 360) + 360) % 360
-    }
-
-    private static func sameRailShape(_ a: RailCell, _ b: RailCell) -> Bool {
-        a.direction == b.direction && a.kind == b.kind
-    }
-
-    /// 計画レールを敷く。新設セルの総額が所持金を超えるなら何も変えず false。
-    /// 既存セルは向き・種類だけを描き替える（無償）。途中で失敗したら何も変えず false
-    @discardableResult
-    static func applyRailPlan(state: inout GameState, rails: [RailCell]) -> Bool {
-        if rails.isEmpty { return true }
-        guard let layout = state.fab.layout else { return false }
-        let existing = layout.railIndex
-        let newCount = Set(rails.filter { existing[$0.point] == nil }.map { $0.point }).count
-        guard Double(newCount) * railCellCostYen <= state.cashYen else { return false }
-        var working = state
-        for planned in rails {
-            if let old = existing[planned.point] {
-                // 既存セルは向き・種類だけを描き替える（他の値はいまのセルのまま。描き替えは無償）
-                var cell = old
-                cell.direction = planned.direction
-                cell.kind = planned.kind
-                guard setRail(state: &working, cell: cell) else { return false }
-            } else {
-                guard setRail(state: &working, cell: planned) else { return false }
-            }
-        }
-        state = working
-        return true
     }
 
     /// 確定前後の state から記録を作る。toolId は置いた・動かした装置（レールだけなら nil）
@@ -3110,23 +2960,14 @@ extension Engine {
                                   memoAfter: after.stats.noteTriggerMemo[notBottleneckMemoKey])
             }
         }
-        let beforeIndex = before.fab.layout?.railIndex ?? [:]
-        var newRails: [RailCell] = []
-        var rewrittenBefore: [RailCell] = []
-        var rewrittenAfter: [RailCell] = []
-        for cell in after.fab.layout?.rails ?? [] {
-            if let old = beforeIndex[cell.point] {
-                if !sameRailShape(old, cell) {
-                    rewrittenBefore.append(old)
-                    rewrittenAfter.append(cell)
-                }
-            } else {
-                newRails.append(cell)
-            }
-        }
-        return BuildRecord(kind: kind, tool: tool, newRails: newRails,
-                           rewrittenBefore: rewrittenBefore, rewrittenAfter: rewrittenAfter,
-                           railYen: Double(newRails.count) * railCellCostYen,
+        let oldLinks = before.fab.layout?.links ?? []
+        let newLinks = after.fab.layout?.links ?? []
+        let added = newLinks.filter { !oldLinks.contains($0) }
+        let removed = oldLinks.filter { !newLinks.contains($0) }
+        let toolCost = after.subsidy.totalInvestedYen - before.subsidy.totalInvestedYen
+        let linkCost = added.isEmpty ? 0 : max(0, before.cashYen - after.cashYen - toolCost)
+        return BuildRecord(kind: kind, tool: tool,
+                           linksBefore: removed, linksAfter: added, linkYen: linkCost,
                            gameHoursAtBuild: after.gameHoursElapsed,
                            subsidyMark: after.subsidy.totalReceivedYen + after.subsidy.pendingGrantYen)
     }
@@ -3145,31 +2986,15 @@ extension Engine {
             else { return .failure(.toolMoved) }
             current = placed
         }
-        // 新設セル（購入記録つき）・描き替えたセルが確定後のままか
-        let hasRails = !record.newRails.isEmpty || !record.rewrittenAfter.isEmpty
-        var layoutAfterUndo = state.fab.layout
-        if hasRails {
-            guard var layout = state.fab.layout else { return .failure(.railsChanged) }
-            let index = layout.railIndex
-            for cell in record.newRails {
-                guard let now = index[cell.point], sameRailShape(now, cell),
-                      layout.paidRailPoints.contains(cell.point)
-                else { return .failure(.railsChanged) }
-            }
-            for cell in record.rewrittenAfter {
-                guard let now = index[cell.point], sameRailShape(now, cell) else { return .failure(.railsChanged) }
-            }
-            // 移動を戻せるかを見るため、レールを戻した後のレイアウトも作る（undoBuild と同じ順）
-            for cell in record.newRails { layout.removeRail(at: cell.point) }
-            for old in record.rewrittenBefore {
-                guard var cell = layout.railIndex[old.point] else { return .failure(.railsChanged) }
-                cell.direction = old.direction
-                cell.kind = old.kind
-                guard layout.setRail(cell, among: state.fab.placed) else { return .failure(.railsChanged) }
-            }
-            layoutAfterUndo = layout
+        if !record.linksAfter.isEmpty || !record.linksBefore.isEmpty {
+            guard let layout = state.fab.layout else { return .failure(.linksChanged) }
+            let affected = record.linksBefore + record.linksAfter
+            let current = layout.links.filter { link in affected.contains { $0.from == link.from && $0.to == link.to } }
+            guard Set(current) == Set(record.linksAfter), record.linksBefore.allSatisfy({
+                !layout.footprint(of: $0.from, tools: state.fab.placed).isEmpty &&
+                !layout.footprint(of: $0.to, tools: state.fab.placed).isEmpty
+            }) else { return .failure(.linksChanged) }
         }
-        let railRefund = Double(record.newRails.count) * railCellCostYen
         // 装置の扱い
         let action: BuildUndoPlan.ToolAction
         switch record.tool {
@@ -3184,17 +3009,17 @@ extension Engine {
         case .fromStorage?:
             action = .toStorage
         case .moved(_, let fromOrigin, let fromRotation, _, _)?:
-            guard let tool = current, let layout = layoutAfterUndo else { return .failure(.toolMoved) }
+            guard let tool = current, let layout = state.fab.layout else { return .failure(.toolMoved) }
             let others = state.fab.placed.filter { $0.id != tool.id }
             guard layout.placed(tool, origin: fromOrigin, rotation: fromRotation, among: others) != nil
             else { return .failure(.toolMoved) }
             action = .moveBack(origin: fromOrigin, rotation: fromRotation)
         }
-        return .success(BuildUndoPlan(toolAction: action, railRefundYen: railRefund))
+        return .success(BuildUndoPlan(toolAction: action, linkRefundYen: record.linkYen))
     }
 
     /// 取り消しを適用する。作業用のコピーで全部行い、途中で失敗したら state は変えない。
-    /// 順序：新設セルの撤去（全額返金）→ 描き替えたセルを確定前へ（無償）→ 装置の処理
+    /// 順序：リンクの差分を戻して実支払額を返金し、装置の処理を行う
     @discardableResult
     static func undoBuild(state: inout GameState, record: BuildRecord) -> BuildUndoFailure? {
         let plan: BuildUndoPlan
@@ -3203,16 +3028,9 @@ extension Engine {
         case .failure(let block): return .blocked(block)
         }
         var working = state
-        for cell in record.newRails {
-            // 照合済みなのでセルはある。失敗はレール上のロットをストッカーへ移せない時だけ
-            guard removeRail(state: &working, at: cell.point) else { return .stockerFull }
-        }
-        for old in record.rewrittenBefore {
-            guard var cell = working.fab.layout?.railIndex[old.point] else { return .blocked(.railsChanged) }
-            cell.direction = old.direction
-            cell.kind = old.kind
-            guard setRail(state: &working, cell: cell) else { return .blocked(.railsChanged) }
-        }
+        working.fab.layout?.links.removeAll { record.linksAfter.contains($0) }
+        working.fab.layout?.links.append(contentsOf: record.linksBefore)
+        working.cashYen += record.linkYen
         if let change = record.tool {
             switch plan.toolAction {
             case .none:
@@ -3249,6 +3067,7 @@ extension Engine {
         guard state.fab.placed.contains(where: { $0.id == toolId }) else { return false }
         var working = state
         guard evacuatePortLots(state: &working, toolId: toolId) else { return false }
+        discardLinks(state: &working, toolId: toolId)
         working.fab.placed.removeAll { $0.id == toolId }
         working.cashYen += priceYen
         working.subsidy.totalInvestedYen = max(0, working.subsidy.totalInvestedYen - priceYen)

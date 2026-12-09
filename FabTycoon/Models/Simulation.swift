@@ -1,20 +1,10 @@
 import Foundation
 
 // MARK: - 1.0 シミュレーションコア（ロット単位の離散シミュレーション）
-// 設計書 design/redesign-1.0.md §1・§2.2・§4。P1 では搬送をレールではなく固定遅延（仮想搬送）で表す。
-// 処理済みロットは行き先の空きを待たず即座に出発し、ポートを空ける（実ファブの AMHS と同様。再入工程の循環待ちデッドロック回避）。
-// 収容は到着時に行う（空きポート → ストッカー → 搬送中のまま再試行）。
-// 投入はプル方式：先頭工程の装置に空きポートがあり、WIP 上限未満のときだけ1ロット投入する。
-// GameState は読むだけで、シミュレーション状態は SimCore 自身が保持する。乱数は使わない。
-// P2: layout を与えるとレール搬送モード（Layout.swift の RailGraph による BFS 経路）になる。
-// レール搬送はフロー型搬送（design/deadlock-fix-plan-2026-12-06.md 第3章）：レールは塞ぐ資源ではなく、
-// 1セル3分で必ず進む非ブロッキングの搬送路。待ちは行き先装置の前の列（経路の最終セルで progress 1）だけに集め、
-// 列から空きポートへは投入の古い順に入れる。出発・払い出し・投入は経路のある（閉塞していない）次工程の装置の
-// うちスコア（経路セル数×3分＋予想待ち）最小へ向かい、計量・ドライブスルー・ストッカー迂回・循環ループは使わない。
-// ロットが待つ相手は装置のポートにいるロットだけなので、待ちの連鎖は長さ2で止まり循環待ちは起きない（設計 §4）。
-// 旧方式（1セル1ロットのブロッキング）と撤去した調整の経緯は設計 §1.4 にまとめてある。
-// layout が nil なら従来の仮想搬送のまま（P1 の検証値はこの分岐に依存する）。
-// P3: SimSnapshot でセーブ（Fab.sim）と相互変換する。EMA 等の観測専用フィールドはシミュレーションの判断に使わない。
+// 製造と精算は1ゲーム分ずつ進める。フロア上では各リンクの方向・距離・方式から搬送を決め、
+// 出発時にキャリアの到着時刻を予約して装置のポートを空ける。到着後は行き先の列から投入順に収容する。
+// 行き先が満杯でもキャリアは予約時刻に解放される。ストッカーへの退避と回収には個別のリンクが必要。
+// layout が nil の仮想搬送はフロアを使わない既存の計測向け。SimSnapshot はオンライン・オフラインで共有する。
 
 // MARK: - エンティティ
 
@@ -71,7 +61,7 @@ struct ToolInstance: Codable, Equatable, Identifiable {
 enum LotLocation: Codable, Equatable {
     case entry
     case stocker
-    /// destinationToolId が nil なら出荷口行き
+    /// 残り時間 0 は行き先の待機列。固定設備行きは lot.destination で区別する。
     case inTransit(remainingGameMin: Double, destinationToolId: UUID?)
     /// レール上（P2）。cellIndex は lot.path のインデックス、progress はそのセル内の進み（1 で次セルへ）
     case rail(cellIndex: Int, progress: Double)
@@ -100,10 +90,13 @@ struct Lot: Codable, Equatable, Identifiable {
     var waitedGameMin: Double = 0
     /// 投入時点の学習枚数 W
     var learningWafersAtRelease: Double
-    /// レール上の経路（出発時に確定。始点・終点のセルを含む）
+    /// v4 からの移行時に残り時間を復元する旧経路
     var path: [GridPoint] = []
-    /// レール搬送の行き先
+    /// 搬送先
     var destination: LotDestination? = nil
+    var linkOrigin: LinkNode? = nil
+    var linkTravelMinutes: Double? = nil
+    var linkMode: TransportMode? = nil
     /// ストッカーの取り扱い完了時刻（これより前は払い出さない）
     var stockerHandlingUntilGameMin: Double = 0
 }
@@ -130,15 +123,32 @@ extension Lot {
         learningWafersAtRelease = try container.decode(Double.self, forKey: .learningWafersAtRelease)
         path = try container.decodeIfPresent([GridPoint].self, forKey: .path) ?? []
         destination = try container.decodeIfPresent(LotDestination.self, forKey: .destination)
+        linkOrigin = try container.decodeIfPresent(LinkNode.self, forKey: .linkOrigin)
+        linkMode = try container.decodeIfPresent(TransportMode.self, forKey: .linkMode)
+        linkTravelMinutes = try container.decodeIfPresent(Double.self, forKey: .linkTravelMinutes)
         stockerHandlingUntilGameMin = try container.decodeIfPresent(Double.self, forKey: .stockerHandlingUntilGameMin) ?? 0
     }
 }
 
-/// レール搬送の行き先（P2）
+/// 搬送先
 enum LotDestination: Codable, Equatable {
     case tool(UUID)
     case stocker
     case shipping
+}
+
+private extension LotDestination {
+    var toolId: UUID? {
+        if case .tool(let id) = self { return id }
+        return nil
+    }
+    var node: LinkNode {
+        switch self {
+        case .tool(let id): return .tool(id)
+        case .shipping: return .shipping
+        case .stocker: return .stocker
+        }
+    }
 }
 
 enum RailDirection: String, Codable, Equatable {
@@ -403,9 +413,9 @@ struct SimCore {
     /// 時間 EMA（throughputEMA・incomeEMA）の時定数（ゲーム分）
     static let rateEMATimeConstantGameMin: Double = 1_440
 
-    // MARK: レール搬送（P2）
+    // MARK: 搬送と停止検知
 
-    /// 1セルの通過時間（ゲーム分、§1.6）
+    /// v4 の経路を残り時間に換算する旧セル通過時間（ゲーム分）
     static let railCellGameMin: Double = 3
     /// デッドロック判定：WIP>0 かつこの時間「処理完了・出発・到着」が無い（§1.7）
     static let deadlockGameMin: Double = 60
@@ -419,32 +429,24 @@ struct SimCore {
         !lots.isEmpty && currentGameMin - lastProgressGameMin >= Self.deadlockGameMin
     }
 
-    /// レール上で停止しているロットのセル（詰まりのハイライト用）
     var deadlockCells: [GridPoint] {
-        var result: [GridPoint] = []
-        for id in lotReleaseOrder {
-            guard let lot = lots[id], case .rail(let index, let progress) = lot.location,
-                  progress >= 0.999, index < lot.path.count else { continue }
-            result.append(lot.path[index])
-        }
-        return result
+        tools.filter { tool in tool.ports.contains { $0.state == .done } }.map(\.origin)
     }
 
-    private var railGraph: RailGraph?
-    private var toolPortCells: [UUID: [GridPoint]] = [:]
-    private var entryPortCells: [GridPoint] = []
-    private var stockerPortCells: [GridPoint] = []
-    private var shippingPortCells: [GridPoint] = []
-    /// 経路キャッシュ（レイアウトは SimCore の中では変わらない）。空配列 = 経路なし
-    private var railPathCache: [RailPathKey: [GridPoint]] = [:]
-    /// R0 経路の点検を済ませたか（SimCore を作った後の最初の step で 1 回だけ走らせる。保存しない）
-    private var railRoutesChecked = false
+    private struct Trip {
+        var link: TransportLink
+        var minutes: Double
+        var toolIndex: Int?
+    }
+
+    private var outgoing: [LinkNode: [Trip]] = [:]
+    private var toolIndices: [UUID: Int] = [:]
 
     init(state: GameState) {
         self.init(state: state, tools: state.fab.equipment.map { ToolInstance(instance: $0) }, layout: nil)
     }
 
-    /// tools は配置済みの装置。layout が nil なら仮想搬送、あればレール搬送。
+    /// tools は配置済みの装置。layout が nil なら仮想搬送、あれば直接リンク搬送。
     /// knownPriceYen は呼び出し側が同じ state から計算済みの精算価格（nil なら derived から計算する）
     init(state: GameState, tools: [ToolInstance], layout: FloorLayout?, knownPriceYen: Double? = nil) {
         self.tools = tools
@@ -457,14 +459,17 @@ struct SimCore {
         if let layout = layout {
             stocker.origin = layout.stocker.origin
             stocker.capacity = layout.stocker.capacity
-            let graph = RailGraph(layout: layout)
-            railGraph = graph
-            for tool in tools {
-                toolPortCells[tool.id] = graph.portCells(footprint: layout.cells(of: tool))
+            for (index, tool) in tools.enumerated() { toolIndices[tool.id] = index }
+            for link in layout.links {
+                var target: Int?
+                if case .tool(let id) = link.to {
+                    guard let index = toolIndices[id] else { continue }
+                    target = index
+                }
+                let trip = Trip(link: link, minutes: max(1, ceil(layout.travelMinutes(for: link, tools: tools))),
+                                toolIndex: target)
+                outgoing[link.from, default: []].append(trip)
             }
-            entryPortCells = graph.portCells(footprint: layout.entryCells())
-            stockerPortCells = graph.portCells(footprint: layout.stockerCells())
-            shippingPortCells = graph.portCells(footprint: layout.shippingCells())
         }
     }
 
@@ -489,6 +494,7 @@ struct SimCore {
         incomeEMA = snapshot.incomeEMA
         cycleTimeEMA = snapshot.cycleTimeEMA
         learningWafersBase = snapshot.learningWafersBase
+        if layout != nil { recoverLegacyTrips() }
     }
 
     /// 現在の状態のスナップショット（lots は投入順）
@@ -521,22 +527,20 @@ struct SimCore {
         return core.snapshot()
     }
 
-    /// WIP 上限の運転点（付録 C.5）。仮想搬送は 200、レール搬送はレールセル数 ＋ 5 を [30, 200] に収める
-    /// （16×16 テンプレートはレール 40 セル → 45）
+    /// The starter's eleven connected tools support the previous 53-lot operating point.
     static func operatingWipCap(layout: FloorLayout?) -> Int {
-        guard let layout = layout else { return 200 }
-        return min(200, max(30, layout.rails.count + 5))
+        guard let layout else { return 200 }
+        var connected: Set<UUID> = []
+        for link in layout.links {
+            if case .tool(let id) = link.from { connected.insert(id) }
+            if case .tool(let id) = link.to { connected.insert(id) }
+        }
+        return min(200, max(30, 9 + 4 * connected.count))
     }
 
-    /// 新規ゲーム開始時のプリシードにかけるウォームアップ（ゲーム分、P6先行分）。
-    /// 創業時点で「既に流れていた仕掛かり」として進めた状態から始め、最初の売上体験を近づける。
-    /// 2026-12-06 デッドロック修正トラック（案B）でレール搬送をフロー型に差し替えた後の実測：
-    /// 空のラインでは初回ロット完了まで 4,678 ゲーム分（一直線テンプレート・レール 48 セル）。
-    /// W と開始後の初回完了 tick（dt 0.25）は W=3,500 → 478 tick、W=4,000 → 304 tick で、
-    /// 補間で開始後の初回完了が約 330 tick（400 tick 以内の売上発生に間に合う）になる 3,900 分を採った。
-    /// 空ライン初回完了（4,678 分）未満なので、ウォームアップ中にロットは完了しない。
-    /// この値はテンプレートと搬送方式の実測に合わせて調整する（経緯は design/deadlock-fix-plan-2026-12-06.md §7.1）
-    static let initialWarmUpGameMinutes = 3_900
+    /// 初期ラインの初回出荷は空の状態から 3,275 ゲーム分。2,500 分間の仕掛かりを
+    /// 引き継ぐと、創業後約 310 tick（実時間約 78 秒）で初回出荷を迎える。
+    static let initialWarmUpGameMinutes = 2_500
 
     /// 新規ゲーム専用の初期スナップショット（GameState.initial だけが使う。移行用の freshSnapshot は空のまま）。
     /// ウォームアップで投入されたロットは実在の仕掛かりとして残すが、統計と学習 W には数えない：
@@ -722,11 +726,11 @@ struct SimCore {
             tools[t].processingRemainderGameMin = 0
         }
 
-        // 3〜6. 出発・搬送・ストッカー払い出し・投入（layout が nil なら仮想搬送、あればレール搬送）
+        // 3〜6. 出発・搬送・ストッカー払い出し・投入（layout が nil なら仮想搬送、あれば直接リンク搬送）
         if layout == nil {
             stepVirtualTransport(models: models, routes: &routes)
         } else {
-            stepRailTransport(models: models, routes: &routes)
+            stepLinkTransport(models: models, routes: &routes)
         }
 
         // 7. 統計（稼働率 EMA・待ち時間）
@@ -865,460 +869,182 @@ struct SimCore {
         }
     }
 
-    // MARK: レール搬送（P2・フロー型搬送）
+    // MARK: Direct transport
 
-    /// 経路の端点（ポートセル群）
-    private enum RailEndpoint: Hashable {
-        case entry, stocker, shipping
-        case tool(Int)
-        case cell(GridPoint)
-    }
-
-    private struct RailPathKey: Hashable {
-        var from: RailEndpoint
-        var to: RailEndpoint
-    }
-
-    private struct RailCandidate {
-        var index: Int
-        var path: [GridPoint]
-        /// 経路セル数 × 3分 ＋ 予想待ち（P1 の score()）。候補同士の順位付けに使う
-        var score: Double
-    }
-
-    /// 経路の進み（progress）がセルを通り終えたとみなす下限（1/3 を 3 回足した丸め誤差を吸収する）
-    private static let railCellDoneThreshold = 1 - 1e-9
-
-    private static func toolId(of destination: LotDestination) -> UUID? {
-        if case .tool(let id) = destination { return id }
-        return nil
-    }
-
-    private func railPorts(_ endpoint: RailEndpoint) -> [GridPoint] {
-        switch endpoint {
-        case .entry: return entryPortCells
-        case .stocker: return stockerPortCells
-        case .shipping: return shippingPortCells
-        case .tool(let index): return toolPortCells[tools[index].id] ?? []
-        case .cell(let point): return [point]
-        }
-    }
-
-    /// BFS 最短経路（キャッシュつき）。経路が無ければ nil
-    private mutating func railPath(from: RailEndpoint, to: RailEndpoint) -> [GridPoint]? {
-        let key = RailPathKey(from: from, to: to)
-        if let cached = railPathCache[key] {
-            return cached.isEmpty ? nil : cached
-        }
-        let path = railGraph?.shortestPath(from: railPorts(from), to: Set(railPorts(to))) ?? []
-        railPathCache[key] = path
-        return path.isEmpty ? nil : path
-    }
-
-    /// レール上で装置へ向かうロット数（装置ごと。列に並んでいるロットを含む）と、ストッカーへ向かうロット数
-    private func railInbound() -> (tools: [UUID: Int], stocker: Int) {
-        var counts: [UUID: Int] = [:]
-        var stockerCount = 0
+    /// Already dispatched loads keep their booked arrival when a link is edited.
+    /// Old rail loads finish their remaining journey without occupying a carrier.
+    private mutating func recoverLegacyTrips() {
         for id in lotReleaseOrder {
-            guard let lot = lots[id], case .rail = lot.location else { continue }
-            switch lot.destination {
-            case .tool(let toolId)?: counts[toolId, default: 0] += 1
-            case .stocker?: stockerCount += 1
-            case .shipping?, nil: break
-            }
-        }
-        return (counts, stockerCount)
-    }
-
-    private func hasTools(process: ProcessType, nodeId: String, models: [EquipmentModel?]) -> Bool {
-        models.contains { model in
-            guard let model = model else { return false }
-            return model.process == process && model.supports(nodeId: nodeId)
-        }
-    }
-
-    /// 閉塞した装置：この step の出発フェーズで処理済みロットの行き先が見つからず（noDestinationTools）、
-    /// 全ポートが処理済みのもの。候補から外し、その列のロットは付け替える（設計 §3.3）。
-    /// noDestinationTools は所属を調べるだけで、反復しない
-    private func isBlocked(_ index: Int, noDestinationTools: Set<Int>) -> Bool {
-        noDestinationTools.contains(index) && tools[index].ports.allSatisfy { $0.state == .done }
-    }
-
-    /// 工程 process・ノード nodeId を処理でき、from から経路があり、閉塞していない装置（tool index 順）
-    private mutating func railCandidates(process: ProcessType, nodeId: String, from: RailEndpoint,
-                                         noDestinationTools: Set<Int>,
-                                         models: [EquipmentModel?], inbound: [UUID: Int]) -> [RailCandidate] {
-        var result: [RailCandidate] = []
-        for index in tools.indices {
-            guard let model = models[index], model.process == process, model.supports(nodeId: nodeId) else { continue }
-            guard !isBlocked(index, noDestinationTools: noDestinationTools) else { continue }
-            guard let path = railPath(from: from, to: .tool(index)) else { continue }
-            let wait = score(index, models: models, inbound: inbound)
-            result.append(RailCandidate(index: index, path: path,
-                                        score: Double(path.count) * Self.railCellGameMin + wait))
-        }
-        return result
-    }
-
-    /// スコア（経路セル数 × 3分 ＋ 予想待ち）最小の候補（同点は tool index 順）。
-    /// 予想待ちのみの順位付けも試したが定常スループットは同等（7.90 WPH）だったため、近い装置が選ばれる合計に戻した
-    /// （成膜の台間偏り 88.8% / 98.2% は残課題）
-    private static func bestCandidate(_ candidates: [RailCandidate]) -> RailCandidate? {
-        var best: RailCandidate?
-        for candidate in candidates {
-            if let current = best, candidate.score >= current.score { continue }
-            best = candidate
-        }
-        return best
-    }
-
-    /// cell が行き先 destination のポートセルか（経路の終点の点検用）。
-    /// 装置が tools に無ければ toolPortCells に無いので false
-    private func railCell(_ cell: GridPoint, isPortOf destination: LotDestination) -> Bool {
-        switch destination {
-        case .tool(let id): return toolPortCells[id]?.contains(cell) ?? false
-        case .stocker: return stockerPortCells.contains(cell)
-        case .shipping: return shippingPortCells.contains(cell)
-        }
-    }
-
-    /// R0 の点検：path[index...] の各セルがレールにあり、隣同士が RailGraph.exits でつながり、
-    /// 終点が行き先（tools にある装置・ストッカー・出荷口）のポートセルであること
-    private func railRouteIsValid(_ lot: Lot, from index: Int) -> Bool {
-        guard let graph = railGraph, index >= 0, index < lot.path.count,
-              let destination = lot.destination else { return false }
-        for i in index..<lot.path.count {
-            guard graph.cells[lot.path[i]] != nil else { return false }
-            if i + 1 < lot.path.count {
-                let next = lot.path[i + 1]
-                guard graph.exits(of: lot.path[i]).contains(where: { $0.to == next }) else { return false }
-            }
-        }
-        return railCell(lot.path[lot.path.count - 1], isPortOf: destination)
-    }
-
-    /// 付け替え（設計 §3.3）：現在セル cell から、手順 3 と同じ選び方（出荷が残っていなければ出荷口、
-    /// 次工程があれば経路のある閉塞していない候補のうちスコア最小）で経路を引き直す。候補が無ければ
-    /// ストッカーへの経路があればストッカーへ（満杯ならポートセルで待つだけで他を塞がないので空きは問わない）。
-    /// どちらも無ければ何もせず false（呼び出し側は列のまま待たせる）。progress は新しい経路の先頭セルでの進み
-    @discardableResult
-    private mutating func rerouteRailLot(_ lotId: UUID, from cell: GridPoint, progress: Double,
-                                         noDestinationTools: Set<Int>, models: [EquipmentModel?],
-                                         routes: inout [String: RouteInfo]) -> Bool {
-        guard var lot = lots[lotId] else { return false }
-        let route = Self.routeInfo(nodeId: lot.nodeId, lithoClass: lot.lithoClass, cache: &routes)
-        var choice: (path: [GridPoint], destination: LotDestination)?
-        if lot.stepIndex >= route.steps.count {
-            if let path = railPath(from: .cell(cell), to: .shipping) {
-                choice = (path: path, destination: .shipping)
-            }
-        } else {
-            let inbound = railInbound().tools
-            let candidates = railCandidates(process: route.steps[lot.stepIndex], nodeId: lot.nodeId,
-                                            from: .cell(cell), noDestinationTools: noDestinationTools,
-                                            models: models, inbound: inbound)
-            if let best = Self.bestCandidate(candidates) {
-                choice = (path: best.path, destination: .tool(tools[best.index].id))
-            }
-        }
-        if choice == nil, let path = railPath(from: .cell(cell), to: .stocker) {
-            choice = (path: path, destination: .stocker)
-        }
-        guard let chosen = choice else { return false }
-        lot.path = chosen.path
-        lot.location = .rail(cellIndex: 0, progress: progress)
-        lot.destination = chosen.destination
-        lot.destinationToolId = Self.toolId(of: chosen.destination)
-        lots[lotId] = lot
-        return true
-    }
-
-    /// R0 経路の点検（設計 §3.3）。SimCore を作った後の最初の step で 1 回だけ走る。
-    /// 経路が崩れたレール上のロット（セーブ復元・レールの描き替え・装置の撤去の直後）を現在セルから付け替える。
-    /// 現在セル自体がレールで無ければストッカーへ手運びし、満杯なら廃棄する（reconciledSnapshot と同じ扱い）。
-    /// 付け替え先も無ければ、現在セルを最終セルとする列（progress 1）のまま待たせる
-    private mutating func checkRailRoutes(models: [EquipmentModel?], routes: inout [String: RouteInfo]) {
-        var scrappedIds: Set<UUID> = []
-        for lotId in lotReleaseOrder {
-            guard var lot = lots[lotId], case .rail(let index, let progress) = lot.location else { continue }
-            if railRouteIsValid(lot, from: index) { continue }
-            if index >= 0, index < lot.path.count, railGraph?.cells[lot.path[index]] != nil {
-                let cell = lot.path[index]
-                if !rerouteRailLot(lotId, from: cell, progress: progress, noDestinationTools: [],
-                                   models: models, routes: &routes) {
-                    lot.path = [cell]
-                    lot.location = .rail(cellIndex: 0, progress: 1)
-                    lots[lotId] = lot
-                }
-                continue
-            }
-            // 現在セルがレールで無い：ストッカーへ手運び（満杯なら廃棄）
-            if stocker.lotIds.count < stocker.capacity {
-                stocker.lotIds.append(lotId)
-                lot.location = .stocker
-                lot.stockerHandlingUntilGameMin = currentGameMin + stocker.handlingGameMin
+            guard var lot = lots[id] else { continue }
+            let remaining: Double
+            switch lot.location {
+            case .rail(let index, let progress):
+                remaining = max(0, ceil((Double(lot.path.count) - Double(max(0, index)) - progress) * Self.railCellGameMin))
                 lot.path = []
-                lot.destination = nil
-                lot.destinationToolId = nil
-                lots[lotId] = lot
-            } else {
-                lots[lotId] = nil
-                scrappedIds.insert(lotId)
+            case .inTransit(let time, let target):
+                if lot.linkOrigin != nil, case .tool(let dest)? = lot.destination, toolIndices[dest] != nil { continue }
+                if lot.linkOrigin != nil, lot.destination == .shipping || lot.destination == .stocker { continue }
+                remaining = max(0, time)
+                if lot.destination == nil { lot.destination = target.map(LotDestination.tool) ?? .shipping }
+            default: continue
             }
-        }
-        if !scrappedIds.isEmpty {
-            lotReleaseOrder.removeAll { scrappedIds.contains($0) }
+            if lot.destination == nil { lot.destination = lot.destinationToolId.map(LotDestination.tool) ?? .stocker }
+            if case .tool(let target)? = lot.destination, toolIndices[target] == nil { lot.destination = .stocker }
+            lot.destinationToolId = lot.destination?.toolId
+            lot.location = .inTransit(remainingGameMin: remaining, destinationToolId: lot.destinationToolId)
+            lots[id] = lot
         }
     }
 
-    /// 出発間隔のルール用：経路の先頭セル（index 0）にいて、まだそのセルを通り終えていない（progress < 1）
-    /// ロットの先頭セル。所属を調べるだけで、反復しない
-    private func railDepartingCells() -> Set<GridPoint> {
-        var cells = Set<GridPoint>()
+    private func trip(from source: LinkNode, process: ProcessType?, nodeId: String,
+                      models: [EquipmentModel?], inbound: [UUID: Int]) -> Trip? {
+        var best: Trip?
+        var bestScore = Double.infinity
+        var fallback: Trip?
+        for candidate in outgoing[source] ?? [] {
+            if candidate.link.to == .stocker { fallback = candidate; continue }
+            guard let process else {
+                if candidate.link.to == .shipping { return candidate }
+                continue
+            }
+            guard let t = candidate.toolIndex, let model = models[t],
+                  model.process == process, model.supports(nodeId: nodeId) else { continue }
+            let total = candidate.minutes + score(t, models: models, inbound: inbound)
+            if total < bestScore { best = candidate; bestScore = total }
+        }
+        // Drop-off and collection require separate, directed stocker links.
+        if let best { return best }
+        guard let fallback, source != .stocker else { return nil }
+        // Release only if the buffer also has a way to the required first process.
+        if source == .entry {
+            guard let process, (outgoing[.stocker] ?? []).contains(where: { trip in
+                guard let index = trip.toolIndex, let model = models[index] else { return false }
+                return model.process == process && model.supports(nodeId: nodeId)
+            }) else { return nil }
+        }
+        return fallback
+    }
+
+    private struct Lane: Hashable {
+        var from: LinkNode
+        var to: LinkNode
+    }
+
+    private mutating func dispatch(_ lot: inout Lot, on trip: Trip,
+                                   bookings: inout [Lane: [Double]], inbound: inout [UUID: Int]) {
+        let lane = Lane(from: trip.link.from, to: trip.link.to)
+        var times = bookings[lane] ?? []
+        let capacity = max(1, trip.link.mode.capacity)
+        // The latest C arrivals bound the next availability of C dedicated carriers.
+        // A reservation has a finite deadline and releases the source port immediately.
+        let delay = times.count < capacity ? 0 : times[times.count - capacity]
+        let remaining = delay + trip.minutes
+        times.append(remaining)
+        times.sort()
+        bookings[lane] = times
+        let destination: LotDestination
+        switch trip.link.to {
+        case .tool(let id): destination = .tool(id); inbound[id, default: 0] += 1
+        case .stocker: destination = .stocker
+        case .shipping: destination = .shipping
+        case .entry: return
+        }
+        lot.destination = destination
+        lot.destinationToolId = destination.toolId
+        lot.linkOrigin = trip.link.from
+        lot.linkTravelMinutes = trip.minutes
+        lot.linkMode = trip.link.mode
+        lot.location = .inTransit(remainingGameMin: remaining, destinationToolId: destination.toolId)
+        lastProgressGameMin = currentGameMin
+    }
+
+    private mutating func stepLinkTransport(models: [EquipmentModel?], routes: inout [String: RouteInfo]) {
+        var inbound: [UUID: Int] = [:]
+        var bookings: [Lane: [Double]] = [:]
+        var shipped: Set<UUID> = []
+        // Arrival queues are serviced in release order. Zero-time lots reserve no carrier.
         for id in lotReleaseOrder {
-            guard let lot = lots[id], case .rail(let index, let progress) = lot.location,
-                  index == 0, progress < Self.railCellDoneThreshold, let first = lot.path.first else { continue }
-            cells.insert(first)
-        }
-        return cells
-    }
-
-    /// 手順 3〜6 のレール搬送（フロー型搬送、design/deadlock-fix-plan-2026-12-06.md 第3章）。
-    /// レールは 1 セル 1 ロットで塞ぐ資源ではなく、1 セル 3 分で必ず進む非ブロッキングの搬送路として扱う。
-    /// 待ちは行き先装置の前の列（経路の最終セルで progress 1）だけに集め、列のロットは他のロットを塞がない。
-    /// 待ちの相手は「装置のポートにいるロット」だけで、ポートのロットは時間と静的な行き先の有無しか待たないので、
-    /// 待ちの連鎖は 列 → 待機ポート → 処理中 の長さ 2 で止まり、循環待ちは起きない（設計 §4）。
-    /// R0：SimCore を作った後の最初の step だけ、レール上のロットの経路を点検して崩れたものを付け替える。
-    /// 3 出発：処理済みロットは、出荷が残っていなければ出荷口（無ければ空きのあるストッカー）、次工程があれば
-    ///   経路のある閉塞していない候補のうちスコア最小へ、先頭セルの空きを見ずに出発する。経路のある候補が無く
-    ///   工程の装置自体はあればストッカーへ。行き先が決まらなかった装置は noDestinationTools に入れる。
-    /// 4 移動：最終セルより手前は前のセルの占有を見ずに進む。最終セルを通り終えたら、出荷口行きは精算、
-    ///   ストッカー行きは空きがあれば収容（満杯ならポートセルで待つ）、装置行きはその装置の列に入る。
-    ///   列は投入の古い順（lotReleaseOrder）に空きポートの小さい index から入れる。行き先が閉塞した装置なら付け替える。
-    /// 5 払い出し：取り扱い時間の過ぎたロットを計量なしで出す。6 投入：WIP 上限未満で 1 ロット。
-    ///   5・6 とも出発間隔のルール（同じ先頭セルから出てまだ index 0 にいるロットがいれば出さない）で 3 分に 1 ロット。
-    /// 判断に使う反復は tools の index 順・lotReleaseOrder 順・stocker.lotIds 順だけで、乱数は使わない。
-    private mutating func stepRailTransport(models: [EquipmentModel?], routes: inout [String: RouteInfo]) {
-        // R0. 経路の点検（SimCore を作った後の最初の step だけ）
-        if !railRoutesChecked {
-            railRoutesChecked = true
-            checkRailRoutes(models: models, routes: &routes)
-        }
-
-        // この step の出発フェーズで処理済みロットの行き先が見つからなかった装置（保存しない。毎 step 作り直す）
-        var noDestinationTools: Set<Int> = []
-
-        // 3. 出発（装置の index 順、ポートの index 順）。行き先が決まれば無条件で出発する
-        let inboundState = railInbound()
-        var inbound = inboundState.tools
-        var stockerInbound = inboundState.stocker
-        for t in tools.indices {
-            for p in tools[t].ports.indices where tools[t].ports[p].state == .done {
-                guard let lotId = tools[t].ports[p].lotId, var lot = lots[lotId] else { continue }
-                let route = Self.routeInfo(nodeId: lot.nodeId, lithoClass: lot.lithoClass, cache: &routes)
-                let stockerHasRoom = stocker.lotIds.count + stockerInbound < stocker.capacity
-                var choice: (path: [GridPoint], destination: LotDestination)?
-                if lot.stepIndex >= route.steps.count {
-                    if let path = railPath(from: .tool(t), to: .shipping) {
-                        choice = (path: path, destination: .shipping)
-                    } else if stockerHasRoom, let path = railPath(from: .tool(t), to: .stocker) {
-                        choice = (path: path, destination: .stocker)
-                    }
-                } else {
-                    let process = route.steps[lot.stepIndex]
-                    let candidates = railCandidates(process: process, nodeId: lot.nodeId, from: .tool(t),
-                                                    noDestinationTools: noDestinationTools,
-                                                    models: models, inbound: inbound)
-                    if let best = Self.bestCandidate(candidates) {
-                        choice = (path: best.path, destination: .tool(tools[best.index].id))
-                    } else if hasTools(process: process, nodeId: lot.nodeId, models: models), stockerHasRoom,
-                              let detour = railPath(from: .tool(t), to: .stocker) {
-                        // 経路のある装置は無いが装置自体はある：ストッカーへ退避
-                        choice = (path: detour, destination: .stocker)
-                    }
-                }
-                guard let chosen = choice else {
-                    // 行き先なし：.done のままポートに留まる
-                    noDestinationTools.insert(t)
+            guard var lot = lots[id], case .inTransit(let time, let target) = lot.location,
+                  let destination = lot.destination else { continue }
+            let remaining = max(0, time - 1)
+            if time > 0 { lastProgressGameMin = currentGameMin }
+            if remaining == 0 {
+                switch destination {
+                case .shipping:
+                    settle(lot)
+                    shipped.insert(id)
+                    lots[id] = nil
                     continue
-                }
-                lot.location = .rail(cellIndex: 0, progress: 0)
-                lot.path = chosen.path
-                lot.destination = chosen.destination
-                lot.destinationToolId = Self.toolId(of: chosen.destination)
-                lots[lotId] = lot
-                tools[t].ports[p] = LoadPort(lotId: nil)
-                switch chosen.destination {
-                case .tool(let id): inbound[id, default: 0] += 1
-                case .stocker: stockerInbound += 1
-                case .shipping: break
-                }
-                lastProgressGameMin = currentGameMin
-            }
-        }
-
-        // 4a. 移動・到着（投入順に 1 セル/3 分。前のセルの占有は見ない）
-        let railIds = lotReleaseOrder.filter {
-            if case .rail? = lots[$0]?.location { return true }
-            return false
-        }
-        var shippedIds: Set<UUID> = []
-        for lotId in railIds {
-            guard var lot = lots[lotId], case .rail(let index, let progressBefore) = lot.location,
-                  index >= 0, index < lot.path.count else { continue }
-            let progress = progressBefore + 1 / Self.railCellGameMin
-            let last = lot.path.count - 1
-            if index < last {
-                if progress < Self.railCellDoneThreshold {
-                    lot.location = .rail(cellIndex: index, progress: progress)
-                } else {
-                    lot.location = .rail(cellIndex: index + 1, progress: max(0, progress - 1))
-                }
-                lots[lotId] = lot
-                continue
-            }
-            // 最終セルも 3 分かけて通る
-            if progress < Self.railCellDoneThreshold {
-                lot.location = .rail(cellIndex: index, progress: progress)
-                lots[lotId] = lot
-                continue
-            }
-            let cell = lot.path[index]
-            lot.location = .rail(cellIndex: index, progress: 1)
-            guard let destination = lot.destination, railCell(cell, isPortOf: destination) else {
-                // 行き先なし、または終点が行き先のポートでない（通常は起きない）：付け替え、できなければ待つ
-                lots[lotId] = lot
-                if !rerouteRailLot(lotId, from: cell, progress: 0, noDestinationTools: noDestinationTools,
-                                   models: models, routes: &routes) {
-                    lots[lotId]?.waitedGameMin += 1
-                }
-                continue
-            }
-            switch destination {
-            case .shipping:
-                lastProgressGameMin = currentGameMin
-                settle(lot)
-                shippedIds.insert(lotId)
-                lots[lotId] = nil
-                continue
-            case .stocker:
-                if stocker.lotIds.count < stocker.capacity {
-                    stocker.lotIds.append(lotId)
+                case .stocker where stocker.lotIds.count < stocker.capacity:
+                    stocker.lotIds.append(id)
                     lot.location = .stocker
                     lot.stockerHandlingUntilGameMin = currentGameMin + stocker.handlingGameMin
-                    lot.path = []
+                case .tool(let toolId):
+                    if let t = toolIndices[toolId], let p = tools[t].ports.firstIndex(where: { $0.state == .empty }) {
+                        tools[t].ports[p] = LoadPort(lotId: id, state: .waiting, remainingGameMin: 0)
+                        lot.location = .port(toolId: toolId, portIndex: p)
+                    }
+                default: break
+                }
+                if case .inTransit = lot.location {
+                    lot.waitedGameMin += 1
+                } else {
+                    lot.linkOrigin = nil
+                    lot.linkTravelMinutes = nil
+                    lot.linkMode = nil
                     lot.destination = nil
                     lot.destinationToolId = nil
+                    lots[id] = lot
                     lastProgressGameMin = currentGameMin
-                } else {
-                    // ストッカーが満杯：ポートセルで待つ（他のロットを塞がない）
-                    lot.waitedGameMin += 1
+                    continue
                 }
-            case .tool:
-                // 装置前の列に入る（ポートへは 4b で投入の古い順に入れる）
-                break
+            } else if let from = lot.linkOrigin {
+                bookings[Lane(from: from, to: destination.node), default: []].append(remaining)
             }
-            lots[lotId] = lot
+            if let target { inbound[target, default: 0] += 1 }
+            lot.location = .inTransit(remainingGameMin: remaining, destinationToolId: target)
+            lots[id] = lot
         }
-        if !shippedIds.isEmpty {
-            lotReleaseOrder.removeAll { shippedIds.contains($0) }
-        }
+        if !shipped.isEmpty { lotReleaseOrder.removeAll { shipped.contains($0) } }
+        for lane in bookings.keys { bookings[lane]?.sort() }
 
-        // 4b. 列からポートへ（投入の古い順に、行き先装置の空きポートの小さい index から）
-        var toolIndexById: [UUID: Int] = [:]
-        for t in tools.indices where toolIndexById[tools[t].id] == nil {
-            toolIndexById[tools[t].id] = t
-        }
-        for lotId in lotReleaseOrder {
-            guard var lot = lots[lotId], case .rail(let index, let progress) = lot.location,
-                  index >= 0, index == lot.path.count - 1, progress >= Self.railCellDoneThreshold,
-                  case .tool(let destId)? = lot.destination, let t = toolIndexById[destId],
-                  railCell(lot.path[index], isPortOf: .tool(destId)) else { continue }
-            if let p = tools[t].ports.firstIndex(where: { $0.state == .empty }) {
-                tools[t].ports[p] = LoadPort(lotId: lotId, state: .waiting, remainingGameMin: 0)
-                lot.location = .port(toolId: destId, portIndex: p)
-                lot.path = []
-                lot.destination = nil
-                lot.destinationToolId = nil
-                lots[lotId] = lot
-                lastProgressGameMin = currentGameMin
-            } else if isBlocked(t, noDestinationTools: noDestinationTools),
-                      rerouteRailLot(lotId, from: lot.path[index], progress: 0,
-                                     noDestinationTools: noDestinationTools, models: models, routes: &routes) {
-                // 行き先が閉塞した装置：付け替えた
-            } else {
-                lots[lotId]?.waitedGameMin += 1
+        for t in tools.indices {
+            for p in tools[t].ports.indices where tools[t].ports[p].state == .done {
+                guard let id = tools[t].ports[p].lotId, var lot = lots[id] else { continue }
+                let route = Self.routeInfo(nodeId: lot.nodeId, lithoClass: lot.lithoClass, cache: &routes)
+                let process = route.steps.indices.contains(lot.stepIndex) ? route.steps[lot.stepIndex] : nil
+                guard let next = trip(from: .tool(tools[t].id), process: process, nodeId: lot.nodeId,
+                                      models: models, inbound: inbound) else { continue }
+                dispatch(&lot, on: next, bookings: &bookings, inbound: &inbound)
+                lots[id] = lot
+                tools[t].ports[p] = LoadPort(lotId: nil)
             }
         }
-
-        // 5. ストッカー払い出し（stocker.lotIds の順。取り扱い時間の経過後、計量なしで、
-        //    出荷が残っていなければ出荷口、次工程があれば経路のある閉塞していない候補のうちスコア最小へ）
-        inbound = railInbound().tools
-        var departingCells = railDepartingCells()
-        let stockedIds = stocker.lotIds
-        for lotId in stockedIds {
-            guard var lot = lots[lotId], currentGameMin >= lot.stockerHandlingUntilGameMin else { continue }
+        for id in stocker.lotIds {
+            guard var lot = lots[id], currentGameMin >= lot.stockerHandlingUntilGameMin else { continue }
             let route = Self.routeInfo(nodeId: lot.nodeId, lithoClass: lot.lithoClass, cache: &routes)
-            var choice: (path: [GridPoint], destination: LotDestination)?
-            if lot.stepIndex >= route.steps.count {
-                if let path = railPath(from: .stocker, to: .shipping) {
-                    choice = (path: path, destination: .shipping)
-                }
-            } else {
-                let candidates = railCandidates(process: route.steps[lot.stepIndex], nodeId: lot.nodeId, from: .stocker,
-                                                noDestinationTools: noDestinationTools,
-                                                models: models, inbound: inbound)
-                if let best = Self.bestCandidate(candidates) {
-                    choice = (path: best.path, destination: .tool(tools[best.index].id))
-                }
-            }
-            // 出発間隔：同じ先頭セルから出てまだ index 0 にいるロットがいれば、この step は出さない
-            guard let chosen = choice, let first = chosen.path.first, !departingCells.contains(first) else { continue }
-            lot.location = .rail(cellIndex: 0, progress: 0)
-            lot.path = chosen.path
-            lot.destination = chosen.destination
-            lot.destinationToolId = Self.toolId(of: chosen.destination)
-            lots[lotId] = lot
-            departingCells.insert(first)
-            if let id = Self.toolId(of: chosen.destination) {
-                inbound[id, default: 0] += 1
-            }
-            stocker.lotIds.removeAll { $0 == lotId }
+            let process = route.steps.indices.contains(lot.stepIndex) ? route.steps[lot.stepIndex] : nil
+            guard let next = trip(from: .stocker, process: process, nodeId: lot.nodeId,
+                                  models: models, inbound: inbound) else { continue }
+            dispatch(&lot, on: next, bookings: &bookings, inbound: &inbound)
+            lots[id] = lot
+            stocker.lotIds.removeAll { $0 == id }
         }
 
-        // 6. 投入（WIP 上限未満で、先頭工程の装置のうち投入口から経路がある閉塞していない候補のスコア最小へ 1 ロット。
-        //    出発間隔のルールで投入口ポートセルから 3 分に 1 ロットまで。排出モードでは止める）
-        if releasesEnabled && lots.count < wipCap {
-            inbound = railInbound().tools
-            let route = Self.routeInfo(nodeId: releaseNodeId, lithoClass: releaseLithoClass, cache: &routes)
-            if let firstStep = route.steps.first {
-                let candidates = railCandidates(process: firstStep, nodeId: releaseNodeId, from: .entry,
-                                                noDestinationTools: noDestinationTools,
-                                                models: models, inbound: inbound)
-                if let best = Self.bestCandidate(candidates), let first = best.path.first,
-                   !departingCells.contains(first) {
-                    nextLotSerial += 1
-                    let destId = tools[best.index].id
-                    let lot = Lot(
-                        id: Self.lotId(serial: nextLotSerial),
-                        nodeId: releaseNodeId,
-                        productId: releaseProductId,
-                        lithoClass: releaseLithoClass,
-                        wafers: Self.lotWafers,
-                        location: .rail(cellIndex: 0, progress: 0),
-                        destinationToolId: destId,
-                        releasedAtGameMin: currentGameMin,
-                        learningWafersAtRelease: learningWafersBase + stats.releasedWafers,
-                        path: best.path,
-                        destination: .tool(destId)
-                    )
-                    lots[lot.id] = lot
-                    lotReleaseOrder.append(lot.id)
-                    stats.releasedWafers += Double(Self.lotWafers)
-                    stats.releasedLots += 1
-                }
-            }
-        }
+        guard releasesEnabled, lots.count < wipCap else { return }
+        let route = Self.routeInfo(nodeId: releaseNodeId, lithoClass: releaseLithoClass, cache: &routes)
+        guard let first = route.steps.first,
+              let next = trip(from: .entry, process: first, nodeId: releaseNodeId,
+                              models: models, inbound: inbound) else { return }
+        nextLotSerial += 1
+        var lot = Lot(id: Self.lotId(serial: nextLotSerial), nodeId: releaseNodeId, productId: releaseProductId,
+                      lithoClass: releaseLithoClass, location: .entry, releasedAtGameMin: currentGameMin,
+                      learningWafersAtRelease: learningWafersBase + stats.releasedWafers)
+        dispatch(&lot, on: next, bookings: &bookings, inbound: &inbound)
+        lots[lot.id] = lot
+        lotReleaseOrder.append(lot.id)
+        stats.releasedWafers += Double(Self.lotWafers)
+        stats.releasedLots += 1
     }
 
     // MARK: 詰まり解消（§1.7）
@@ -1349,6 +1075,9 @@ struct SimCore {
                 lot.location = .stocker
                 lot.stockerHandlingUntilGameMin = currentGameMin + stocker.handlingGameMin
                 lot.path = []
+                lot.linkOrigin = nil
+                lot.linkTravelMinutes = nil
+                lot.linkMode = nil
                 lot.destination = nil
                 lot.destinationToolId = nil
                 lots[lotId] = lot

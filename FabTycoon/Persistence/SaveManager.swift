@@ -97,6 +97,15 @@ struct SaveManager {
                 // v3 → v4：フロアをテンプレートで再構成し、シミュレーション状態を作る（§7.2）
                 Engine.migrateToLayout(state: &state)
             }
+            if originalVersion == 4, var layout = state.fab.layout {
+                layout.connectProduction(tools: state.fab.placed, migrate: true)
+                state.fab.layout = layout
+                if state.fab.sim != nil {
+                    var core = Engine.reconciledSim(state: &state)
+                    core.wipCap = SimCore.operatingWipCap(layout: layout)
+                    state.fab.sim = core.snapshot()
+                }
+            }
             state.schemaVersion = GameState.currentSchemaVersion
         }
         return state

@@ -35,13 +35,15 @@
 		B10000000000000000000026 /* GoalStrip.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000026 /* GoalStrip.swift */; };
 		B10000000000000000000027 /* QuickActionChips.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000027 /* QuickActionChips.swift */; };
 		B10000000000000000000028 /* BannerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000028 /* BannerView.swift */; };
+		B10000000000000000000032 /* FieldNoteToast.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000032 /* FieldNoteToast.swift */; };
+		B10000000000000000000033 /* MarketEventToast.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000033 /* MarketEventToast.swift */; };
 		B10000000000000000000029 /* ManageCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000029 /* ManageCard.swift */; };
 		B1000000000000000000002A /* EntryCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000000000000000000002A /* EntryCard.swift */; };
 		B1000000000000000000002B /* ShippingCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000000000000000000002B /* ShippingCard.swift */; };
 		B1000000000000000000002C /* ResearchCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000000000000000000002C /* ResearchCard.swift */; };
 		B1000000000000000000002D /* SubsidyCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000000000000000000002D /* SubsidyCard.swift */; };
 		B1000000000000000000002E /* DefectCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000000000000000000002E /* DefectCard.swift */; };
-		B10000000000000000000021 /* RailCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000021 /* RailCard.swift */; };
+		B10000000000000000000021 /* StockerCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000021 /* StockerCard.swift */; };
 		B10000000000000000000020 /* LotCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000020 /* LotCard.swift */; };
 /* End PBXBuildFile section */
 
@@ -75,13 +77,15 @@
 		A10000000000000000000026 /* GoalStrip.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GoalStrip.swift; sourceTree = "<group>"; };
 		A10000000000000000000027 /* QuickActionChips.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuickActionChips.swift; sourceTree = "<group>"; };
 		A10000000000000000000028 /* BannerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BannerView.swift; sourceTree = "<group>"; };
+		A10000000000000000000032 /* FieldNoteToast.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FieldNoteToast.swift; sourceTree = "<group>"; };
+		A10000000000000000000033 /* MarketEventToast.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MarketEventToast.swift; sourceTree = "<group>"; };
 		A10000000000000000000029 /* ManageCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ManageCard.swift; sourceTree = "<group>"; };
 		A1000000000000000000002A /* EntryCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EntryCard.swift; sourceTree = "<group>"; };
 		A1000000000000000000002B /* ShippingCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShippingCard.swift; sourceTree = "<group>"; };
 		A1000000000000000000002C /* ResearchCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ResearchCard.swift; sourceTree = "<group>"; };
 		A1000000000000000000002D /* SubsidyCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SubsidyCard.swift; sourceTree = "<group>"; };
 		A1000000000000000000002E /* DefectCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DefectCard.swift; sourceTree = "<group>"; };
-		A10000000000000000000021 /* RailCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RailCard.swift; sourceTree = "<group>"; };
+		A10000000000000000000021 /* StockerCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StockerCard.swift; sourceTree = "<group>"; };
 		A10000000000000000000020 /* LotCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LotCard.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -166,13 +170,15 @@
 				A10000000000000000000026 /* GoalStrip.swift */,
 				A10000000000000000000027 /* QuickActionChips.swift */,
 				A10000000000000000000028 /* BannerView.swift */,
+				A10000000000000000000032 /* FieldNoteToast.swift */,
+				A10000000000000000000033 /* MarketEventToast.swift */,
 				A10000000000000000000029 /* ManageCard.swift */,
 				A1000000000000000000002A /* EntryCard.swift */,
 				A1000000000000000000002B /* ShippingCard.swift */,
 				A1000000000000000000002C /* ResearchCard.swift */,
 				A1000000000000000000002D /* SubsidyCard.swift */,
 				A1000000000000000000002E /* DefectCard.swift */,
-				A10000000000000000000021 /* RailCard.swift */,
+				A10000000000000000000021 /* StockerCard.swift */,
 				A10000000000000000000020 /* LotCard.swift */,
 				A10000000000000000000012 /* StatsView.swift */,
 			);
@@ -280,13 +286,15 @@
 				B10000000000000000000026 /* GoalStrip.swift in Sources */,
 				B10000000000000000000027 /* QuickActionChips.swift in Sources */,
 				B10000000000000000000028 /* BannerView.swift in Sources */,
+				B10000000000000000000032 /* FieldNoteToast.swift in Sources */,
+				B10000000000000000000033 /* MarketEventToast.swift in Sources */,
 				B10000000000000000000029 /* ManageCard.swift in Sources */,
 				B1000000000000000000002A /* EntryCard.swift in Sources */,
 				B1000000000000000000002B /* ShippingCard.swift in Sources */,
 				B1000000000000000000002C /* ResearchCard.swift in Sources */,
 				B1000000000000000000002D /* SubsidyCard.swift in Sources */,
 				B1000000000000000000002E /* DefectCard.swift in Sources */,
-				B10000000000000000000021 /* RailCard.swift in Sources */,
+				B10000000000000000000021 /* StockerCard.swift in Sources */,
 				B10000000000000000000020 /* LotCard.swift in Sources */,
 				B10000000000000000000012 /* StatsView.swift in Sources */,
 				B10000000000000000000015 /* Simulation.swift in Sources */,

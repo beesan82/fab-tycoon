@@ -919,8 +919,8 @@ extension Catalog {
         ),
         // R2：マップ・搬送まわりの目標
         MilestoneSpec(
-            id: "first_rail", title: "初めてのレール敷設", condition: .railCellsBuiltAtLeast(1),
-            learningNote: "レールはFOUPを装置から装置へ運ぶ道。現実のファブでは天井にOHT（天井搬送車）の軌道が張り巡らされ、人の手を介さずにウェハが運ばれる。"
+            id: "first_rail", title: "初めての搬送リンク", condition: .railCellsBuiltAtLeast(1),
+            learningNote: "リンクは設備間の受け渡しを表す。現実のファブでは天井にOHT（天井搬送車）の軌道が張り巡らされ、人の手を介さずにウェハが運ばれる。"
         ),
         MilestoneSpec(
             id: "first_lot_complete", title: "初ロット完成", condition: .completedLotsAtLeast(1),
@@ -931,19 +931,19 @@ extension Catalog {
             learningNote: "装置を並べただけではラインにならない。投入口から出荷口まで、全工程が搬送でつながって初めてウェハが流れ出す。"
         ),
         MilestoneSpec(
-            id: "return_lane", title: "戻りレーン完成", condition: .returnLaneBuilt,
+            id: "return_lane", title: "循環リンク完成", condition: .returnLaneBuilt,
             learningNote: "ウェハは層を重ねるたびに同じ工程へ何度も戻る（リエントラント）。行きの道だけでなく戻りの道があることで、FOUPは詰まらずに装置を巡回できる。"
         ),
         MilestoneSpec(
             id: "no_stall_day", title: "滞留ゼロの1日", condition: .noStallForGameHours(24),
-            learningNote: "丸1日、どのレールにもFOUPの行列ができなかった。装置の能力と投入のペースが釣り合っているラインは、仕掛かりが少なく流れが速い。"
+            learningNote: "丸1日、どの装置の前にもFOUPの行列ができなかった。装置の能力と投入のペースが釣り合っているラインは、仕掛かりが少なく流れが速い。"
         ),
         MilestoneSpec(
             id: "cycle_time_40", title: "サイクルタイム40時間未満", condition: .cycleTimeBelow(40),
             learningNote: "サイクルタイムは、投入したロットが出荷されるまでの時間。リトルの法則（WIP＝スループット×サイクルタイム）により、同じ生産量なら仕掛かりを減らすほど短くなる。"
         ),
         MilestoneSpec(
-            id: "second_loop", title: "2本目のレール環", condition: .railLoopsAtLeast(2),
+            id: "second_loop", title: "2本目の搬送環", condition: .railLoopsAtLeast(2),
             learningNote: "大きなファブでは、工程ごとの小さな環（イントラベイ）と、それらを結ぶ幹線の環（インターベイ）を組み合わせて搬送する。環を分けると、一か所の渋滞がライン全体に広がりにくくなる。"
         ),
     ]
@@ -1162,12 +1162,12 @@ extension Catalog {
         ),
         GlossaryTerm(
             id: "term.amhs", term: "AMHS", category: "製造",
-            body: "Automated Material Handling System（自動搬送システム）の略で、FOUPを装置や倉庫の間で自動的に運ぶ仕組みの総称。先端ファブでは1日に数万回の搬送を人手なしでこなす。このゲームのレール・ストッカー・投入口・出荷口をまとめたものがAMHSにあたる。",
+            body: "Automated Material Handling System（自動搬送システム）の略で、FOUPを装置や倉庫の間で自動的に運ぶ仕組みの総称。先端ファブでは1日に数万回の搬送を人手なしでこなす。このゲームの搬送リンク・ストッカー・投入口・出荷口をまとめたものがAMHSにあたる。",
             unlock: .fieldNoteSeen("fn.first_rail")
         ),
         GlossaryTerm(
             id: "term.oht", term: "OHT", category: "製造",
-            body: "Overhead Hoist Transport（天井搬送車）の略で、天井のレールを走りFOUPを吊り下げて運ぶ搬送車。装置の真上で止まり、ホイストでFOUPを降ろしてロードポートに置く。このゲームで敷くレールは、このOHTの軌道を表している。",
+            body: "Overhead Hoist Transport（天井搬送車）の略で、天井のレールを走りFOUPを吊り下げて運ぶ搬送車。装置の真上で止まり、ホイストでFOUPを降ろしてロードポートに置く。搬送リンクの方式をOHTにすると、設備間を天井経由で結べる。",
             unlock: .fieldNoteSeen("fn.first_rail")
         ),
         GlossaryTerm(
@@ -1177,12 +1177,12 @@ extension Catalog {
         ),
         GlossaryTerm(
             id: "term.loadport", term: "ロードポート", category: "製造",
-            body: "装置の正面にある、FOUPを置いてウェハを出し入れするための受け渡し口。FOUPの扉を自動で開け、中のウェハを装置内のロボットが取り出す。このゲームでは装置のロードポートがレールにつながっていないと、FOUPが届かず装置は動けない。",
+            body: "装置の正面にある、FOUPを置いてウェハを出し入れするための受け渡し口。FOUPの扉を自動で開け、中のウェハを装置内のロボットが取り出す。このゲームでは装置のロードポートがリンクで他の設備につながっていないと、FOUPが届かず装置は動けない。",
             unlock: .fieldNoteSeen("fn.unconnected")
         ),
         GlossaryTerm(
             id: "term.wip", term: "WIP", category: "製造",
-            body: "Work In Process（仕掛かり品）の略で、投入されたがまだ出荷されていない製品のこと。WIPが多すぎると待ち行列が伸び、少なすぎると装置が手待ちになる。このゲームではライン上にあるFOUPの数がWIPで、レールの熱色やストッカーの在庫として見える。",
+            body: "Work In Process（仕掛かり品）の略で、投入されたがまだ出荷されていない製品のこと。WIPが多すぎると待ち行列が伸び、少なすぎると装置が手待ちになる。このゲームではライン上にあるFOUPの数がWIPで、装置前の列やストッカーの在庫として見える。",
             unlock: .fieldNoteSeen("fn.queue_seen")
         ),
         GlossaryTerm(
@@ -1266,7 +1266,7 @@ extension Catalog {
     static let fieldNotes: [FieldNoteSpec] = [
         FieldNoteSpec(
             id: "fn.first_lot", title: "FOUP は 25 枚入り",
-            body: "ウェハは25枚ずつFOUPという密閉容器に入れて運ばれ、このまとまりをロットと呼ぶ。投入口を出たFOUPはレールに乗って最初の装置へ向かう。FOUPをタップすると、その旅を追跡できる。",
+            body: "ウェハは25枚ずつFOUPという密閉容器に入れて運ばれ、このまとまりをロットと呼ぶ。投入口を出たFOUPはリンクを通って最初の装置へ向かう。FOUPをタップすると、その旅を追跡できる。",
             relatedGlossaryIds: ["term.lot", "term.foup"],
             trigger: .firstLotReleased
         ),
@@ -1290,7 +1290,7 @@ extension Catalog {
         ),
         FieldNoteSpec(
             id: "fn.queue_seen", title: "行列ができるのは次の装置が満杯だから",
-            body: "レールが橙色になり、FOUPが列を作り始めた。次の装置が処理中で受け入れ枠が満杯だと、FOUPは手前で待つしかない。列の先にある装置の能力を見てみよう。",
+            body: "装置前にFOUPの列ができた。次の装置が処理中で受け入れ枠が満杯だと、FOUPは手前で待つしかない。列の先にある装置の能力を見てみよう。",
             relatedGlossaryIds: ["term.wip"],
             trigger: .railCongestionOrange
         ),
@@ -1307,8 +1307,8 @@ extension Catalog {
             trigger: .trackedLotReentered
         ),
         FieldNoteSpec(
-            id: "fn.first_rail", title: "レールの正体は天井を走る OHT",
-            body: "このレールは、現実のファブでは天井を走るOHT（天井搬送車）の軌道。FOUPを吊り下げて運ぶ自動搬送の仕組みをAMHSと呼ぶ。装置どうしがつながったか確かめよう。",
+            id: "fn.first_rail", title: "搬送方式を選ぶ",
+            body: "近距離の受け渡しには人搬入や装置直結、長距離には天井を走るOHTが使える。FOUPを吊り下げて運ぶ自動搬送の仕組みをAMHSと呼ぶ。装置どうしがつながったか確かめよう。",
             relatedGlossaryIds: ["term.amhs", "term.oht"],
             trigger: .firstRailBuilt
         ),
@@ -1320,19 +1320,19 @@ extension Catalog {
         ),
         FieldNoteSpec(
             id: "fn.unconnected", title: "置いただけでは動かない",
-            body: "レールにつながっていない装置がある。FOUPはロードポート（装置の受け渡し口）からしか出入りできず、置いただけでは仕事が来ない。建設からレールを敷いてつなごう。",
+            body: "搬送リンクが足りない装置がある。FOUPはロードポート（装置の受け渡し口）からしか出入りできず、置いただけでは仕事が来ない。つまみを次の設備までドラッグしてつなごう。",
             relatedGlossaryIds: ["term.loadport"],
             trigger: .unconnectedToolAppeared
         ),
         FieldNoteSpec(
-            id: "fn.line_break", title: "戻りレーンが要る理由",
-            body: "ラインが途切れ、FOUPが次の工程へ進めなくなった。ウェハは同じ工程に何度も戻るので、行きの道だけでなく戻りのレーンが要る。矢印の示す区間にレールを足そう。",
+            id: "fn.line_break", title: "前の工程に戻るリンク",
+            body: "ラインが途切れ、FOUPが次の工程へ進めなくなった。ウェハは同じ工程に何度も戻るので、前に使った装置へも運ぶ必要がある。矢印が示す設備間にリンクを足そう。",
             relatedGlossaryIds: ["term.reentrant"],
             trigger: .lineBreakOccurred
         ),
         FieldNoteSpec(
             id: "fn.deadlock", title: "お互いに道をふさぐ",
-            body: "FOUPどうしが互いの行き先をふさぎ、ラインが止まった。仕掛かり（WIP）を入れすぎると起きやすい。投入を絞るか、ストッカーや迂回レールで逃げ場を作ろう。",
+            body: "長時間ロットが完成していない。次の工程に対応する装置と、その入口・出口のリンクを確認しよう。",
             relatedGlossaryIds: ["term.wip"],
             trigger: .deadlockOccurred
         ),

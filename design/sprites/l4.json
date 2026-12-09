@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "status": "r3-dot",
+  "status": "map-refresh-pixel",
   "modelId": "L4",
   "footprint": {
     "width": 6,
@@ -11,11 +11,11 @@
     "front": {
       "body": {
         "image": "eq_l4_front_body",
-        "drawScale": 1.05,
+        "drawScale": 1.0,
         "anchor": "bottomCenter",
         "pixelSize": {
-          "width": 1728,
-          "height": 1056
+          "width": 624,
+          "height": 352
         }
       },
       "lamp": {
@@ -26,7 +26,6 @@
     }
   },
   "knownIssues": [
-    "ドット絵版（R3、r3-implementation-log.md）。side 方向は未制作（front のみ）。回転 90/270 でも front を使う暫定運用。",
-    "drawScale は初期7機種の表示ドット径（0.014〜0.018セル/dot）に揃えた推定値。接地感・はみ出しは実機（RC）で確認する。"
+    "正面図を全方向で共用。回転後の設置面に収めて描画する。"
   ]
 }

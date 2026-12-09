@@ -24,7 +24,6 @@ struct ContentView: View {
     @State private var focusNonce = 0
     /// 追跡中の FOUP が画面外にあるときの方向矢印（MapScene から。画面内・追跡なしは nil）
     @State private var trackedLotDirection: String?
-    /// ドックの枠（グローバル座標）。配置中・レールモード中は MapScene がここにバーを出す（§3.10）
     @State private var dockFrame: CGRect = .zero
     /// 目標ストリップの枠（グローバル座標）。MapScene の初期画角と装置フォーカスの「見える範囲」の上端に使う（map-declutter §3.5）
     @State private var goalStripFrame: CGRect = .zero
@@ -44,7 +43,6 @@ struct ContentView: View {
                      onOpenEntry: { open(.entry) },
                      onOpenShipping: { open(.shipping) },
                      onTrackLot: { lotId in store.trackLot(lotId) },
-                     onOpenRailCard: { cell in open(.rail(cell)) },
                      onOpenStockerCard: { open(.stocker) },
                      onTrackedLotDirection: { direction in
                          trackedLotDirection = direction
@@ -91,13 +89,11 @@ struct ContentView: View {
                             }
                         }
                     }
-                    // 配置中・レールモード中は下部カードを出さない（バーが下端を使う、§1.2・§3.10）
                     if store.mapMode == .normal {
                         bottomCard
                     }
                 }
                 .padding(.bottom, 8)
-                // ドックの位置。配置中・レールモード中は空けておき、MapScene が配置バー・レールバーを出す（§3.10）
                 Group {
                     if store.mapMode == .normal {
                         DockView(selected: dockSelection,
@@ -180,12 +176,7 @@ struct ContentView: View {
         if let card = store.activeCard {
             switch card {
             case .build:
-                BuildDrawer(placement: $placement,
-                            onClose: { closeCard() },
-                            onEnterRailMode: {
-                                closeCard()
-                                store.railMode = true
-                            })
+                BuildDrawer(placement: $placement, onClose: { closeCard() })
                 .transition(.move(edge: .bottom))
             case .problems:
                 ProblemsCard(
@@ -217,10 +208,6 @@ struct ContentView: View {
                 GoalCard(onClose: { closeCard() },
                          onOpenOffice: { activeFacilitySheet = .office })
                 .transition(.move(edge: .bottom))
-            case .rail(let cell):
-                RailCard(cell: cell, onClose: { closeCard() },
-                         onOpenBuild: { process in openBuild(process: process) })
-                    .transition(.move(edge: .bottom))
             case .stocker:
                 StockerCard(onClose: { closeCard() })
                     .transition(.move(edge: .bottom))
@@ -263,13 +250,11 @@ struct ContentView: View {
         }
     }
 
-    /// クイックチップは、下部カード・ドロワー・配置中・レールモード中は隠す（§3.3）
     private var chipsVisible: Bool {
         store.activeCard == nil && store.selectedToolId == nil && store.trackedLotId == nil
             && store.mapMode == .normal && placement == nil
     }
 
-    /// 常設の「戻す」を出す（trackDRAG S0 §1.8）：スタックが空でなく、通常モード（配置中・レールモード中でない）。
     /// ToolCard が出ている時も出す（確定直後は新しい装置が選ばれて ToolCard が出るため）
     private var undoVisible: Bool {
         !store.buildStack.isEmpty && store.mapMode == .normal && placement == nil

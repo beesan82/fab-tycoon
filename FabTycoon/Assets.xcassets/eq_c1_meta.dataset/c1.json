@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "status": "gate3-dot",
+  "status": "map-refresh-pixel",
   "modelId": "C1",
   "footprint": {
     "width": 2,
@@ -11,11 +11,11 @@
     "front": {
       "body": {
         "image": "eq_c1_front_body",
-        "drawScale": 1.28,
+        "drawScale": 1.0,
         "anchor": "bottomCenter",
         "pixelSize": {
-          "width": 576,
-          "height": 560
+          "width": 416,
+          "height": 352
         }
       },
       "lamp": {
@@ -26,8 +26,6 @@
     }
   },
   "knownIssues": [
-    "ドット絵版（第3ゲート、gate3-dot-log.md）。side 方向は未制作（front のみ）。回転 90/270 でも front を使う暫定運用。",
-    "drawScale はセミリアル版（第2ゲート）からの据え置き推定値。ドット絵シルエットの接地感・はみ出しは実機（β3）で確認する。",
-    "可動部 mov1（プラテン回転レイヤー）はドット絵版では外した（layers 空配列）。セミリアル版 mov1 はドット絵本体と質感が合わず不採用。プラテンは本体に描き込み済みで、回転アニメなしでも工程表現は成立する。ドット絵 mov1 の試作は将来課題（gate3-dot-log.md §4）。"
+    "正面図を全方向で共用。回転後の設置面に収めて描画する。"
   ]
 }

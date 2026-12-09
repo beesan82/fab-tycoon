@@ -3,7 +3,6 @@ import SwiftUI
 // MARK: - 建設ドロワー
 // 設計書 design/ui-redesign-2026-12-02.md §3.9。ドック「建設」から下に出す自前オーバーレイ（シートにしない）。
 // 高さ 240pt 固定（ヘッダ 48＋フィルタ 48＋タイル列 132＋余白）。表示中もマップは触れる。
-// ヘッダは 装置／倉庫／レール の 3 択。レールは説明を挟まずドロワーを閉じてレールモードに入る。
 // タイルをタップすると placement をセットして閉じ、ゴーストは MapScene が出す。長押しで機種名と From→To を吹き出しで出す。
 
 struct BuildDrawer: View {
@@ -11,7 +10,6 @@ struct BuildDrawer: View {
 
     @Binding var placement: PlacementRequest?
     var onClose: () -> Void
-    var onEnterRailMode: () -> Void
 
     /// ドロワーの高さ（§3.9）
     static let height: CGFloat = 240
@@ -22,7 +20,7 @@ struct BuildDrawer: View {
             switch store.buildDrawerTab {
             case .storage:
                 BuildStorageRow(placement: $placement, onClose: onClose)
-            case .shop, .rail:
+            case .shop:
                 BuildShopRow(placement: $placement, onClose: onClose)
             }
             Spacer(minLength: 0)
@@ -48,11 +46,6 @@ struct BuildDrawer: View {
                 segment(systemImage: "archivebox.fill", label: "倉庫", badge: stored,
                         isSelected: showsTab == .storage) {
                     store.buildDrawerTab = .storage
-                }
-                // ミッション段 4（レールでつなぐ）の間はレール区分に橙の点（§3.2）
-                segment(systemImage: "point.topleft.down.to.point.bottomright.curvepath", label: "レール",
-                        dot: Self.isRailMission(store.goal) ? Color.orange : nil, isSelected: false) {
-                    onEnterRailMode()
                 }
             }
             .padding(2)
@@ -99,10 +92,7 @@ struct BuildDrawer: View {
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
-    private static func isRailMission(_ goal: GoalDisplay) -> Bool {
-        if case .mission(let step) = goal { return step == 4 }
-        return false
-    }
+
 }
 
 // MARK: - 装置（工程フィルタ＋タイル列）

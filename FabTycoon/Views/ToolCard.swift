@@ -570,7 +570,6 @@ struct ToolCard: View {
 enum ToolCardStatus: Equatable {
     /// 歩留まり異常（activeExcursion）の原因装置
     case excursion
-    /// 入口・出口のどちらかがレールにつながっていない
     case unconnected
     /// 現在ノード非対応で稼働しない
     case standby

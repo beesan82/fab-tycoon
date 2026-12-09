@@ -4,8 +4,6 @@ import UIKit  // P5 スプライトの存在確認（UIImage）とメタデー�
 // MARK: - R1 マップ（全画面フロア＋モードレス直接操作）
 // 設計書 design/simcity-rebuild.md §1・§2・§5.1・付録A・付録B。描画コアは旧 FloorGridView から移植。
 // 描画は Canvas 1枚に集約し、データは state.fab.layout / placed / sim から FloorDrawData に詰めて渡す。
-// 操作はモードレス（タップ選択・長押し持ち上げ・ゴースト配置）。モードはレール敷設（store.railMode）だけ。
-// ゴースト表示中・レールモード中もシミュレーションは止めない。
 
 /// フロア北側の施設帯の建物（§1.3）
 enum FacilityKind: Hashable { case office, research, library }
@@ -73,7 +71,6 @@ struct FloorGridGeometry {
     }
 }
 
-/// レール上ロットの表示補間用。sim の currentGameMin が最後に変化した時刻を覚える
 final class FloorSimClock {
     private var lastGameMin: Double = -1
     private var changedAt: Double = 0
@@ -134,12 +131,6 @@ enum EquipmentSprites {
 
 /// 描画1回分のデータ（state の更新ごとに作り直す。フレームごとには作らない）
 struct FloorDrawData {
-    struct RailItem {
-        let point: GridPoint
-        let direction: RailDirection
-        /// セル中心から伸ばす腕（出口＋このセルへ入ってくる隣接レールの側）
-        let arms: [RailDirection]
-    }
 
     struct ToolItem {
         let tool: ToolInstance
@@ -150,7 +141,6 @@ struct FloorDrawData {
         let portLots: Int
         /// ルートで工程が最初に現れる順位（①〜）。工程順バッジ用（β1 実機FB対応）
         let stepRank: Int?
-        /// 入力・出力ポートのどちらかがレールにつながっていない
         let isUnconnected: Bool
         /// 稼働率（busyEMA × 100）。123 オーバーレイ用
         let busyPercent: Int
@@ -158,19 +148,30 @@ struct FloorDrawData {
         let waitingLots: Int
     }
 
+    /// リンクの端点対（方式を除いた同一視。リンクの見せ方の層分け用）
+    struct LinkEnds: Hashable {
+        let from: LinkNode
+        let to: LinkNode
+    }
+
     let layout: FloorLayout
-    let rails: [RailItem]
     let tools: [ToolItem]
-    let railLots: [Lot]
+    let segments: [(link: TransportLink, start: CGPoint, end: CGPoint)]
+    /// FOUP が移動中（残り時間 > 0）のリンク。通常時だけ少し目立たせる
+    let activeLinkEnds: Set<LinkEnds>
+    /// 行き先の前に止まったロットが溜まっているリンク（律速前の列など）。通常時でも目立たせる
+    let congestedLinkEnds: Set<LinkEnds>
+    /// 未接続の装置に付くリンク（寸断側）。通常時でも目立たせる
+    let problemLinkEnds: Set<LinkEnds>
+    /// 他の設備の設置面を横切る区間（線分パラメータ t の範囲）。その区間だけさらに薄くする
+    let crossingIntervals: [LinkEnds: [ClosedRange<CGFloat>]]
+    let queuePositions: [UUID: CGPoint]
+    let placed: [ToolInstance]
+    let transportLots: [Lot]
     let stockerLots: Int
     let entryLots: Int
     let gameMin: Double
     let bottleneckToolId: UUID?
-    /// レールセルごとの混雑度（熱色レール用）
-    let congestion: [GridPoint: Int]
-    /// 装置前の列にいるロット → 描くセル（Engine.railQueueSlots。deadlock-fix-plan §5.1）
-    let queueSlots: [UUID: GridPoint]
-    /// レール上ロットの品質帯（FOUP の赤帯／緑帯用）
     let lotBands: [UUID: LotQualityBand]
     let stockerCapacity: Int
     /// 仕掛かり数と上限（123 オーバーレイ用）
@@ -187,35 +188,19 @@ struct FloorDrawData {
     let isDeadlocked: Bool
     /// 追跡中の FOUP（黄輪郭用）
     let trackedLotId: UUID?
-    /// 本線のセル（投入口 → 出荷口の最短経路。map-declutter §3.2）。経路が無ければ nil＝全セルを本線として描く
-    let mainLine: Set<GridPoint>?
-    /// 買い足した区画の背骨の本線側／戻り側（line-build 第2段c。LinePlanner.spineSides がレイアウトから再導出する）。
-    /// 分類できない区画のセルはどちらにも入らず、mainLine の判定のまま
-    let spineMain: Set<GridPoint>
-    let spineReturn: Set<GridPoint>
 
     static let idleLamp = Color.white
 
     init(state: GameState, layout: FloorLayout, problems: [LayoutProblem], trackedLotId: UUID? = nil) {
         self.layout = layout
+        queuePositions = MapScene.queuePositions(state: state)
+        placed = state.fab.placed
+        segments = layout.links.compactMap { link in
+            guard let ends = MapScene.segment(link, layout: layout, tools: state.fab.placed) else { return nil }
+            return (link, ends.0, ends.1)
+        }
         let sim = state.fab.sim
         let nodeId = state.fab.currentNodeId
-
-        // レール：出口と、隣から入ってくる側に腕を描く
-        let graph = RailGraph(layout: layout)
-        var rails: [RailItem] = []
-        for cell in layout.rails {
-            var arms = graph.exits(of: cell.point).map { $0.direction }
-            if !arms.contains(cell.direction) { arms.append(cell.direction) }
-            for d in RailDirection.ordered where !arms.contains(d) {
-                let neighbor = cell.point.moved(d)
-                if graph.exits(of: neighbor).contains(where: { $0.to == cell.point }) {
-                    arms.append(d)
-                }
-            }
-            rails.append(RailItem(point: cell.point, direction: cell.direction, arms: arms))
-        }
-        self.rails = rails
 
         var unconnected = Set<UUID>()
         for problem in problems {
@@ -289,27 +274,25 @@ struct FloorDrawData {
         self.tools = tools
         bottleneckToolId = bottleneck?.id
 
-        var railLots: [Lot] = []
+        var transportLots: [Lot] = []
         var entryLots = 0
         for lot in sim?.lots ?? [] {
             switch lot.location {
-            case .rail:
-                railLots.append(lot)
+            case .inTransit:
+                transportLots.append(lot)
             case .entry:
                 entryLots += 1
-            case .stocker, .inTransit, .port:
+            case .stocker, .rail, .port:
                 break
             }
         }
-        self.railLots = railLots
+        self.transportLots = transportLots
         self.entryLots = entryLots
         stockerLots = sim?.stocker.lotIds.count ?? 0
         gameMin = sim?.currentGameMin ?? 0
 
-        congestion = Engine.railCongestion(state: state)
-        queueSlots = Engine.railQueueSlots(state: state)
         var lotBands: [UUID: LotQualityBand] = [:]
-        for lot in railLots {
+        for lot in transportLots {
             lotBands[lot.id] = Engine.lotQualityBand(state: state, lot: lot)
         }
         self.lotBands = lotBands
@@ -323,6 +306,69 @@ struct FloorDrawData {
             nodeSwitchTargetName = nil
             nodeSwitchRemainingWIP = 0
         }
+        // リンクの見せ方の層分け（通常時を軽くする）：流れ・混雑・寸断・横切りをここで集計する
+        var activeEnds = Set<LinkEnds>()
+        var stoppedByDest: [LinkNode: Int] = [:]
+        for lot in transportLots {
+            guard case .inTransit(let remaining, _) = lot.location, let origin = lot.linkOrigin else { continue }
+            let dest: LinkNode?
+            switch lot.destination {
+            case .tool(let id)?: dest = .tool(id)
+            case .stocker?: dest = .stocker
+            case .shipping?: dest = .shipping
+            case nil: dest = nil
+            }
+            guard let dest else { continue }
+            if remaining > 0 {
+                activeEnds.insert(LinkEnds(from: origin, to: dest))
+            } else {
+                stoppedByDest[dest, default: 0] += 1
+            }
+        }
+        activeLinkEnds = activeEnds
+        var congestedEnds = Set<LinkEnds>()
+        var problemEnds = Set<LinkEnds>()
+        for link in layout.links {
+            let ends = LinkEnds(from: link.from, to: link.to)
+            let stopped = stoppedByDest[link.to] ?? 0
+            if stopped >= 2 || (bottleneckToolId.map { link.to == .tool($0) } == true && stopped >= 1) {
+                congestedEnds.insert(ends)
+            }
+            func touchesUnconnected(_ node: LinkNode) -> Bool {
+                guard case .tool(let id) = node else { return false }
+                return unconnected.contains(id)
+            }
+            if touchesUnconnected(link.from) || touchesUnconnected(link.to) {
+                problemEnds.insert(ends)
+            }
+        }
+        congestedLinkEnds = congestedEnds
+        problemLinkEnds = problemEnds
+        // 横切り区間：端点以外の設備の設置面（0.12 セル内側に縮めた矩形）との交わりを t の範囲で求める
+        var nodeRects: [(node: LinkNode, rect: CGRect)] = []
+        var allNodes: [LinkNode] = [.entry, .stocker, .shipping]
+        allNodes += placed.map { .tool($0.id) }
+        for node in allNodes {
+            let cells = layout.footprint(of: node, tools: placed)
+            guard let first = cells.first, let last = cells.last else { continue }
+            let rect = CGRect(x: CGFloat(first.x), y: CGFloat(first.y),
+                              width: CGFloat(last.x - first.x + 1), height: CGFloat(last.y - first.y + 1))
+            nodeRects.append((node, rect.insetBy(dx: 0.12, dy: 0.12)))
+        }
+        var crossings: [LinkEnds: [ClosedRange<CGFloat>]] = [:]
+        for segment in segments {
+            var intervals: [ClosedRange<CGFloat>] = []
+            for item in nodeRects where item.node != segment.link.from && item.node != segment.link.to {
+                if let iv = Self.clipInterval(p0: segment.start, p1: segment.end, rect: item.rect),
+                   iv.upperBound - iv.lowerBound > 0.02 {
+                    intervals.append(iv)
+                }
+            }
+            if !intervals.isEmpty {
+                crossings[LinkEnds(from: segment.link.from, to: segment.link.to)] = intervals
+            }
+        }
+        crossingIntervals = crossings
         excursionActive = state.activeExcursion != nil
         lineBreaks = problems.compactMap { problem in
             guard case .lineBreak = problem else { return nil }
@@ -330,56 +376,46 @@ struct FloorDrawData {
         }
         isDeadlocked = Engine.isSimDeadlocked(state: state)
         self.trackedLotId = trackedLotId
-        mainLine = MapScene.mainLineCells(layout: layout).map { Set($0) }
-        let spine = LinePlanner.spineSides(in: layout)
-        spineMain = spine.main
-        spineReturn = spine.returns
     }
 
-    /// 本線として描くセルか（本線が求まらない時は全セル）。
-    /// 背骨の分類を最短経路の判定より優先する（第2段c）：戻り側は本線にせず、本線側は最短経路に無くても本線にする
-    func isMainLine(_ point: GridPoint) -> Bool {
-        if spineReturn.contains(point) { return false }
-        if spineMain.contains(point) { return true }
-        return mainLine?.contains(point) ?? true
+    /// 線分 p0→p1 が矩形と重なる t の範囲（Liang–Barsky）。重ならなければ nil
+    static func clipInterval(p0: CGPoint, p1: CGPoint, rect: CGRect) -> ClosedRange<CGFloat>? {
+        let dx = p1.x - p0.x, dy = p1.y - p0.y
+        var t0: CGFloat = 0, t1: CGFloat = 1
+        let ps: [CGFloat] = [-dx, dx, -dy, dy]
+        let qs: [CGFloat] = [p0.x - rect.minX, rect.maxX - p0.x, p0.y - rect.minY, rect.maxY - p0.y]
+        for i in 0..<4 {
+            if ps[i] == 0 {
+                if qs[i] < 0 { return nil }
+            } else {
+                let r = qs[i] / ps[i]
+                if ps[i] < 0 { t0 = max(t0, r) } else { t1 = min(t1, r) }
+                if t0 > t1 { return nil }
+            }
+        }
+        return t0...t1
     }
+
 }
 
-/// 編集中のプレビュー（ゴースト・なぞったレール・売地看板・ポート候補・持ち上げ元）
 struct FloorEditOverlay {
     var ghostOrigin: GridPoint?
     var ghostSize: (width: Int, depth: Int) = (0, 0)
     var ghostValid = false
-    var strokeCells: [GridPoint] = []
-    /// 自動レールの計画のうち、背骨の戻り側のセル（第2段c）。strokeCells には入れず、弱く描く。
-    /// 手動レールのなぞりでは常に空
-    var plannedReturnCells: [GridPoint] = []
-    /// 未開区画で、ゴーストを置くと計画が立つセル（第2段c「どこなら付くか」）。床の高さに薄く塗る
-    var attachableCells: [GridPoint] = []
-    var blockedCells: [GridPoint] = []
-    var eraseCells: [GridPoint] = []
-    /// 売地看板を出す区画（購入済み区画に辺で接する未購入区画。常時表示）
     var addableParcels: [ParcelCoord] = []
-    /// レールモード中だけ：装置外周のポート候補セル
-    var portCells: [GridPoint] = []
-    /// 持ち上げ中の装置（元位置を点線で残す）
     var liftedToolId: UUID?
     /// 配置直後フラッシュの対象（配置から 1 秒以内だけ。§3.2）
     var placementFlashToolId: UUID?
     /// 配置からの経過秒（描画時に毎フレーム補正する）
     var placementFlashPhase: Double = 0
     /// ゴーストの工程と工程順の番号（line-build U4：配置中はゴーストにも番号を出す）
+    var ghostModelId: String?
     var ghostProcess: ProcessType?
     var ghostStepRank: Int?
-    /// ゴーストが計画レール込みでもつながらない（プラグを出す。line-build U4・§4.5）
     var ghostUnconnected = false
     // つなぐドラッグ（trackDRAG S1、design/connect-drag-plan-2026-12-07.md §2.1・§2.3）
-    /// 計画レール（判定の色で描く。確定できない計画も最初の候補があれば赤で描く）
-    var connectCells: [GridPoint] = []
+
     var connectTone: ConnectTone = .ok
-    /// 間引き中で、指の下の終点とは別の（直前の）計画を薄く描いている
-    var connectStale = false
-    /// 終点の強調（装置ならフットプリント、レールならそのセル）と、その色（nil は判定前の強調色）
     var connectEndRect: (origin: GridPoint, width: Int, depth: Int)?
     var connectEndTone: ConnectTone?
     /// 終点の脇の札（判定のアイコンと総額）
@@ -393,7 +429,6 @@ struct FloorEditOverlay {
     var connectRubberTo: CGPoint?
 }
 
-/// つなぐ計画の判定の色（trackDRAG S1 §2.3）：ok は今の計画レールの青、note は黄、blocked は赤
 enum ConnectTone {
     case ok, note, blocked
 }
@@ -441,9 +476,6 @@ struct MapDrawContext {
     var activeCard: MapCard?
     /// ミッション中（store.goal が .mission）。初めての人の手がかり（工程順・施設名・IN/OUT と律速の脈動）を出す
     var isMission = false
-    /// レールモード中
-    var isRailMode = false
-    /// 建設中（レールモード、またはゴースト表示中）
     var isBuilding = false
     /// 123 オーバーレイ ON
     var showNumbers = false
@@ -479,11 +511,6 @@ struct MapDrawContext {
     var showsStockerCard: Bool { activeCard == .stocker }
     var showsShippingCard: Bool { activeCard == .shipping }
 
-    /// RailCard の対象セル
-    var railCardCell: GridPoint? {
-        if case .rail(let cell)? = activeCard { return cell }
-        return nil
-    }
 }
 
 struct MapScene: View {
@@ -501,32 +528,22 @@ struct MapScene: View {
     var onOpenFacility: (FacilityKind) -> Void
     var onOpenEntry: () -> Void
     var onOpenShipping: () -> Void
-    /// レール上の FOUP をタップ → 追跡開始（LotCard、§4.5）
     var onTrackLot: (UUID) -> Void
-    /// 混雑したレールセルをタップ → RailCard
-    var onOpenRailCard: (GridPoint) -> Void
     /// ストッカーをタップ → StockerCard
     var onOpenStockerCard: () -> Void
     /// 追跡中の FOUP が画面外にある間はその方向の矢印（↑↗→↘↓↙←↖）、画面内・追跡なしは nil（§4.5）。値が変わったときだけ呼ぶ
     var onTrackedLotDirection: (String?) -> Void
-    /// ドックの枠（グローバル座標。ContentView が測る）。配置バー・レールバーはここに出す（ui-redesign §3.10）。
     /// .zero なら画面下端から dockHeight の位置に出す
     var bottomBarFrame: CGRect
     /// 目標ストリップの枠（グローバル座標。ContentView が測る）。初期画角と装置フォーカスの「見える範囲」の上端に使う
     /// （map-declutter §3.5・U1）。.zero なら topChromeHeight＋margin で代える
     var topChromeFrame: CGRect
 
-    /// レールモードの初回案内（「なぞって敷く・2本指で移動」）を出したか（UserDefaults。セーブには入れない）
-    @AppStorage("railCoachShown") private var railCoachShown = false
-    @State private var railCoachVisible = false
-    /// 配置バーの自動レールの入切（line-build U4。UserDefaults に保存、セーブには入れない。既定は入、§8-1）
-    @AppStorage("autoRailEnabled") private var autoRailEnabled = true
-
     @State private var zoom: CGFloat = 1
     @State private var zoomAtGestureStart: CGFloat?
     @State private var panOffset: CGSize = .zero
     @State private var panAtDragStart: CGSize?
-    @State private var panAtTwoFingerStart: CGSize?
+    @State private var linkChoices: [TransportLink] = []
     @State private var canvasSize: CGSize = .zero
     /// キャンバスの左上（グローバル座標）。ContentView が測った枠をキャンバス座標へ直すのに使う
     @State private var canvasOrigin: CGPoint = .zero
@@ -541,36 +558,22 @@ struct MapScene: View {
     @State private var ignoreNextZoomChange = false
 
     @State private var message: String?
-    // 1本指のタッチ（パン／持ち上げ／ゴースト移動／なぞりのどれになるかを最初に決める）
     @State private var touch: TouchTrack?
     @State private var touchSeq = 0
     /// 長押しで持ち上げた指を離したときのタップを無視する
     @State private var suppressNextTap = false
-    // 装置ゴースト（購入・倉庫は placement、持ち上げ移動は movingToolId）
     @State private var movingToolId: UUID?
     @State private var ghostOrigin: GridPoint?
     @State private var ghostRotation = 0
-    // レール
-    @State private var railTool: RailTool = .draw
-    @State private var railStroke: [GridPoint] = []
-    /// 2本指操作が入ったら、そのタッチのなぞりは捨てる
-    @State private var strokeCancelled = false
-    /// 手動レールの下書き（trackDRAG S2 §3.1）：なぞったストロークの列。課金は確定ボタンの時だけ。
-    /// セル単位では持たず、毎回 LinePlanner.draftRailCells で今のレイアウトから作り直す
-    @State private var railDraft: [RailDraftStroke] = []
-    /// draftRailCells の結果を 1 件だけ持つ（キーは下書き・なぞり中のストローク・layoutRevision）
-    @State private var railDraftCache = RailDraftCache()
     // 区画
     @State private var pendingParcel: ParcelCoord?
     // つなぐドラッグ（trackDRAG S1 §2.1）。ドラッグ中は connectHover、離した後の下書きは connectDraft
     @State private var connectHover: ConnectHover?
     @State private var connectDraft: ConnectDraft?
 
-    /// つなぐドラッグ中の状態：指の下で決まった終点と、その計画（間引き中は直前の計画を薄く）
     private struct ConnectHover {
         var to: LinePlanner.ConnectEnd?
         var plan: LinePlanner.ConnectPlan?
-        var stale = false
         /// 指の位置（画面座標。ゴム紐に使う）
         var finger: CGPoint
     }
@@ -578,38 +581,12 @@ struct MapScene: View {
     /// 離した後の下書き（課金はまだ。確定ボタンで初めて課金する）
     private struct ConnectDraft {
         var plan: LinePlanner.ConnectPlan
-        /// 仮 state のライン WPH の From→To（離した時に 1 回だけ計算。確定できる判定の時だけ）
-        var preview: RailPlanPreview?
-        /// 下書きを作った時のレイアウトの版（確定の直前に変わっていたら計画を作り直す）
-        var layoutRevision: Int
     }
 
-    /// 手動レールの下書きの 1 ストローク（trackDRAG S2）。erased は消しゴムが上を通って下書きから外したセル
-    private struct RailDraftStroke: Equatable {
-        var points: [GridPoint]
-        var erased: Set<GridPoint> = []
-    }
-
-    /// 下書きの敷くセル（LinePlanner.draftRailCells の結果）
-    private typealias RailDraftResult = (cells: [RailCell], blocked: [GridPoint], newCount: Int)
-
-    /// draftRailCells の結果のキャッシュ（参照型にして、body の評価中に書いても再描画を起こさない）
-    private final class RailDraftCache {
-        struct Key: Equatable {
-            var strokes: [RailDraftStroke]
-            var pending: [GridPoint]
-            var layoutRevision: Int
-        }
-        var key: Key?
-        var value: RailDraftResult = ([], [], 0)
-    }
 
     /// つまみの直径と当たり判定の半径（pt、§2.1）
     static let connectKnobDiameter: CGFloat = 24
     static let connectKnobHitRadius: CGFloat = 22
-    /// 間引き（§2.4）：直前の計算がこれを超えていたら、同じ終点に connectSettleSeconds 留まってから計算する
-    static let connectThrottleSeconds: Double = 0.05
-    static let connectSettleSeconds: Double = 0.1
 
     static let zoomRange: ClosedRange<CGFloat> = 0.3...2.0
     /// ダブルタップで循環するズーム段階（§2.1）
@@ -618,7 +595,6 @@ struct MapScene: View {
     static let maxDrawnLots = 80
     /// 長押しで持ち上げるまでの秒数（§2.1）
     static let liftDuration: Double = 0.35
-    /// この距離（pt）を超えて動いたらパン／なぞりとみなす（長押しは不成立）
     static let touchSlop: CGFloat = 6
     /// 施設帯の行数（区画の北端から y = −3〜−1）
     static let facilityBandRows = 3
@@ -633,22 +609,14 @@ struct MapScene: View {
 
     /// いまの操作状態（GameStore.mapMode へ書き出す。ContentView がクイックチップを隠す判定に使う）
     private var currentMapMode: MapMode {
-        if store.railMode { return .rail }
         if ghostActive { return .placing }
         return connectDraft != nil ? .connecting : .normal
-    }
-
-    /// レールモードの道具（パンは2本指に寄せたので「移動」は無い）
-    enum RailTool: Hashable {
-        case draw
-        case erase
     }
 
     private enum TouchMode: Equatable {
         case undecided
         case pan
         case pinch
-        case stroke
         /// 表示中のゴーストを掴んで動かす（grab = 掴んだセルのゴースト原点からのずれ）
         case ghost(grab: GridPoint)
         /// 長押しで持ち上げた装置を動かす
@@ -683,7 +651,6 @@ struct MapScene: View {
          onOpenEntry: @escaping () -> Void,
          onOpenShipping: @escaping () -> Void,
          onTrackLot: @escaping (UUID) -> Void = { _ in },
-         onOpenRailCard: @escaping (GridPoint) -> Void = { _ in },
          onOpenStockerCard: @escaping () -> Void = {},
          onTrackedLotDirection: @escaping (String?) -> Void = { _ in },
          bottomBarFrame: CGRect = .zero,
@@ -697,7 +664,6 @@ struct MapScene: View {
         self.onOpenEntry = onOpenEntry
         self.onOpenShipping = onOpenShipping
         self.onTrackLot = onTrackLot
-        self.onOpenRailCard = onOpenRailCard
         self.onOpenStockerCard = onOpenStockerCard
         self.onTrackedLotDirection = onTrackedLotDirection
         self.bottomBarFrame = bottomBarFrame
@@ -734,9 +700,6 @@ struct MapScene: View {
         .onChange(of: moveRequest) { _, toolId in
             handleMoveRequest(toolId)
         }
-        .onChange(of: store.railMode) { _, isOn in
-            railModeChanged(isOn)
-        }
         .onChange(of: currentMapMode, initial: true) { _, mode in
             if store.mapMode != mode { store.mapMode = mode }
         }
@@ -760,6 +723,13 @@ struct MapScene: View {
         .onChange(of: bottomBarFrame) { _, _ in
             refitIfProvisional()
         }
+        .confirmationDialog("編集する接続", isPresented: Binding(
+            get: { !linkChoices.isEmpty }, set: { if !$0 { linkChoices = [] } }
+        ), titleVisibility: .visible) {
+            ForEach(linkChoices, id: \.self) { link in
+                Button(linkLabel(link)) { openLink(link.from, link.to) }
+            }
+        }
         .alert(
             "区画を購入",
             isPresented: Binding(
@@ -769,7 +739,6 @@ struct MapScene: View {
             presenting: pendingParcel
         ) { coord in
             Button("購入 \(MoneyFormat.yen(Engine.expansionCostYen(state: store.state)))") {
-                // 配置中・レールモード以外の失敗はバナーへ（ui-redesign §3.12）
                 if !store.buyParcel(coord: coord) {
                     store.enqueue(.info(Copy.noCash, isError: true))
                 }
@@ -789,16 +758,10 @@ struct MapScene: View {
         static let cannotBuy = "購入できない"
         static let cancel = "キャンセル"
         static let forSale = "売地"
-        // つなぐドラッグ（trackDRAG S1 §2.3）。新しい語は「経路なし」だけ。ほかは既存の語
-        static let noRoute = "経路なし"
         static let unconnected = "未接続"
-        static let noDestination = "行き先なし"
-        static let cannotLay = "敷けない"
         static let done = "完了"
     }
 
-    /// レールモードの初回案内を出す秒数
-    static let railCoachSeconds: Double = 4
 
     // MARK: キャンバス
 
@@ -818,8 +781,7 @@ struct MapScene: View {
                                          trackedLotId: store.trackedLotId,
                                          activeCard: store.activeCard,
                                          isMission: isMission,
-                                         isRailMode: store.railMode,
-                                         isBuilding: store.railMode || ghostActive || connectDraft != nil
+                                         isBuilding: ghostActive || connectDraft != nil
                                             || connectHover != nil,
                                          showNumbers: showNumbers,
                                          bottleneckChangedAt: bottleneckChangedAt)
@@ -831,7 +793,7 @@ struct MapScene: View {
         // 残る動き（FOUP と本線の流れドット、研究棟の煙、ミッション中の脈動、律速が替わった直後の脈動、問題時の点滅）だけで判定する
         let bottleneckPulsing = data.bottleneckToolId != nil
             && drawContext.bottleneckPulses(now: Date().timeIntervalSinceReferenceDate)
-        let paused = data.railLots.isEmpty && !decor.researchActive && !animatingR2
+        let paused = data.transportLots.isEmpty && !decor.researchActive && !animatingR2
             && !isMission && !bottleneckPulsing
         return GeometryReader { geo in
             TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: paused)) { timeline in
@@ -859,15 +821,25 @@ struct MapScene: View {
             }
             .simultaneousGesture(touchGesture(geometry: geometry, layout: layout))
             .simultaneousGesture(magnifyGesture)
-            .background(
-                TwoFingerPanCatcher(isEnabled: store.railMode,
-                                    onChanged: { twoFingerPanChanged($0) },
-                                    onEnded: { twoFingerPanEnded() })
-            )
             .overlay(alignment: .top) {
-                // 配置バー・レールバー・つなぐの下書きのバーはドックの位置（画面下端、高さ 64pt）に出す（ui-redesign §3.10）
-                if store.railMode || ghostActive || connectDraft != nil {
+                if ghostActive || connectDraft != nil {
                     bottomBarLayer(layout: layout, canvasFrame: geo.frame(in: .global), size: geo.size)
+                }
+            }
+            .overlay(alignment: .topLeading) {
+                if let node = selectedNode, !ghostActive, connectDraft == nil {
+                    let incident = layout.links.filter { $0.from == node || $0.to == node }
+                    if !incident.isEmpty {
+                        Menu {
+                            ForEach(incident, id: \.self) { link in
+                                Button(linkLabel(link)) { openLink(link.from, link.to) }
+                            }
+                        } label: {
+                            Label("接続 \(incident.count)", systemImage: "point.3.connected.trianglepath.dotted")
+                                .padding(8).background(.regularMaterial, in: Capsule())
+                        }
+                        .padding(.leading, 8).padding(.top, visibleTopEdge + 8)
+                    }
                 }
             }
             .onAppear {
@@ -925,11 +897,6 @@ struct MapScene: View {
     private var magnifyGesture: some Gesture {
         MagnifyGesture()
             .onChanged { value in
-                // 2本指が入ったら：なぞりは捨て、長押しの持ち上げも成立させない
-                if store.railMode && !strokeCancelled {
-                    strokeCancelled = true
-                    railStroke = []
-                }
                 if touch?.mode == .undecided {
                     touch?.mode = .pinch
                 }
@@ -944,7 +911,6 @@ struct MapScene: View {
             }
     }
 
-    /// 1本指のタッチ。始点で役割を決める：レールモードならなぞり、ゴーストの上ならゴースト移動、
     /// それ以外は「未定」→ 動けばパン／0.35 秒動かず装置の上なら持ち上げ（§2.1）。
     /// ゴーストの確定はしない（確定は浮動ツールバーのボタンだけ。β1 実機FB対応）
     private func touchGesture(geometry: FloorGridGeometry, layout: FloorLayout) -> some Gesture {
@@ -969,12 +935,6 @@ struct MapScene: View {
                                        height: start.height + value.translation.height)
                 case .pinch:
                     break
-                case .stroke:
-                    guard !strokeCancelled, !railStroke.isEmpty || moved > Self.touchSlop else { return }
-                    if railStroke.isEmpty {
-                        extendStroke(to: geometry.cell(at: value.startLocation))
-                    }
-                    extendStroke(to: geometry.cell(at: value.location))
                 case .ghost(let grab):
                     guard moved > Self.touchSlop else { return }
                     let cell = geometry.cell(at: value.location)
@@ -988,14 +948,9 @@ struct MapScene: View {
                 }
             }
             .onEnded { _ in
-                if touch?.mode == .stroke, !strokeCancelled, !railStroke.isEmpty {
-                    commitStroke(layout: layout)
-                }
                 if case .connect(let from)? = touch?.mode {
                     finishConnectDrag(from: from)
                 }
-                railStroke = []
-                strokeCancelled = false
                 touch = nil
                 panAtDragStart = nil
             }
@@ -1006,14 +961,10 @@ struct MapScene: View {
         suppressNextTap = false
         // 前のタッチが取り消しで終わっていた場合の後始末
         panAtDragStart = nil
-        railStroke = []
         connectHover = nil
         let cell = geometry.cell(at: location)
         var mode = TouchMode.undecided
-        if store.railMode {
-            mode = .stroke
-            strokeCancelled = false
-        } else if let ghost = ghostStatus(layout: layout) {
+        if let ghost = ghostStatus(layout: layout) {
             // ゴーストとその周囲 1 セルを掴めば動かせる（指のブレ吸収）。それ以外はパン
             let size = FloorLayout.footprintSize(modelId: ghost.tool.modelId, rotation: ghostRotation)
             let dx = cell.x - ghost.origin.x
@@ -1026,8 +977,7 @@ struct MapScene: View {
             // 下書きの終点を引き直す時は、離すまで今の下書きを残して見せる
             mode = .connect(from: from)
             suppressNextTap = true
-            connectHover = ConnectHover(to: connectDraft?.plan.to, plan: connectDraft?.plan, stale: false,
-                                        finger: location)
+            connectHover = ConnectHover(to: connectDraft?.plan.to, plan: connectDraft?.plan, finger: location)
         }
         touch = TouchTrack(id: touchSeq, start: location, mode: mode)
         if mode == .undecided && !ghostActive && connectDraft == nil {
@@ -1041,7 +991,7 @@ struct MapScene: View {
     /// 長押し成立：同じタッチがまだ動いていなければ、指の下の装置を持ち上げてゴーストにする（§2.4）
     private func liftIfStill(touchId: Int, at location: CGPoint) {
         guard let current = touch, current.id == touchId, current.mode == .undecided,
-              !store.railMode, !ghostActive, connectDraft == nil, let layout = store.state.fab.layout else { return }
+              !ghostActive, connectDraft == nil, let layout = store.state.fab.layout else { return }
         let cell = FloorGridGeometry(zoom: zoom, pan: panOffset).cell(at: location)
         // 長押しは装置の上でだけ。空き床は何もしない（誤爆防止）
         guard let tool = store.state.fab.placed.first(where: { layout.cells(of: $0).contains(cell) }) else { return }
@@ -1053,7 +1003,7 @@ struct MapScene: View {
     /// 装置を持ち上げてゴーストにする（長押しと「移動」依頼で共通）。持ち上げられなければ false
     @discardableResult
     private func beginLift(toolId: UUID) -> Bool {
-        guard !store.railMode, !ghostActive,
+        guard !ghostActive,
               let tool = store.state.fab.placed.first(where: { $0.id == toolId }) else { return false }
         cancelConnect()
         movingToolId = tool.id
@@ -1066,43 +1016,6 @@ struct MapScene: View {
         return true
     }
 
-    /// レールモードの2本指パン（UIKit の認識器から）
-    private func twoFingerPanChanged(_ translation: CGSize) {
-        if !strokeCancelled {
-            strokeCancelled = true
-            railStroke = []
-        }
-        let start = panAtTwoFingerStart ?? panOffset
-        if panAtTwoFingerStart == nil {
-            panAtTwoFingerStart = panOffset
-        }
-        panOffset = CGSize(width: start.width + translation.width, height: start.height + translation.height)
-    }
-
-    private func twoFingerPanEnded() {
-        panAtTwoFingerStart = nil
-    }
-
-    /// なぞったセル列を伸ばす（離れたセルへは Manhattan で補完）
-    private func extendStroke(to cell: GridPoint) {
-        guard let last = railStroke.last else {
-            railStroke = [cell]
-            return
-        }
-        var cursor = last
-        var added = 0
-        while cursor != cell && added < 200 {
-            if cursor.x != cell.x {
-                cursor = GridPoint(x: cursor.x + (cell.x > cursor.x ? 1 : -1), y: cursor.y)
-            } else {
-                cursor = GridPoint(x: cursor.x, y: cursor.y + (cell.y > cursor.y ? 1 : -1))
-            }
-            railStroke.append(cursor)
-            added += 1
-        }
-    }
-
-    // MARK: タップ
 
     /// 投入口・出荷口・ストッカーのタップ判定の最小の一辺（画面座標、ui-redesign §3.11）
     static let minHitSide: CGFloat = 44
@@ -1115,7 +1028,6 @@ struct MapScene: View {
     }
 
     /// タップのヒットテスト（§2.1）：施設帯 → 投入口／出荷口 → 売地 → 装置 → FOUP →
-    /// 投入口・出荷口・ストッカー（44pt に広げた判定、ui-redesign §3.11）→ 混雑レール → それ以外は選択解除
     private func handleTap(at location: CGPoint, geometry: FloorGridGeometry, layout: FloorLayout) {
         let cell = geometry.cell(at: location)
         if suppressNextTap {
@@ -1125,10 +1037,6 @@ struct MapScene: View {
         message = nil
         // つなぐの下書き中：マップのタップでは何もしない（キャンセル・確定はバー、終点の引き直しは印のドラッグ）
         if connectDraft != nil { return }
-        if store.railMode {
-            railTap(cell, layout: layout)
-            return
-        }
         if ghostActive {
             // ゴースト表示中：タップはゴーストの移動だけ（ゴースト自身のタップは無視）
             if let ghost = ghostStatus(layout: layout) {
@@ -1159,19 +1067,17 @@ struct MapScene: View {
             selectedToolId = hitTool.id
             return
         }
-        // FOUP：レール上ロットのいるセル → LotCard（追跡、§4.5）。
-        // 装置前の列のロットは、列の位置（railQueueSlots のセル）でも当たる（deadlock-fix-plan §5.1）
-        let queueSlots = Engine.railQueueSlots(state: store.state)
+        let queue = Self.queuePositions(state: store.state)
         if let lot = store.state.fab.sim?.lots.first(where: { lot in
-            guard case .rail(let cellIndex, _) = lot.location, lot.path.indices.contains(cellIndex) else { return false }
-            return lot.path[cellIndex] == cell || queueSlots[lot.id] == cell
+            guard let p = queue[lot.id] ?? Self.transportPosition(lot, layout: layout, tools: store.state.fab.placed) else { return false }
+            let center = geometry.point(unit: p)
+            return hypot(center.x - location.x, center.y - location.y) < max(5, geometry.cellSize * 0.30)
         }) {
             selectedToolId = nil
             onTrackLot(lot.id)
             return
         }
         // 投入口・出荷口・ストッカー：小さく見えるズームでも押せるよう、中心から最低 44pt 四方で判定する
-        // （装置・FOUP の後、レールの前。ui-redesign §3.11）
         let entryRect = geometry.rect(origin: layout.entry.origin, width: FloorLayout.entrySize.width,
                                       depth: FloorLayout.entrySize.depth)
         if Self.expandedHitRect(entryRect).contains(location) {
@@ -1191,43 +1097,27 @@ struct MapScene: View {
             onOpenStockerCard()
             return
         }
-        // 混雑しているレールセル（停止ロット 2 個以上）→ RailCard（§2.5・§3.1）
-        if layout.railIndex[cell] != nil, (Engine.railCongestion(state: store.state)[cell] ?? 0) >= 2 {
-            selectedToolId = nil
-            onOpenRailCard(cell)
+        let hits = layout.links.compactMap({ link -> (TransportLink, CGFloat)? in
+            guard let ends = Self.segment(link, layout: layout, tools: store.state.fab.placed) else { return nil }
+            let a = geometry.point(unit: ends.0), b = geometry.point(unit: ends.1)
+            let dx = b.x - a.x, dy = b.y - a.y
+            let t = min(1, max(0, ((location.x-a.x)*dx + (location.y-a.y)*dy) / max(1, dx*dx+dy*dy)))
+            return (link, hypot(location.x-a.x-t*dx, location.y-a.y-t*dy))
+        }).filter { $0.1 <= 8 }.sorted { $0.1 < $1.1 }.map { $0.0 }
+        if let first = hits.first {
+            if hits.count == 1 { openLink(first.from, first.to) }
+            else { linkChoices = hits }
             return
         }
-        // 空き床・それ以外のレール
         selectedToolId = nil
         // MapCardContainer のカードはマップの空いた場所のタップで閉じる（ui-redesign §3 冒頭）。
         // 建設ドロワーは表示中もマップを触れる（ゴースト配置の前段）ので閉じない
         switch store.activeCard {
         case .manage?, .goal?, .entry?, .nodeSwitch?, .shipping?, .research?, .subsidy?, .defect?,
-             .problems?, .rail?, .stocker?:
+             .problems?, .stocker?:
             store.activeCard = nil
         default:
             break
-        }
-    }
-
-    /// レールモードの1セルタップ（敷設は空きセルのみ。既存レールの向きは変えない）。
-    /// 敷くタップは 1 セルのストロークとして下書きに足す（課金は確定の時。trackDRAG S2 §3.1）
-    private func railTap(_ cell: GridPoint, layout: FloorLayout) {
-        switch railTool {
-        case .erase:
-            // 消しゴムは今のまま即時に撤去・全額返金（取消の対象外）。下書きのセルなら下書きから外す
-            eraseFromDraft([cell])
-            if layout.railIndex[cell] != nil && !store.removeRail(at: cell) {
-                message = Copy.stockerFull
-            }
-        case .draw:
-            // 既存レールと下書きのセルは何もしない（誤タップで無言の向き変更が起きていたため）。空きなら東向きで下書きへ
-            if layout.railIndex[cell] != nil
-                || railDraftResult(layout: layout, includePending: false).cells.contains(where: { $0.point == cell }) {
-                return
-            } else if layout.railPlacementError(at: cell, among: store.state.fab.placed) == nil {
-                railDraft.append(RailDraftStroke(points: [cell]))
-            }
         }
     }
 
@@ -1240,189 +1130,6 @@ struct MapScene: View {
         center(on: cell)
     }
 
-    // MARK: レール
-
-    /// なぞったセル列から敷くセルを決める。純粋な計画ロジックは LinePlanner.plannedRailCells へ移した
-    /// （line-build U1：自動レールと共通にし、HeadlessCheck から検証できるよう Foundation だけのファイルに置く）
-    static func plannedRailCells(stroke: [GridPoint], layout: FloorLayout) -> [RailCell] {
-        LinePlanner.plannedRailCells(stroke: stroke, layout: layout)
-    }
-
-    /// 下書きの敷くセル・敷けないセル・新設セル数（trackDRAG S2 §3.1）。includePending なら、
-    /// なぞり中の敷くストロークも下書きの最後に足した形で返す（なぞり中のプレビュー用）
-    private func railDraftResult(layout: FloorLayout, includePending: Bool) -> RailDraftResult {
-        let pending = includePending && railTool == .draw && railStroke.count >= 2 ? railStroke : []
-        let key = RailDraftCache.Key(strokes: railDraft, pending: pending, layoutRevision: store.layoutRevision)
-        if railDraftCache.key == key { return railDraftCache.value }
-        var strokes = railDraft.map { $0.points }
-        var erased = railDraft.map { $0.erased }
-        if !pending.isEmpty {
-            strokes.append(pending)
-            erased.append([])
-        }
-        let value = LinePlanner.draftRailCells(strokes: strokes, layout: layout, tools: store.state.fab.placed,
-                                               erased: erased)
-        railDraftCache.key = key
-        railDraftCache.value = value
-        return value
-    }
-
-    /// 下書きの総額（新設セル × 200 万円）
-    private func railDraftTotalYen(_ result: RailDraftResult) -> Double {
-        Double(result.newCount) * Engine.railCellCostYen
-    }
-
-    /// 消しゴムが通ったセルを下書きから外す（お金は動かない）。全部のセルを外したストロークは捨てる
-    private func eraseFromDraft(_ points: [GridPoint]) {
-        guard !railDraft.isEmpty, !points.isEmpty else { return }
-        let erasedPoints = Set(points)
-        var changed = false
-        for index in railDraft.indices {
-            let hit = erasedPoints.intersection(railDraft[index].points)
-            if !hit.isSubset(of: railDraft[index].erased) {
-                railDraft[index].erased.formUnion(hit)
-                changed = true
-            }
-        }
-        if changed {
-            railDraft.removeAll { Set($0.points).isSubset(of: $0.erased) }
-        }
-    }
-
-    /// 消しゴムのなぞりの上にある下書きのセル（なぞり中の表示用）
-    private func draftEraseTargets(layout: FloorLayout) -> [GridPoint] {
-        guard !railDraft.isEmpty, !railStroke.isEmpty else { return [] }
-        let stroke = Set(railStroke)
-        let existing = layout.railIndex
-        return railDraftResult(layout: layout, includePending: false).cells
-            .map { $0.point }
-            .filter { stroke.contains($0) && existing[$0] == nil }
-    }
-
-    /// なぞりの中で撤去対象になる既存レールのセル（重複なし）
-    private func eraseTargets(layout: FloorLayout) -> [GridPoint] {
-        let existing = layout.railIndex
-        var seen = Set<GridPoint>()
-        var result: [GridPoint] = []
-        for point in railStroke where existing[point] != nil && !seen.contains(point) {
-            seen.insert(point)
-            result.append(point)
-        }
-        return result
-    }
-
-    private func commitStroke(layout: FloorLayout) {
-        defer { railStroke = [] }
-        guard !railStroke.isEmpty else { return }
-        if railTool == .erase {
-            // 消しゴムは今のまま即時に撤去・全額返金で、取消（↶）の対象にしない（trackDRAG S2 §3.1・§3.3）。
-            // 下書きのセルの上を通ったら、そのセルを下書きから外す（お金は動かない）
-            eraseFromDraft(railStroke)
-            var failed = 0
-            for point in eraseTargets(layout: layout) {
-                if !store.removeRail(at: point) {
-                    failed += 1
-                }
-            }
-            if failed > 0 {
-                message = "×\(failed) \(Copy.stockerFull)"
-            }
-            return
-        }
-        // 敷くストロークは下書きに足すだけ（課金は確定ボタンの時。1 セルだけのなぞりは今までどおり何もしない）
-        guard railStroke.count >= 2 else { return }
-        railDraft.append(RailDraftStroke(points: railStroke))
-        message = nil
-    }
-
-    /// 下書きを確定する（trackDRAG S2 §3.2）。総額が所持金を超えれば 1 セルも敷かない（一部だけ敷く挙動は廃止）
-    private func confirmRailDraft(layout: FloorLayout) {
-        let draft = railDraftResult(layout: layout, includePending: false)
-        guard !draft.cells.isEmpty else { return }
-        switch store.commitRailPlan(rails: draft.cells, kind: .manualRails) {
-        case .railsOnly, .built:
-            railDraft = []
-            message = nil
-        case .insufficientCash:
-            message = Copy.noCash
-        case .failed:
-            message = Copy.cannotLay
-        }
-    }
-
-    /// レールバーの ↶（trackDRAG S2 §3.3）：下書きにストロークがあれば最後のストロークを外す（お金は動かない）。
-    /// 下書きが空なら確定済みのスタックの末尾を戻す（つなぐ・配置・手動レールのどれでも。常設の丸ボタンと同じ）
-    private func undoRailStep() {
-        if !railDraft.isEmpty {
-            railDraft.removeLast()
-            message = nil
-            return
-        }
-        let refundYen = store.topBuildUndoPlan?.refundYen ?? 0
-        switch store.undoTopBuild() {
-        case nil:
-            message = nil
-            if refundYen > 0 {
-                store.enqueue(.info("+" + MoneyFormat.yen(refundYen), isError: false))
-            }
-        case .stockerFull?:
-            message = Copy.stockerFull
-        case .blocked?:
-            // 戻せない段は GameStore が捨てる。理由は出さない（段数が減るだけ。§5-6）
-            break
-        }
-    }
-
-    private func railModeChanged(_ isOn: Bool) {
-        railStroke = []
-        strokeCancelled = false
-        // 下書きはレールモードに入る時も抜ける時も捨てる（課金していないので何も失わない。§3.2）
-        railDraft = []
-        railTool = .draw
-        message = nil
-        // 初めてレールモードに入った時だけ、バーの上に操作の案内を 4 秒出す（ui-redesign §3.10）
-        if isOn && !railCoachShown {
-            railCoachShown = true
-            withAnimation { railCoachVisible = true }
-            DispatchQueue.main.asyncAfter(deadline: .now() + Self.railCoachSeconds) {
-                withAnimation { railCoachVisible = false }
-            }
-        } else if !isOn {
-            railCoachVisible = false
-        }
-        if isOn && ghostActive {
-            cancelGhost()
-        }
-        // つなぐの下書きはレールモードに入ったら捨てる（課金していないので何も失わない）
-        if isOn {
-            cancelConnect()
-        }
-    }
-
-    /// レールモードのポート候補：装置外周（4近傍）のうち、既にレールがあるセル（RailGraph.portCells）と、
-    /// レールを敷けるセル（購入済み・装置／固定設備と重ならない）
-    private func portCandidates(layout: FloorLayout, data: FloorDrawData) -> [GridPoint] {
-        let graph = RailGraph(layout: layout)
-        let rails = layout.railIndex
-        var occupied = layout.facilityCells()
-        for item in data.tools {
-            occupied.formUnion(layout.cells(of: item.tool))
-        }
-        var result = Set<GridPoint>()
-        for item in data.tools {
-            let footprint = layout.cells(of: item.tool)
-            result.formUnion(graph.portCells(footprint: footprint))
-            for cell in footprint {
-                for d in RailDirection.ordered {
-                    let next = cell.moved(d)
-                    if rails[next] == nil, !occupied.contains(next), layout.isPurchased(cell: next) {
-                        result.insert(next)
-                    }
-                }
-            }
-        }
-        return Array(result)
-    }
 
     // MARK: ゴースト（購入・倉庫・持ち上げ移動で共通）
 
@@ -1466,36 +1173,11 @@ struct MapScene: View {
                                   among: store.state.fab.placed) == nil
     }
 
-    /// 自動レールの計画（line-build U1・U4）。自動レールが切・ドラッグ中・置けない位置・つながっている位置では空
-    private func ghostRails(layout: FloorLayout, ghost: GhostStatus) -> [RailCell] {
-        guard autoRailEnabled, !isDraggingGhost, let target = buildTarget,
-              ghostFootprintPlaceable(ghost, layout: layout) else { return [] }
-        return store.detourPlan(target: target, origin: ghost.origin, rotation: ghostRotation).rails
-    }
-
-    /// 自動レールの計画が背骨の時の、戻り側のセル（第2段c）。条件は ghostRails と同じで、計画のキャッシュも共用
-    private func ghostReturnCells(layout: FloorLayout, ghost: GhostStatus) -> Set<GridPoint> {
-        guard autoRailEnabled, !isDraggingGhost, let target = buildTarget,
-              ghostFootprintPlaceable(ghost, layout: layout) else { return [] }
-        return store.detourPlanDetail(target: target, origin: ghost.origin, rotation: ghostRotation).spineReturnCells
-    }
-
-    /// 「どこなら付くか」（第2段c）：ゴーストのフットプリントが未開区画 1 つに収まる時だけ、その区画で計画が立つセル。
-    /// レールのある区画・初期フロアの区画・区画をまたぐゴースト・自動レールが切の時は空（表示を変えない）。
-    /// ゴーストの位置によらない集合なので、ドラッグ中もそのまま出す（GameStore がキャッシュする）
-    private func ghostAttachableCells(layout: FloorLayout, ghost: GhostStatus) -> Set<GridPoint> {
-        guard autoRailEnabled, let target = buildTarget else { return [] }
-        let size = FloorLayout.footprintSize(modelId: ghost.tool.modelId, rotation: ghostRotation)
-        let footprint = FloorLayout.cells(origin: ghost.origin, size: size)
-        guard let parcel = LinePlanner.untouchedParcel(of: footprint, layout: layout) else { return [] }
-        return store.attachableCells(target: target, rotation: ghostRotation, parcel: parcel)
-    }
-
     /// ライブプレビュー（line-build U2・U4）。ドラッグ中は作り直さず、直前の値（薄く出す）を返す
-    private func ghostPreview(layout: FloorLayout, ghost: GhostStatus, rails: [RailCell]) -> (preview: BuildPreview?, stale: Bool) {
+    private func ghostPreview(layout: FloorLayout, ghost: GhostStatus) -> (preview: BuildPreview?, stale: Bool) {
         if isDraggingGhost { return (store.lastBuildPreview, true) }
         guard let target = buildTarget, ghostFootprintPlaceable(ghost, layout: layout) else { return (nil, false) }
-        return (store.buildPreview(target: target, origin: ghost.origin, rotation: ghostRotation, rails: rails), false)
+        return (store.buildPreview(target: target, origin: ghost.origin, rotation: ghostRotation), false)
     }
 
     /// ゴーストの対象装置と確定できない理由（ゴーストが無ければ nil）。
@@ -1536,7 +1218,6 @@ struct MapScene: View {
     }
 
     /// 配置依頼が来たらゴーストを出す。位置は置き場の候補（line-build U5：上流の装置の下流でつながる空き、
-    /// 無ければ迂回レールが付く最寄りの空き）で、候補が無ければ今までどおり画面中央のセル（§2.2）。
     /// 候補が画面の見える範囲の外ならカメラを寄せる。nil になったら畳む（持ち上げ中は残す）
     private func beginPlacement(_ request: PlacementRequest?) {
         guard let request else {
@@ -1551,18 +1232,15 @@ struct MapScene: View {
         ghostRotation = 0
         message = nil
         cancelConnect()
-        if store.railMode {
-            store.railMode = false
-        }
         if case .stored(let toolId) = request,
            !store.state.fab.storedEquipment.contains(where: { $0.id == toolId }) {
             placement = nil
             return
         }
         guard let layout = store.state.fab.layout, canvasSize.width > 0, let tool = ghostTarget() else { return }
-        var fromToolId: UUID?
-        if case .purchase(_, let from) = request { fromToolId = from }
-        if let suggestion = LinePlanner.suggestedPlacement(state: store.state, tool: tool, fromToolId: fromToolId) {
+        let upstream: UUID?
+        if case .purchase(_, let from) = request { upstream = from } else { upstream = nil }
+        if let suggestion = LinePlanner.suggestedPlacement(state: store.state, tool: tool, after: upstream) {
             ghostRotation = suggestion.rotation
             ghostOrigin = suggestion.origin
             let size = FloorLayout.footprintSize(modelId: tool.modelId, rotation: suggestion.rotation)
@@ -1578,16 +1256,13 @@ struct MapScene: View {
         updateGhost(to: GridPoint(x: center.x - size.width / 2, y: center.y - size.depth / 2), layout: layout)
     }
 
-    /// 確定ボタン（購入して置く／倉庫から置く／移動）。line-build U3：計画レールと装置をまとめて確定する
-    /// （GameStore.buildAndConnect。総額を先に確かめ、途中で失敗したら何も変えない）。自動レールが切なら計画レールは空で、
     /// 従来の buyAndPlace／placeStoredTool／movePlacedTool と同じ Engine の関数だけが呼ばれる
     private func confirmPlacement(layout: FloorLayout) {
         guard let ghost = ghostStatus(layout: layout), ghost.error == nil, let target = buildTarget else {
             message = Copy.cannotPlace
             return
         }
-        let rails = ghostRails(layout: layout, ghost: ghost)
-        switch store.buildAndConnect(target: target, origin: ghost.origin, rotation: ghostRotation, rails: rails) {
+        switch store.buildAndConnect(target: target, origin: ghost.origin, rotation: ghostRotation) {
         case .built(let toolId):
             let wasMove = placement == nil
             finishGhost()
@@ -1595,9 +1270,6 @@ struct MapScene: View {
                 placement = nil
                 selectedToolId = toolId
             }
-        case .railsOnly:
-            // 装置の確定（buildAndConnect）では来ない。レールだけの確定（trackDRAG S0 の commitRailPlan）の結果
-            finishGhost()
         case .insufficientCash:
             message = Copy.noCash
         case .failed:
@@ -1625,25 +1297,14 @@ struct MapScene: View {
         var overlay = FloorEditOverlay()
         overlay.addableParcels = Self.addableParcels(layout: layout)
         if let ghost = ghostStatus(layout: layout) {
+            overlay.ghostUnconnected = placement != nil
+            overlay.ghostModelId = ghost.tool.modelId
             overlay.ghostOrigin = ghost.origin
             overlay.ghostSize = FloorLayout.footprintSize(modelId: ghost.tool.modelId, rotation: ghostRotation)
             overlay.ghostValid = ghost.error == nil
-            // line-build U4：ゴーストの番号、計画レール（なぞりのプレビューと同じ描き方）、未接続のプラグ
             if let process = Catalog.model(id: ghost.tool.modelId)?.process {
                 overlay.ghostProcess = process
                 overlay.ghostStepRank = LinePlanner.stepRanks(state: store.state)[process]
-            }
-            if !store.railMode {
-                let rails = ghostRails(layout: layout, ghost: ghost)
-                // 第2段c：背骨の戻り側は strokeCells から分けて持ち、弱く描く（本線側は今までどおり）
-                let returnCells = ghostReturnCells(layout: layout, ghost: ghost)
-                overlay.strokeCells = rails.map { $0.point }.filter { !returnCells.contains($0) }
-                overlay.plannedReturnCells = rails.map { $0.point }.filter { returnCells.contains($0) }
-                // 第2段c：未開区画では、計画が立つセルを床に薄く塗る
-                overlay.attachableCells = Array(ghostAttachableCells(layout: layout, ghost: ghost))
-                if !isDraggingGhost, let preview = ghostPreview(layout: layout, ghost: ghost, rails: rails).preview {
-                    overlay.ghostUnconnected = !preview.connected
-                }
             }
         }
         overlay.liftedToolId = placement == nil ? movingToolId : nil
@@ -1655,17 +1316,7 @@ struct MapScene: View {
                 overlay.placementFlashPhase = max(phase, 0)
             }
         }
-        if store.railMode {
-            // 下書き（trackDRAG S2）は道具によらず計画レールの描き方で出す。敷くなぞり中はそのストロークも足す
-            let draft = railDraftResult(layout: layout, includePending: true)
-            overlay.strokeCells = draft.cells.map { $0.point }
-            overlay.blockedCells = draft.blocked
-            if railTool == .erase {
-                overlay.eraseCells = eraseTargets(layout: layout) + draftEraseTargets(layout: layout)
-            }
-            overlay.portCells = portCandidates(layout: layout, data: data)
-        }
-        if !store.railMode && !ghostActive {
+        if !ghostActive {
             applyConnectOverlay(&overlay, layout: layout)
         }
         return overlay
@@ -1691,38 +1342,38 @@ struct MapScene: View {
         }
     }
 
-    /// 始点の印の位置（セル単位）：装置はつまみ、レールはセルの中心
     private func connectStartUnit(_ end: LinePlanner.ConnectEnd, layout: FloorLayout) -> CGPoint? {
         switch end {
         case .tool(let id):
             guard let tool = store.state.fab.placed.first(where: { $0.id == id }) else { return nil }
             return connectKnobUnit(tool: tool, layout: layout)
-        case .rail(let point):
-            return CGPoint(x: CGFloat(point.x) + 0.5, y: CGFloat(point.y) + 0.5)
+        default:
+            guard let rect = connectEndRect(end, layout: layout) else { return nil }
+            return CGPoint(x: CGFloat(rect.origin.x) + CGFloat(rect.width) / 2,
+                           y: CGFloat(rect.origin.y) + CGFloat(rect.depth) + 0.3)
         }
     }
 
-    /// つまみ（§2.1）：通常モードで、選択中の装置（ToolCard が出ている）か、開いているレールカードのセルにだけ出す
     private func connectKnob(layout: FloorLayout) -> (end: LinePlanner.ConnectEnd, unit: CGPoint)? {
-        guard !store.railMode, !ghostActive, connectDraft == nil else { return nil }
+        guard !ghostActive, connectDraft == nil else { return nil }
         if let id = selectedToolId {
             guard let tool = store.state.fab.placed.first(where: { $0.id == id }),
                   let unit = connectKnobUnit(tool: tool, layout: layout) else { return nil }
             return (.tool(id), unit)
         }
-        if case .rail(let cell)? = store.activeCard,
-           let start = LinePlanner.resolveConnectEnd(at: cell, role: .start, from: nil, layout: layout,
-                                                     tools: store.state.fab.placed),
-           let unit = connectStartUnit(start, layout: layout) {
-            return (start, unit)
+        let start: LinkNode
+        switch store.activeCard {
+        case .entry?, .nodeSwitch?: start = .entry
+        case .stocker?: start = .stocker
+        default: return nil
         }
-        return nil
+        return connectStartUnit(start, layout: layout).map { (start, $0) }
     }
 
     /// 未接続の装置のつまみ（シボ条件(2)）：layoutProblems の入口・出口の未接続から対象を導く（FloorDrawData のグレーのランプ・
     /// 切断プラグと同じ集合）。選択中の装置は connectKnob で出すので除く。並びは placed の順
     private func unconnectedToolKnobs(layout: FloorLayout) -> [(end: LinePlanner.ConnectEnd, unit: CGPoint)] {
-        guard !store.railMode, !ghostActive, connectDraft == nil else { return [] }
+        guard !ghostActive, connectDraft == nil else { return [] }
         var unconnected = Set<UUID>()
         for problem in store.layoutProblems {
             switch problem {
@@ -1742,7 +1393,6 @@ struct MapScene: View {
         return knobs
     }
 
-    /// 終点の強調の矩形（装置はフットプリント、レールはそのセル）
     private func connectEndRect(_ end: LinePlanner.ConnectEnd, layout: FloorLayout)
         -> (origin: GridPoint, width: Int, depth: Int)? {
         switch end {
@@ -1750,8 +1400,9 @@ struct MapScene: View {
             guard let tool = store.state.fab.placed.first(where: { $0.id == id }) else { return nil }
             let size = FloorLayout.footprintSize(modelId: tool.modelId, rotation: tool.rotation)
             return (tool.origin, size.width, size.depth)
-        case .rail(let point):
-            return (point, 1, 1)
+        case .entry: return (layout.entry.origin, FloorLayout.entrySize.width, FloorLayout.entrySize.depth)
+        case .shipping: return (layout.shipping.origin, FloorLayout.shippingSize.width, FloorLayout.shippingSize.depth)
+        case .stocker: return (layout.stocker.origin, FloorLayout.stockerSize.width, FloorLayout.stockerSize.depth)
         }
     }
 
@@ -1780,33 +1431,11 @@ struct MapScene: View {
     }
 
     /// ドラッグ中：指のセルから終点を決め、終点が前回と変わった時だけ計画する（§2.4）。
-    /// 直前の計算が 50ms を超えていたら、同じ終点に 100ms 留まってから計算する（待つ間は直前の計画を薄く描く）
     private func updateConnectTarget(from: LinePlanner.ConnectEnd, cell: GridPoint, layout: FloorLayout) {
-        let end = LinePlanner.resolveConnectEnd(at: cell, role: .end, from: from, layout: layout,
-                                                tools: store.state.fab.placed)
-        guard var hover = connectHover, hover.to != end else { return }
-        hover.to = end
-        guard let end, end != from else {
-            hover.plan = nil
-            hover.stale = false
-            connectHover = hover
-            return
-        }
-        if store.hasConnectionPlan(from: from, to: end) || store.lastConnectPlanSeconds <= Self.connectThrottleSeconds {
-            hover.plan = store.connectionPlan(from: from, to: end)
-            hover.stale = false
-        } else {
-            hover.stale = hover.plan != nil
-            let touchId = touch?.id
-            DispatchQueue.main.asyncAfter(deadline: .now() + Self.connectSettleSeconds) {
-                guard let current = touch, current.id == touchId, current.mode == .connect(from: from),
-                      var latest = connectHover, latest.to == end else { return }
-                latest.plan = store.connectionPlan(from: from, to: end)
-                latest.stale = false
-                connectHover = latest
-            }
-        }
-        connectHover = hover
+        let end = LinePlanner.resolveConnectEnd(at: cell, layout: layout, tools: store.state.fab.placed)
+        guard connectHover?.to != end else { return }
+        connectHover?.to = end
+        connectHover?.plan = end.map { plan(from, $0, .manual) }
     }
 
     /// 離した時（§2.1）：終点なし・始点と同じなら何もしない（下書きがあればそのまま）。終点があれば下書きにする
@@ -1814,46 +1443,51 @@ struct MapScene: View {
         let hover = connectHover
         connectHover = nil
         guard let to = hover?.to, to != from else { return }
-        connectDraft = makeConnectDraft(store.connectionPlan(from: from, to: to))
+        openLink(from, to)
         message = nil
     }
 
-    private func makeConnectDraft(_ plan: LinePlanner.ConnectPlan) -> ConnectDraft {
-        // ライン WPH の From→To は確定できる判定の時だけ、離した時に 1 回だけ計算する（§2.4）
-        let preview = plan.canCommit ? store.railPlanPreview(rails: plan.rails) : nil
-        return ConnectDraft(plan: plan, preview: preview, layoutRevision: store.layoutRevision)
+    private func plan(_ from: LinkNode, _ to: LinkNode, _ mode: TransportMode) -> LinePlanner.ConnectPlan {
+        LinePlanner.planConnection(from: from, to: to, mode: mode, state: store.state)
     }
 
-    /// 下書きの確定（§2.1）：確定の直前に今の state で判定し直し、赤に変わっていたら確定せず下書きを作り直す。
-    /// 通れば store.commitRailPlan(kind: .connect)。成功したら通常モードへ（選択はそのまま）
-    private func confirmConnection() {
-        guard let draft = connectDraft else { return }
-        let plan = draft.plan
-        if plan.verdict == .notNeeded {
-            cancelConnect()
-            return
+    private var selectedNode: LinkNode? {
+        if let id = selectedToolId { return .tool(id) }
+        switch store.activeCard {
+        case .entry?, .nodeSwitch?: return .entry
+        case .shipping?: return .shipping
+        case .stocker?: return .stocker
+        default: return nil
         }
-        if store.layoutRevision != draft.layoutRevision {
-            // 下書きの後にレイアウトが変わった：計画が変わるなら作り直して見せる（確定はしない）
-            let fresh = store.connectionPlan(from: plan.from, to: plan.to)
-            if fresh != plan {
-                connectDraft = makeConnectDraft(fresh)
-                return
+    }
+
+    private func linkLabel(_ link: TransportLink) -> String {
+        func name(_ node: LinkNode) -> String {
+            switch node {
+            case .entry: return "投入口"
+            case .shipping: return "出荷口"
+            case .stocker: return "ストッカー"
+            case .tool(let id):
+                guard let tool = store.state.fab.placed.first(where: { $0.id == id }) else { return "装置" }
+                return "\(tool.modelId) (\(tool.origin.x), \(tool.origin.y))"
             }
         }
-        if case .blocked = store.evaluateConnection(rails: plan.rails, from: plan.from, to: plan.to) {
-            connectDraft = makeConnectDraft(store.connectionPlan(from: plan.from, to: plan.to))
-            return
-        }
-        switch store.commitRailPlan(rails: plan.rails, kind: .connect) {
-        case .railsOnly, .built:
-            connectDraft = nil
-            message = nil
-        case .insufficientCash:
-            message = Copy.noCash
-        case .failed:
-            message = Copy.cannotLay
-        }
+        return "\(name(link.from)) → \(name(link.to)) · \(link.mode.title)"
+    }
+
+    private func openLink(_ from: LinkNode, _ to: LinkNode) {
+        message = nil
+        let mode = store.state.fab.layout?.links.first { $0.from == from && $0.to == to }?.mode ?? .manual
+        connectDraft = ConnectDraft(plan: plan(from, to, mode))
+    }
+
+    private func confirmConnection() {
+        guard let previous = connectDraft?.plan else { return }
+        let fresh = plan(previous.from, previous.to, previous.link.mode)
+        guard fresh == previous else { connectDraft = ConnectDraft(plan: fresh); return }
+        if fresh.verdict == .notNeeded || (fresh.canCommit && store.editLink(fresh.link)) {
+            cancelConnect()
+        } else { message = "接続できません" }
     }
 
     /// 下書き・ドラッグを捨てる（課金は一度もしていない）
@@ -1867,14 +1501,14 @@ struct MapScene: View {
     static func connectTone(_ verdict: LinePlanner.ConnectVerdict) -> ConnectTone {
         switch verdict {
         case .notNeeded, .flows: return .ok
-        case .flowsWithNote: return .note
+        case .outOfOrder: return .note
         case .blocked: return .blocked
         }
     }
 
     static func connectColor(_ tone: ConnectTone) -> Color {
         switch tone {
-        case .ok: return .blue
+        case .ok: return Color(red: 0.10, green: 0.56, blue: 0.33)
         case .note: return .yellow
         case .blocked: return .red
         }
@@ -1888,30 +1522,16 @@ struct MapScene: View {
 
     /// 終点の脇の札（§2.3 の表）。文字は「経路なし」以外は既存の語、ほかはアイコンと数字
     private func connectTag(_ plan: LinePlanner.ConnectPlan) -> ConnectTag? {
+        let label: String
         switch plan.verdict {
-        case .notNeeded:
-            return ConnectTag(tone: .ok, systemImage: "checkmark", text: nil)
-        case .flows:
-            return ConnectTag(tone: .ok, systemImage: nil,
-                              text: MoneyFormat.yen(Double(plan.newCellCount) * Engine.railCellCostYen))
-        case .flowsWithNote(.outOfOrder(let fromRank, let toRank)):
-            return ConnectTag(tone: .note, systemImage: nil,
-                              text: "\(Self.circledRank(fromRank))→\(Self.circledRank(toRank))")
-        case .flowsWithNote(.viaStocker):
-            return ConnectTag(tone: .note, systemImage: "archivebox", text: nil)
-        case .blocked(.noRoute):
-            return ConnectTag(tone: .blocked, systemImage: nil, text: Copy.noRoute)
-        case .blocked(.unconnected):
-            return ConnectTag(tone: .blocked, systemImage: "powerplug", text: Copy.unconnected)
-        case .blocked(.noDestination):
-            return ConnectTag(tone: .blocked, systemImage: nil, text: Copy.noDestination)
-        case .blocked(.invalidEnd):
-            // 終点の印を赤にするだけ（文字なし）
-            return nil
+        case .outOfOrder(let a, let b): label = "\(Self.circledRank(a))→\(Self.circledRank(b))"
+        case .blocked: label = "接続不可"
+        case .notNeeded: label = plan.link.mode.title
+        case .flows: label = MoneyFormat.yen(plan.cost)
         }
+        return ConnectTag(tone: Self.connectTone(plan.verdict), systemImage: nil, text: label)
     }
 
-    /// つなぐドラッグの描画の値（ドラッグ中・下書き・つまみ）
     private func applyConnectOverlay(_ overlay: inout FloorEditOverlay, layout: FloorLayout) {
         if case .connect(let from)? = touch?.mode, let hover = connectHover {
             let start = connectStartUnit(from, layout: layout)
@@ -1919,10 +1539,10 @@ struct MapScene: View {
             if let to = hover.to {
                 overlay.connectEndRect = connectEndRect(to, layout: layout)
                 if let plan = hover.plan {
-                    overlay.connectCells = plan.rails.map { $0.point }
+                    overlay.connectRubberFrom = start
+                    overlay.connectRubberTo = endCenter(to, layout: layout)
                     overlay.connectTone = Self.connectTone(plan.verdict)
-                    overlay.connectStale = hover.stale
-                    if !hover.stale && plan.to == to {
+                    if plan.to == to {
                         overlay.connectEndTone = Self.connectTone(plan.verdict)
                         overlay.connectTag = connectTag(plan)
                     }
@@ -1933,7 +1553,8 @@ struct MapScene: View {
                 overlay.connectRubberTo = FloorGridGeometry(zoom: zoom, pan: panOffset).unit(hover.finger)
             }
         } else if let draft = connectDraft {
-            overlay.connectCells = draft.plan.rails.map { $0.point }
+            overlay.connectRubberFrom = connectStartUnit(draft.plan.from, layout: layout)
+            overlay.connectRubberTo = endCenter(draft.plan.to, layout: layout)
             overlay.connectTone = Self.connectTone(draft.plan.verdict)
             overlay.connectEndRect = connectEndRect(draft.plan.to, layout: layout)
             overlay.connectEndTone = Self.connectTone(draft.plan.verdict)
@@ -2057,9 +1678,6 @@ struct MapScene: View {
         let centerY: CGFloat
         if CGFloat(maxY - bandTop) * cs <= bottom - top {
             centerY = CGFloat(bandTop + maxY) / 2
-        } else if let line = Self.mainLineCells(layout: layout), !line.isEmpty {
-            // 本線の重心（セル中心の平均）。施設帯は上に切れてよい（§3.5）
-            centerY = line.reduce(CGFloat(0)) { $0 + CGFloat($1.y) + 0.5 } / CGFloat(line.count)
         } else {
             centerY = CGFloat(bandTop + maxY) / 2
         }
@@ -2085,14 +1703,52 @@ struct MapScene: View {
         applyInitialFit(layout: layout)
     }
 
-    /// 本線のセル（map-declutter §3.2）：投入口のポートセルから、レールの進行方向に辿って出荷口のポートセルに着くまでの
-    /// 最短経路。経路が無い（寸断中・ポートが無い）なら nil（呼び出し側で全セルを本線扱いにする）
-    static func mainLineCells(layout: FloorLayout) -> [GridPoint]? {
-        let graph = RailGraph(layout: layout)
-        let starts = graph.portCells(footprint: layout.entryCells())
-        let goals = Set(graph.portCells(footprint: layout.shippingCells()))
-        guard !starts.isEmpty, !goals.isEmpty else { return nil }
-        return graph.shortestPath(from: starts, to: goals)
+    /// Offset the directed line to the right, separating opposing handoffs.
+    fileprivate static func segment(_ link: TransportLink, layout: FloorLayout, tools: [ToolInstance]) -> (CGPoint, CGPoint)? {
+        func bounds(_ node: LinkNode) -> CGRect? {
+            let cells = layout.footprint(of: node, tools: tools)
+            guard let a = cells.first, let b = cells.last else { return nil }
+            return CGRect(x: CGFloat(a.x), y: CGFloat(a.y), width: CGFloat(b.x-a.x+1), height: CGFloat(b.y-a.y+1))
+        }
+        guard let a = bounds(link.from), let b = bounds(link.to) else { return nil }
+        let dx = b.midX - a.midX, dy = b.midY - a.midY
+        let length = max(hypot(dx,dy), 0.001)
+        func port(_ rect: CGRect, sign: CGFloat) -> CGPoint {
+            let t = 0.49 / max(max(abs(dx)/rect.width, abs(dy)/rect.height), 0.001)
+            return CGPoint(x: rect.midX + sign*dx*t - dy/length*0.15,
+                           y: rect.midY + sign*dy*t + dx/length*0.15)
+        }
+        return (port(a, sign: 1), port(b, sign: -1))
+    }
+
+    fileprivate static func queuePositions(state: GameState) -> [UUID: CGPoint] {
+        let anchors = Engine.railQueueSlots(state: state)
+        var counts: [GridPoint: Int] = [:]
+        var positions: [UUID: CGPoint] = [:]
+        for lot in state.fab.sim?.lots ?? [] {
+            guard let p = anchors[lot.id] else { continue }
+            let index = counts[p, default: 0]
+            counts[p] = index + 1
+            positions[lot.id] = CGPoint(x: CGFloat(p.x) + 0.18 + CGFloat(index % 4) * 0.28,
+                                        y: CGFloat(p.y) - 0.18 - CGFloat(index / 4) * 0.24)
+        }
+        return positions
+    }
+
+    private static func transportPosition(_ lot: Lot, layout: FloorLayout, tools: [ToolInstance],
+                                          elapsed: Double = 0) -> CGPoint? {
+        guard case .inTransit(let remaining, _) = lot.location, let origin = lot.linkOrigin else { return nil }
+        let end: LinkNode
+        switch lot.destination {
+        case .tool(let id)?: end = .tool(id)
+        case .stocker?: end = .stocker
+        case .shipping?: end = .shipping
+        case nil: return nil
+        }
+        let link = TransportLink(from: origin, to: end, mode: .manual)
+        guard let ends = segment(link, layout: layout, tools: tools) else { return nil }
+        let progress = CGFloat(min(1, max(0, 1 - (remaining-elapsed) / max(0.001, lot.linkTravelMinutes ?? 0))))
+        return CGPoint(x: ends.0.x + (ends.1.x-ends.0.x)*progress, y: ends.0.y + (ends.1.y-ends.0.y)*progress)
     }
 
     /// 装置が「見える範囲」（目標ストリップの下端〜ToolCard の上端）の外なら、その範囲の中央へパンする（map-declutter §3.3・U4）
@@ -2149,14 +1805,11 @@ struct MapScene: View {
         return Self.directionArrows[(sector % 8 + 8) % 8]
     }
 
-    /// ロットの代表セル：レール上は path[cellIndex]（装置前の列のロットは railQueueSlots のセル）、
     /// ポート内は装置の原点、ストッカー／投入口はそのエリアの原点
     static func lotAnchorCell(state: GameState, layout: FloorLayout, lotId: UUID) -> GridPoint? {
         guard let lot = state.fab.sim?.lots.first(where: { $0.id == lotId }) else { return nil }
         switch lot.location {
-        case .rail(let cellIndex, _):
-            guard lot.path.indices.contains(cellIndex) else { return nil }
-            return Engine.railQueueSlots(state: state)[lot.id] ?? lot.path[cellIndex]
+        case .rail: return nil
         case .port(let toolId, _):
             return state.fab.placed.first(where: { $0.id == toolId })?.origin
         case .stocker:
@@ -2164,8 +1817,9 @@ struct MapScene: View {
         case .entry:
             return layout.entry.origin
         case .inTransit:
-            // 仮想搬送（layout なしの旧モード）はフロア上に位置を持たない
-            return nil
+            return (queuePositions(state: state)[lot.id] ?? transportPosition(lot, layout: layout, tools: state.fab.placed)).map {
+                GridPoint(x: Int(floor($0.x)), y: Int(floor($0.y)))
+            }
         }
     }
 
@@ -2187,9 +1841,7 @@ struct MapScene: View {
         moveRequest = nil
     }
 
-    // MARK: 配置バー・レールバー（ドックの位置、ui-redesign §3.10）
 
-    /// ドックの位置（画面下端、高さ 64pt）に配置バーかレールバーを出し、その上に 1 行の通知（エラー・案内）を積む
     @ViewBuilder
     private func bottomBarLayer(layout: FloorLayout, canvasFrame: CGRect, size: CGSize) -> some View {
         // ContentView が測ったドックの枠をキャンバスの座標へ。未計測なら画面下端
@@ -2198,17 +1850,9 @@ struct MapScene: View {
             : min(max(bottomBarFrame.maxY - canvasFrame.minY, Self.dockHeight), size.height)
         VStack(spacing: 6) {
             Spacer(minLength: 0)
-            if store.railMode {
-                if railCoachVisible {
-                    barNotice("なぞって敷く・2本指で移動", isError: false)
-                }
-                railNotice(layout: layout)
-                railBar(layout: layout)
-            } else if let ghost = ghostStatus(layout: layout) {
-                // line-build U4：確定ボタンは総額（装置＋計画レールの新設セル）、バーの上の 1 行はプレビュー
-                let rails = ghostRails(layout: layout, ghost: ghost)
-                let shown = ghostPreview(layout: layout, ghost: ghost, rails: rails)
-                let totalYen = placementTotalYen(rails: rails)
+            if let ghost = ghostStatus(layout: layout) {
+                let shown = ghostPreview(layout: layout, ghost: ghost)
+                let totalYen = buildTarget.map(store.placementCost) ?? 0
                 if let error = ghost.error {
                     barNotice(error, isError: true)
                 } else if let message {
@@ -2228,47 +1872,21 @@ struct MapScene: View {
         .frame(width: size.width, height: barBottom)
     }
 
-    /// 下書きの総額（新設セル × 200 万円）
-    private func connectTotalYen(_ plan: LinePlanner.ConnectPlan) -> Double {
-        Double(plan.newCellCount) * Engine.railCellCostYen
+    private func endCenter(_ node: LinkNode, layout: FloorLayout) -> CGPoint? {
+        guard let r = connectEndRect(node, layout: layout) else { return nil }
+        return CGPoint(x: CGFloat(r.origin.x) + CGFloat(r.width)/2, y: CGFloat(r.origin.y) + CGFloat(r.depth)/2)
     }
 
-    /// 下書きのバーの上の 1 行（§2.1・§2.3）：失敗 → 赤の理由 → 資金不足 → ライン WPH の From→To
-    @ViewBuilder
-    private func connectNotice(_ draft: ConnectDraft) -> some View {
-        let plan = draft.plan
-        if let message {
-            barNotice(message, isError: true)
-        } else if case .blocked(let block) = plan.verdict {
-            switch block {
-            case .noRoute:
-                barNotice(Copy.noRoute, isError: true)
-            case .unconnected:
-                Label(Copy.unconnected, systemImage: "powerplug")
-                    .font(.caption.bold())
-                    .foregroundStyle(Color.red)
-                    .lineLimit(1)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(.ultraThinMaterial, in: Capsule())
-                    .padding(.horizontal, 12)
-            case .noDestination:
-                barNotice(Copy.noDestination, isError: true)
-            case .invalidEnd:
-                EmptyView()
-            }
-        } else if plan.canCommit && connectTotalYen(plan) > store.state.cashYen {
-            barNotice(Copy.noCash, isError: true)
-        } else if let preview = draft.preview {
-            FromTo(from: preview.lineWPHBefore, to: preview.lineWPHAfter, systemImage: "speedometer", label: "ライン")
-                .font(.caption.bold())
-                .lineLimit(1)
-                .minimumScaleFactor(0.7)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(.ultraThinMaterial, in: Capsule())
-                .padding(.horizontal, 12)
-                .transition(.opacity)
+    @ViewBuilder private func connectNotice(_ draft: ConnectDraft) -> some View {
+        let link = draft.plan.link
+        if let layout = store.state.fab.layout {
+            let tools = store.state.fab.placed
+            let error = layout.linkError(for: link, tools: tools)
+            let minutes = layout.travelMinutes(for: link, tools: tools)
+            if let error { barNotice(error, isError: true) }
+            else if draft.plan.cost > store.state.cashYen { barNotice(Copy.noCash, isError: true) }
+            else if let message { barNotice(message, isError: true) }
+            else { barNotice("\(link.mode.title) · \(String(format: "%.1f", minutes))分 · 同時\(link.mode.capacity)個", isError: false) }
         }
     }
 
@@ -2276,7 +1894,7 @@ struct MapScene: View {
     /// 赤の判定と所持金不足では押せない。もう流れている（notNeeded）時は ✓ だけで閉じる
     private func connectBar(_ draft: ConnectDraft) -> some View {
         let plan = draft.plan
-        let totalYen = connectTotalYen(plan)
+        let totalYen = plan.cost
         let notNeeded = plan.verdict == .notNeeded
         let canConfirm = notNeeded || (plan.canCommit && totalYen <= store.state.cashYen)
         return HStack(spacing: 8) {
@@ -2284,6 +1902,19 @@ struct MapScene: View {
                 cancelConnect()
                 message = nil
             }
+            Menu {
+                ForEach(TransportMode.allCases, id: \.self) { mode in
+                    Button(mode.title) {
+                        connectDraft = ConnectDraft(plan: self.plan(plan.from, plan.to, mode))
+                        message = nil
+                    }
+                }
+                if let installed = store.state.fab.layout?.links.first(where: { $0.from == plan.from && $0.to == plan.to }) {
+                    Button("接続を撤去", role: .destructive) {
+                        if store.editLink(installed, remove: true) { cancelConnect() }
+                    }
+                }
+            } label: { Label(plan.link.mode.title, systemImage: "chevron.up.chevron.down") }
             Button {
                 confirmConnection()
             } label: {
@@ -2359,14 +1990,7 @@ struct MapScene: View {
         .transition(.opacity)
     }
 
-    /// 確定の総額：購入は装置代、倉庫・移動は 0 に、計画レールの新設セルの敷設費を足す
-    private func placementTotalYen(rails: [RailCell]) -> Double {
-        guard let target = buildTarget else { return 0 }
-        let cost = store.buildCost(target: target, rails: rails)
-        return cost.toolYen + cost.railYen
-    }
 
-    /// 配置バー：キャンセル（56×52）、回転（56×52）、自動レールの入切（44×52、line-build U4）、
     /// 間隔 16、確定（残り全幅、高さ 52、prominent。文字は総額）
     private func placementBar(layout: FloorLayout, ghost: GhostStatus, totalYen: Double) -> some View {
         let canConfirm = ghost.error == nil && totalYen <= store.state.cashYen
@@ -2376,11 +2000,6 @@ struct MapScene: View {
             }
             barIconButton("rotate.right", label: "回転", width: 56, height: 52) {
                 ghostRotation = (ghostRotation + 90) % 360
-            }
-            // 自動レールの入切（アイコン 1 つ。入の時は塗り。切なら装置だけ置ける＝従来どおり）
-            barIconButton("point.topleft.down.to.point.bottomright.curvepath", label: "自動レール",
-                          width: 44, height: 52, isSelected: autoRailEnabled) {
-                autoRailEnabled.toggle()
             }
             // 確定はこのボタンだけ（β1 実機FB対応）。キャンセルとは 16pt 離す
             Button {
@@ -2410,8 +2029,6 @@ struct MapScene: View {
         .background(.ultraThinMaterial)
     }
 
-    /// 確定ボタンの文字（ui-redesign §3.12、line-build U4）：購入は総額（装置＋計画レール）。
-    /// 倉庫からは「置く」、移動は「移動」で、計画レールが付く時だけその敷設費（課金前に額が見える。§5.3-1）
     private func confirmTitle(totalYen: Double) -> String {
         switch placement {
         case .purchase:
@@ -2441,127 +2058,6 @@ struct MapScene: View {
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
-    /// レールバー（trackDRAG S2 §3.2）：敷く／消す（各 56×44）、↶（44×44）、✕（44×44、下書きがある時だけ）、
-    /// ✓（最小 88×44、prominent。下書きが無ければ完了、あれば総額で確定）。説明文は出さない
-    private func railBar(layout: FloorLayout) -> some View {
-        let draft = railDraftResult(layout: layout, includePending: false)
-        let totalYen = railDraftTotalYen(draft)
-        let hasDraft = !railDraft.isEmpty
-        let canCommit = !draft.cells.isEmpty && totalYen <= store.state.cashYen
-        let stackCount = store.buildStack.count
-        let canUndo = hasDraft || stackCount > 0
-        return HStack(spacing: 8) {
-            HStack(spacing: 4) {
-                barIconButton("pencil", label: "敷く", width: 56, height: 44, isSelected: railTool == .draw) {
-                    railTool = .draw
-                }
-                barIconButton("eraser", label: "消す", width: 56, height: 44, isSelected: railTool == .erase) {
-                    railTool = .erase
-                }
-            }
-            Spacer(minLength: 0)
-            // ↶：下書きの最後のストローク → 確定済みのスタックの末尾（§3.3）。下書きが空の時は段数のバッジ
-            barIconButton("arrow.uturn.backward", label: hasDraft || stackCount == 0 ? "戻す" : "戻す \(stackCount)",
-                          width: 44, height: 44) {
-                undoRailStep()
-            }
-            .overlay(alignment: .topTrailing) {
-                if !hasDraft && stackCount > 0 {
-                    Text("\(stackCount)")
-                        .font(.caption2.bold().monospacedDigit())
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 4)
-                        .frame(minWidth: 16, minHeight: 16)
-                        .background(Capsule().fill(Color.accentColor))
-                        .offset(x: 4, y: -4)
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
-                }
-            }
-            .disabled(!canUndo)
-            .opacity(canUndo ? 1 : 0.4)
-            if hasDraft {
-                barIconButton("xmark", label: Copy.cancel, width: 44, height: 44) {
-                    railDraft = []
-                    message = nil
-                }
-            }
-            if hasDraft {
-                Button {
-                    confirmRailDraft(layout: layout)
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "checkmark")
-                        Text(MoneyFormat.yen(totalYen))
-                            .monospacedDigit()
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.6)
-                    }
-                    .font(.headline)
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 8)
-                    .frame(minWidth: 88, minHeight: 44)
-                    .background(RoundedRectangle(cornerRadius: 12)
-                        .fill(canCommit ? Color.accentColor : Color.gray.opacity(0.5)))
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .disabled(!canCommit)
-            } else {
-                barIconButton("checkmark", label: Copy.done, width: 88, height: 44, isProminent: true) {
-                    store.railMode = false
-                }
-            }
-        }
-        .padding(.horizontal, 12)
-        .frame(maxWidth: .infinity)
-        .frame(height: Self.dockHeight)
-        .background(.ultraThinMaterial)
-    }
-
-    /// レールバーの上の 1 行（trackDRAG S2 §3.2）。なぞり中は数字（敷く：下書き全体の「+新設セル数 総額」、
-    /// 消す：「−撤去数 +返金」）、それ以外は 失敗の語 → 資金不足 → 敷けない ×n の順に 1 つだけ
-    @ViewBuilder
-    private func railNotice(layout: FloorLayout) -> some View {
-        if !railStroke.isEmpty {
-            railPreviewText(layout: layout)
-        } else if let message {
-            barNotice(message, isError: true)
-        } else if !railDraft.isEmpty {
-            let draft = railDraftResult(layout: layout, includePending: false)
-            if railDraftTotalYen(draft) > store.state.cashYen {
-                barNotice(Copy.noCash, isError: true)
-            } else if !draft.blocked.isEmpty {
-                barNotice("\(Copy.cannotLay) ×\(draft.blocked.count)", isError: true)
-            }
-        }
-    }
-
-    /// なぞり中の数字：敷設中は下書き全体の「+3 600万円」（資金不足は赤）、消去中「−2 +400万円」
-    private func railPreviewText(layout: FloorLayout) -> some View {
-        let text: String
-        var isError = false
-        switch railTool {
-        case .draw:
-            let draft = railDraftResult(layout: layout, includePending: true)
-            let cost = railDraftTotalYen(draft)
-            text = "+\(draft.newCount) \(MoneyFormat.yen(cost))"
-            isError = cost > store.state.cashYen
-        case .erase:
-            let targets = eraseTargets(layout: layout)
-            let refund = Engine.railRefundYen(state: store.state, points: targets)
-            text = "−\(targets.count) +\(MoneyFormat.yen(refund))"
-        }
-        return Text(text)
-            .font(.subheadline.bold().monospacedDigit())
-            .foregroundStyle(isError ? Color.red : Color.primary)
-            .lineLimit(1)
-            .minimumScaleFactor(0.7)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .background(.ultraThinMaterial, in: Capsule())
-            .padding(.horizontal, 12)
-    }
 
     // MARK: 描画
 
@@ -2574,7 +2070,7 @@ struct MapScene: View {
         let parcelSize = FloorLayout.parcelSize
 
         // 1. 外側（未購入より暗い）
-        context.fill(Path(bounds), with: .color(Color(white: 0.16)))
+        context.fill(Path(bounds), with: .color(Self.pixelOutline))
 
         // 施設帯の地面（区画の外接矩形の北側 3 行。§1.3・付録B 段1）。
         // フロアとの境の縁石（A4）は削除（map-declutter §3.4：地面の色の差で境が分かる）
@@ -2582,10 +2078,10 @@ struct MapScene: View {
         let bandRect = g.rect(origin: band.origin, width: band.width, depth: Self.facilityBandRows)
         if bandRect.intersects(bounds) {
             context.fill(Path(bandRect.insetBy(dx: 1, dy: 1)),
-                         with: .color(Color(red: 0.33, green: 0.40, blue: 0.31)))
+                         with: .color(Color(red: 0.24, green: 0.33, blue: 0.36)))
         }
 
-        // 2. 区画（map-declutter §3.2：市松は薄く常時、孔のドット（A7）は拡大時だけ、グリッド線（A8）は建設時と拡大時だけ）
+        // 床のパネル割りと、建設・拡大時のセル境界を別々に描く。
         let showsPerfDots = ctx.isCloseup
         let showsGridLines = ctx.isBuilding || ctx.isCloseup
         var gridLines = Path()
@@ -2598,18 +2094,23 @@ struct MapScene: View {
                 let rect = g.rect(origin: GridPoint(x: px * parcelSize, y: py * parcelSize), width: parcelSize, depth: parcelSize)
                 guard rect.intersects(bounds) else { continue }
                 if layout.parcels.contains(coord) {
-                    context.fill(Path(rect), with: .color(Color(white: 0.95)))
-                    // クリーンルーム床（P5環境・第2ゲート）: パネルの市松＋グレーチング孔を手続き描画（アセット0KB）
-                    for cy in 0..<parcelSize {
-                        for cx in 0..<parcelSize {
-                            let cellRect = CGRect(x: rect.minX + CGFloat(cx) * cs, y: rect.minY + CGFloat(cy) * cs,
-                                                  width: cs, height: cs)
-                            guard cellRect.intersects(bounds) else { continue }
-                            if (cx + cy) % 2 == 0 { cellTints.addRect(cellRect) }
+                    context.fill(Path(rect), with: .color(Color(red: 0.77, green: 0.84, blue: 0.83)))
+                    // 2×2セルの保守パネル。拡大時だけ右下の換気スリットが見える。
+                    let lip = max(1, cs * 0.055)
+                    for cy in stride(from: 0, to: parcelSize, by: 2) {
+                        for cx in stride(from: 0, to: parcelSize, by: 2) {
+                            let panel = CGRect(x: rect.minX + CGFloat(cx) * cs + lip,
+                                               y: rect.minY + CGFloat(cy) * cs + lip,
+                                               width: 2 * cs - 2 * lip, height: 2 * cs - 2 * lip)
+                            guard panel.intersects(bounds) else { continue }
+                            cellTints.addRect(panel)
                             if showsPerfDots {
-                                let d = max(cs * 0.09, 1)
-                                perfDots.addRect(CGRect(x: cellRect.midX - d / 2, y: cellRect.maxY - d - cs * 0.08,
-                                                        width: d, height: d))
+                                let d = max(cs * 0.06, 1)
+                                for row in 0..<2 {
+                                    perfDots.addRect(CGRect(x: panel.maxX - 7 * d,
+                                                            y: panel.maxY - CGFloat(2 + row * 2) * d,
+                                                            width: 5 * d, height: d))
+                                }
                             }
                         }
                     }
@@ -2625,12 +2126,12 @@ struct MapScene: View {
                     }
                     parcelBorders.addRect(rect)
                 } else {
-                    context.fill(Path(rect.insetBy(dx: 1, dy: 1)), with: .color(Color(white: 0.26)))
+                    context.fill(Path(rect.insetBy(dx: 1, dy: 1)), with: .color(Color(red: 0.20, green: 0.28, blue: 0.31)))
                 }
             }
         }
-        // 市松の濃い方は白 0.90 → 0.93（コントラストを下げる。A6）
-        context.fill(cellTints, with: .color(Color(white: 0.93)))
+        // Pooled panel faces, ventilation slots and survey lines.
+        context.fill(cellTints, with: .color(Color(red: 0.84, green: 0.89, blue: 0.87)))
         if showsPerfDots {
             context.fill(perfDots, with: .color(Color.gray.opacity(0.35)))
         }
@@ -2650,117 +2151,77 @@ struct MapScene: View {
                                affordable: decor.cashYen >= decor.parcelCostYen, cellSize: cs)
             }
         }
-
-        // 2.5 「どこなら付くか」（line-build 第2段c）：未開区画で、ゴーストを置くと自動レールの計画が立つセルを
-        // 床の高さに薄い緑で塗る（レール・装置・ゴースト・計画レールより下）。1 パスにまとめて 1 回の fill
-        if !overlay.attachableCells.isEmpty {
-            var attachable = Path()
-            for point in overlay.attachableCells {
-                let rect = g.rect(origin: point, width: 1, depth: 1)
-                guard rect.intersects(bounds) else { continue }
-                attachable.addRect(rect)
+        for segment in data.segments {
+            let link = segment.link
+            let a = g.point(unit: segment.start), b = g.point(unit: segment.end)
+            let color: Color = link.mode == .manual ? .brown : link.mode == .efem ? .teal : .indigo
+            let dash: [CGFloat] = link.mode == .manual ? [3, 4] : []
+            let baseWidth = max(1, cs * (link.mode == .oht ? 0.13 : 0.09))
+            // リンクの見せ方も常時／選択時／問題時の 3 層に分ける（map-declutter の考え方）。
+            // 選択中と編集中（つなぐドラッグ・配置）は従来どおり。無選択の通常時は本線を細く薄くし、
+            // ストッカー往復はほぼ消す。流れ（搬送中）・混雑（行き先前の列）・寸断側だけを目立たせる
+            let ends = FloorDrawData.LinkEnds(from: link.from, to: link.to)
+            let opacity: Double
+            var lineWidth = baseWidth
+            var crossIntervals: [ClosedRange<CGFloat>] = []
+            if let node = selectedNode {
+                opacity = (node == link.from || node == link.to) ? 0.95 : 0.09
+            } else if ctx.isBuilding {
+                opacity = 0.36
+            } else if data.problemLinkEnds.contains(ends) {
+                opacity = 0.8
+                lineWidth = baseWidth * 1.15
+                crossIntervals = data.crossingIntervals[ends] ?? []
+            } else if data.congestedLinkEnds.contains(ends) {
+                opacity = 0.7
+                lineWidth = baseWidth * 1.1
+                crossIntervals = data.crossingIntervals[ends] ?? []
+            } else if data.activeLinkEnds.contains(ends) {
+                opacity = 0.55
+                lineWidth = baseWidth * 1.2
+                crossIntervals = data.crossingIntervals[ends] ?? []
+            } else if link.from == .stocker || link.to == .stocker {
+                opacity = 0.05
+                lineWidth = baseWidth * 0.6
+            } else {
+                opacity = 0.16
+                lineWidth = baseWidth * 0.62
+                crossIntervals = data.crossingIntervals[ends] ?? []
             }
-            context.fill(attachable, with: .color(Color(red: 0.16, green: 0.72, blue: 0.40).opacity(0.16)))
-        }
-
-        // 3. レール（熱色の地色 → 土台 → 芯線 → 方向シェブロン）
-        // 熱色レール（§3.1）凡例：混雑度＝そのセルに連なる待ち列の長さ。
-        //   0〜1 = 地色なし／2〜3 = 黄／4〜5 = 橙／6 以上 = 赤（半透明でレールが透けて見える濃さ）
-        // map-declutter §3.4・B1：橙・赤は問題時層としてどのズームでも（従レーンにも）出す。
-        // 黄は拡大時と、RailCard 表示中のその対象セルだけ（§3.3）
-        var heatYellow = Path()
-        var heatOrange = Path()
-        var heatRed = Path()
-        let railCardCell = ctx.railCardCell
-        for rail in data.rails {
-            guard let level = data.congestion[rail.point], level >= 2 else { continue }
-            let rect = g.rect(origin: rail.point, width: 1, depth: 1)
-            guard rect.intersects(bounds) else { continue }
-            switch level {
-            case 2...3:
-                if ctx.isCloseup || railCardCell == rail.point { heatYellow.addRect(rect) }
-            case 4...5: heatOrange.addRect(rect)
-            default: heatRed.addRect(rect)
-            }
-        }
-        context.fill(heatYellow, with: .color(Color.yellow.opacity(0.35)))
-        context.fill(heatOrange, with: .color(Color.orange.opacity(0.42)))
-        context.fill(heatRed, with: .color(Color.red.opacity(0.42)))
-
-        // レール本体（B2・B6、map-declutter §3.2）：本線は今の描き方（土台 0.42cs＋芯線＋流れドット）、
-        // 本線以外（従レーン）は土台を 0.26cs・白 0.66 に下げ、芯線と流れドットは描かない。
-        // シェブロン（B4）はレールモードと拡大時だけ（本線・従レーンとも）
-        let showsChevrons = ctx.isRailMode || ctx.isCloseup
-        var trackBase = Path()
-        var trackCore = Path()
-        var sideBase = Path()
-        var chevrons = Path()
-        let half = cs / 2
-        for rail in data.rails {
-            let c = g.center(rail.point)
-            guard bounds.insetBy(dx: -cs, dy: -cs).contains(c) else { continue }
-            let isMain = data.isMainLine(rail.point)
-            for arm in rail.arms {
-                let d = arm.delta
-                let end = CGPoint(x: c.x + CGFloat(d.dx) * half, y: c.y + CGFloat(d.dy) * half)
-                if isMain {
-                    trackBase.move(to: c)
-                    trackBase.addLine(to: end)
-                    trackCore.move(to: c)
-                    trackCore.addLine(to: end)
-                } else {
-                    sideBase.move(to: c)
-                    sideBase.addLine(to: end)
+            if crossIntervals.isEmpty {
+                var line = Path()
+                line.move(to: a)
+                line.addLine(to: b)
+                context.stroke(line, with: .color(color.opacity(opacity)), style: StrokeStyle(
+                    lineWidth: lineWidth, lineCap: .round, dash: dash))
+                if link.mode == .oht { context.stroke(line, with: .color(.white.opacity(opacity)), lineWidth: max(0.6, cs * 0.03)) }
+            } else {
+                // 他の設備を横切る区間だけ、さらに薄くして描く（区間の内外で分ける）
+                var cuts: [CGFloat] = [0, 1]
+                for iv in crossIntervals { cuts.append(iv.lowerBound); cuts.append(iv.upperBound) }
+                cuts.sort()
+                for i in 0..<(cuts.count - 1) {
+                    let t0 = cuts[i], t1 = cuts[i + 1]
+                    guard t1 - t0 > 0.001 else { continue }
+                    let mid = (t0 + t1) / 2
+                    let inside = crossIntervals.contains { $0.contains(mid) }
+                    var sub = Path()
+                    sub.move(to: CGPoint(x: a.x + (b.x - a.x) * t0, y: a.y + (b.y - a.y) * t0))
+                    sub.addLine(to: CGPoint(x: a.x + (b.x - a.x) * t1, y: a.y + (b.y - a.y) * t1))
+                    let subOpacity = inside ? opacity * 0.4 : opacity
+                    context.stroke(sub, with: .color(color.opacity(subOpacity)), style: StrokeStyle(
+                        lineWidth: lineWidth, lineCap: .round, dash: dash))
+                    if link.mode == .oht { context.stroke(sub, with: .color(.white.opacity(subOpacity)), lineWidth: max(0.6, cs * 0.03)) }
                 }
             }
-            if showsChevrons {
-                let f = rail.direction.delta
-                let fx = CGFloat(f.dx)
-                let fy = CGFloat(f.dy)
-                let s = cs * 0.2
-                chevrons.move(to: CGPoint(x: c.x - fx * s * 0.6 - fy * s, y: c.y - fy * s * 0.6 + fx * s))
-                chevrons.addLine(to: CGPoint(x: c.x + fx * s, y: c.y + fy * s))
-                chevrons.addLine(to: CGPoint(x: c.x - fx * s * 0.6 + fy * s, y: c.y - fy * s * 0.6 - fx * s))
-            }
-        }
-        context.stroke(sideBase, with: .color(Color(white: 0.66)),
-                       style: StrokeStyle(lineWidth: cs * 0.26, lineCap: .round, lineJoin: .round))
-        context.stroke(trackBase, with: .color(Color(white: 0.78)),
-                       style: StrokeStyle(lineWidth: cs * 0.42, lineCap: .round, lineJoin: .round))
-        context.stroke(trackCore, with: .color(Color(white: 0.45)),
-                       style: StrokeStyle(lineWidth: cs * 0.12, lineCap: .round, lineJoin: .round))
-        if showsChevrons {
-            context.stroke(chevrons, with: .color(Color(white: 0.25)),
-                           style: StrokeStyle(lineWidth: max(cs * 0.07, 1), lineCap: .round, lineJoin: .round))
-        }
-
-        // 進行方向の流れドット（β1 実機FB対応）：出口方向へ流れる光点。map-declutter §3.2・B5 で本線のセルだけにした。
-        // 1 パスにまとめて 1 回の fill で描くのでセル数が増えても描画コールは増えない（0.9 秒周期でセル 1 個分を移動）
-        var flowDots = Path()
-        let flowPhase = now.truncatingRemainder(dividingBy: 0.9) / 0.9 - 0.5
-        let dotR = max(cs * 0.085, 1.2)
-        for rail in data.rails where data.isMainLine(rail.point) {
-            let c = g.center(rail.point)
-            guard bounds.insetBy(dx: -cs, dy: -cs).contains(c) else { continue }
-            let f = rail.direction.delta
-            let p = CGPoint(x: c.x + CGFloat(f.dx) * CGFloat(flowPhase) * cs,
-                            y: c.y + CGFloat(f.dy) * CGFloat(flowPhase) * cs)
-            flowDots.addEllipse(in: CGRect(x: p.x - dotR, y: p.y - dotR, width: dotR * 2, height: dotR * 2))
-        }
-        context.fill(flowDots, with: .color(Color.cyan.opacity(0.5)))
-
-        // ポート候補の口（レールモード中だけ。「ここへつなぐ」を示す薄い青。§2.5）
-        if !overlay.portCells.isEmpty {
-            var mouths = Path()
-            let m = cs * 0.34
-            for point in overlay.portCells {
-                let c = g.center(point)
-                guard bounds.insetBy(dx: -cs, dy: -cs).contains(c) else { continue }
-                mouths.addRoundedRect(in: CGRect(x: c.x - m / 2, y: c.y - m / 2, width: m, height: m),
-                                      cornerSize: CGSize(width: m * 0.3, height: m * 0.3))
-            }
-            context.fill(mouths, with: .color(Color.blue.opacity(0.28)))
-            context.stroke(mouths, with: .color(Color.blue.opacity(0.55)), lineWidth: 1)
+            let angle = atan2(b.y-a.y,b.x-a.x)
+            let m = CGPoint(x: a.x + 0.65*(b.x-a.x), y: a.y + 0.65*(b.y-a.y))
+            var arrow = Path()
+            let r = max(3, cs*0.16)
+            arrow.move(to: CGPoint(x: m.x-r*cos(angle-0.55), y: m.y-r*sin(angle-0.55)))
+            arrow.addLine(to: m)
+            arrow.addLine(to: CGPoint(x: m.x-r*cos(angle+0.55), y: m.y-r*sin(angle+0.55)))
+            context.stroke(arrow, with: .color(color.opacity(opacity)), lineWidth: max(1, cs*0.07))
         }
 
         // 4. 固定設備（ストッカー・投入口・出荷口）
@@ -2770,12 +2231,12 @@ struct MapScene: View {
         // ストッカー（P5環境・第2ゲート）: ラック棚＋収納FOUPのスロットで見せる（手続き描画）
         // 外枠・内枠とも直角＋輪郭色の縁（外枠の上端に 1 段のハイライト）
         let rackEdge = max(cs * 0.05, 1)
-        drawPixelBox(context, stockerRect, fill: Color(white: 0.30), edge: rackEdge)
+        drawPixelBox(context, stockerRect, fill: Color(red: 0.47, green: 0.60, blue: 0.62), edge: rackEdge)
         context.fill(Path(CGRect(x: stockerRect.minX + rackEdge, y: stockerRect.minY + rackEdge,
                                  width: stockerRect.width - rackEdge * 2, height: rackEdge)),
                      with: .color(Color(white: 0.40)))
         let rackInner = stockerRect.insetBy(dx: cs * 0.12, dy: cs * 0.12)
-        drawPixelBox(context, rackInner, fill: Color(white: 0.45), edge: rackEdge)
+        drawPixelBox(context, rackInner, fill: Color(red: 0.27, green: 0.38, blue: 0.41), edge: rackEdge)
         let rackCols = 3, rackRows = 2
         let slotW = rackInner.width / CGFloat(rackCols), slotH = rackInner.height / CGFloat(rackRows)
         var shelf = Path()
@@ -2787,12 +2248,11 @@ struct MapScene: View {
             shelf.move(to: CGPoint(x: rackInner.minX + slotW * CGFloat(c), y: rackInner.minY))
             shelf.addLine(to: CGPoint(x: rackInner.minX + slotW * CGFloat(c), y: rackInner.maxY))
         }
-        context.stroke(shelf, with: .color(Self.pixelOutline.opacity(0.85)), lineWidth: max(cs * 0.05, 1))
+        context.stroke(shelf, with: .color(Color.white.opacity(0.48)), lineWidth: max(cs * 0.05, 1))
         for i in 0..<min(data.stockerLots, rackCols * rackRows) {
             let slot = CGRect(x: rackInner.minX + slotW * CGFloat(i % rackCols),
                               y: rackInner.minY + slotH * CGFloat(i / rackCols),
                               width: slotW, height: slotH).insetBy(dx: slotW * 0.18, dy: slotH * 0.18)
-            // 収納 FOUP はレール上と同じピクセル絵の小型版
             drawFOUP(context, center: CGPoint(x: slot.midX, y: slot.midY), width: slot.width, height: slot.height)
         }
         // 空のときの「ST」（C4）は削除（map-declutter §3.4：ラックの絵で分かる）。
@@ -2954,19 +2414,23 @@ struct MapScene: View {
             let lampIsProblem = item.lamp == .red || item.lamp == .blue
             if item.lamp != .gray, lampIsProblem || showsToolDetail {
                 let r = max(cs * 0.14, 3)
-                drawPixelBox(context, CGRect(x: rect.maxX - r * 2 - cs * 0.1, y: rect.minY + cs * 0.1, width: r * 2, height: r * 2),
-                             fill: item.lamp, edge: 1)
+                let lamp = CGRect(x: rect.maxX - r * 2 - cs * 0.1, y: rect.minY + cs * 0.1,
+                                  width: r * 2, height: r * 2)
+                drawPixelBox(context, lamp, fill: item.lamp, edge: 1)
+                if lampIsProblem {
+                    context.fill(Path(CGRect(x: lamp.midX - 0.75, y: lamp.minY + 1,
+                                             width: 1.5, height: r)), with: .color(.white))
+                }
             }
 
             // 工程順バッジ（左下。β1 実機FB対応）：装置を選択中は全装置に、ミッション中は常に番号を出す（E6）。
-            // 建設中（配置中・レールモード中）も全装置に出す（line-build U4・§4.5：順番は案内級）。
             // 工程名は選んだ装置と拡大時だけ（E7。旧条件 cs ≥ 20 は新しい初期ズームで全装置に出てしまうため置き換えた）
             if let step = item.stepRank, let process = item.process {
                 let br = max(cs * 0.30, 6)
                 let badgeCenter = CGPoint(x: rect.minX + br + cs * 0.05, y: rect.maxY - br - cs * 0.05)
                 let showsBadge = ctx.selectedToolId != nil || ctx.isMission || ctx.isBuilding
                 if showsBadge {
-                    let badge = Path(ellipseIn: CGRect(x: badgeCenter.x - br, y: badgeCenter.y - br, width: br * 2, height: br * 2))
+                    let badge = Self.notchedRect(CGRect(x: badgeCenter.x - br, y: badgeCenter.y - br, width: br * 2, height: br * 2), notch: 2)
                     context.fill(badge, with: .color(accent))
                     context.stroke(badge, with: .color(Color.white), lineWidth: 1.2)
                     context.draw(Text("\(step)").font(.system(size: br * 1.02, weight: .heavy)).foregroundColor(.white),
@@ -2981,8 +2445,8 @@ struct MapScene: View {
                 }
             }
 
-            // 切断プラグ（§3.1）：未接続の装置の入力側（左辺中央）に 1 秒周期で点滅
-            if item.isUnconnected, now.truncatingRemainder(dividingBy: 1) < 0.6 {
+            // 切断プラグは未接続の間、装置の入力側に常時表示。
+            if item.isUnconnected {
                 drawUnpluggedPlug(context, at: CGPoint(x: rect.minX, y: rect.midY), size: max(cs * 0.5, 8))
             }
             // 歩留まり異常中は検査装置の上に「！」（§3.4）
@@ -2996,7 +2460,7 @@ struct MapScene: View {
         // map-declutter §3.2・E11：律速は赤 2pt の静止枠。脈動（今の 3pt・1.2 秒周期）はミッション中と、律速が替わってから 3 秒だけ。
         // 「律速」看板（E12）は律速の装置を選んだ時・ミッション中・123 オーバーレイ ON の時だけ
         if let id = data.bottleneckToolId, let rect = toolRects[id] {
-            let frame = Path(roundedRect: rect.insetBy(dx: -2, dy: -2), cornerRadius: cs * 0.22)
+            let frame = Self.notchedRect(rect.insetBy(dx: -2, dy: -2), notch: cs * 0.14)
             if ctx.bottleneckPulses(now: now) {
                 let pulse = 0.55 + 0.45 * sin(now * 2 * Double.pi / 1.2)
                 context.stroke(frame, with: .color(Color.red.opacity(pulse)), lineWidth: 3)
@@ -3017,8 +2481,9 @@ struct MapScene: View {
                            with: .color(Color.white), lineWidth: 3)
         }
         if let id = highlightedToolId, let rect = toolRects[id] {
-            context.stroke(Path(roundedRect: rect.insetBy(dx: -4, dy: -4), cornerRadius: cs * 0.26),
-                           with: .color(Color.cyan), lineWidth: 3)
+            let corners = Self.selectionCorners(rect.insetBy(dx: -3, dy: -3), arm: cs * 0.35)
+            context.stroke(corners, with: .color(Self.pixelOutline), lineWidth: 4)
+            context.stroke(corners, with: .color(Color.white), lineWidth: 2)
         }
         // 持ち上げ中の元位置（点線で残す）
         if let id = overlay.liftedToolId, let rect = toolRects[id] {
@@ -3044,30 +2509,26 @@ struct MapScene: View {
             context.draw(Text("✗").font(.system(size: r * 1.3, weight: .heavy)).foregroundColor(.red), at: mid)
         }
 
-        // 7. FOUP（レール上 → ポート内。合計 maxDrawnLots まで）
         var budget = Self.maxDrawnLots
-        let lotWidth = cs * 0.42
-        let lotHeight = cs * 0.34
-        let advance = simElapsed * Engine.gameMinutesPerRealSecond / SimCore.railCellGameMin
-        for lot in data.railLots {
+        let lotWidth = cs * 0.49
+        let lotHeight = cs * 0.39
+        for lot in data.transportLots {
             guard budget > 0 else { break }
-            guard case .rail(let index, let progress) = lot.location, index >= 0, index < lot.path.count else { continue }
-            let stopped = progress >= 0.999
-            let center: CGPoint
-            if let slot = data.queueSlots[lot.id] {
-                // 装置前の列のロットは、最終セルに重ねず列の位置（railQueueSlots のセル）に描く（deadlock-fix-plan §5.1）
-                center = g.center(slot)
-            } else {
-                let a = g.center(lot.path[index])
-                let b = index + 1 < lot.path.count ? g.center(lot.path[index + 1]) : a
-                // 補間は次セルの手前（0.95）まで。停止中は動かさない
-                let shown = stopped ? 1 : min(progress + advance, max(progress, 0.95))
-                let t = CGFloat(min(max(shown, 0), 1))
-                center = CGPoint(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t)
-            }
+            guard case .inTransit(let remaining, _) = lot.location,
+                  let point = data.queuePositions[lot.id] ?? Self.transportPosition(lot, layout: layout, tools: data.placed,
+                                                     elapsed: simElapsed * Engine.gameMinutesPerRealSecond) else { continue }
+            let stopped = remaining <= 0
+            let center = g.point(unit: point)
             guard bounds.insetBy(dx: -cs, dy: -cs).contains(center) else { continue }
             budget -= 1
-            drawFOUP(context, center: center, width: lotWidth, height: lotHeight)
+            if !stopped, let mode = lot.linkMode {
+                let sprite = context.resolve(Image("transport_\(mode.rawValue)").interpolation(.none))
+                let width = max(cs * 0.86, 10)
+                context.draw(sprite, in: CGRect(x: center.x - width/2, y: center.y - width*0.44,
+                                                width: width, height: width*0.875))
+            } else {
+                drawFOUP(context, center: center, width: lotWidth, height: lotHeight)
+            }
             // 品質帯（§3.3）：本体中央に横線。map-declutter §3.4・F2：赤帯（不良の所在）は常に、緑帯は追跡中の FOUP だけ
             let isTracked = lot.id == data.trackedLotId
             if let band = data.lotBands[lot.id], band == .red || (band == .green && isTracked) {
@@ -3122,48 +2583,29 @@ struct MapScene: View {
         if let origin = overlay.ghostOrigin {
             let rect = g.rect(origin: origin, width: overlay.ghostSize.width, depth: overlay.ghostSize.depth)
             let color = overlay.ghostValid ? Color.green : Color.red
-            let path = Path(roundedRect: rect.insetBy(dx: 1, dy: 1), cornerRadius: cs * 0.18)
-            context.fill(path, with: .color(color.opacity(0.35)))
+            let path = Self.notchedRect(rect.insetBy(dx: 1, dy: 1), notch: cs * 0.12)
+            context.fill(path, with: .color(color.opacity(0.22)))
+            if let id = overlay.ghostModelId, let sprite = EquipmentSprites.meta(modelId: id) {
+                var preview = context
+                preview.opacity = 0.64
+                drawBody(preview, sprite: sprite, rect: rect.insetBy(dx: cs * 0.06, dy: cs * 0.06))
+            }
             context.stroke(path, with: .color(color), style: StrokeStyle(lineWidth: 2, dash: [5, 3]))
             // 配置中はゴーストにも工程順の番号（line-build U4）。装置の工程順バッジと同じ形・位置
             if let step = overlay.ghostStepRank, let process = overlay.ghostProcess {
                 let br = max(cs * 0.30, 6)
                 let badgeCenter = CGPoint(x: rect.minX + br + cs * 0.11, y: rect.maxY - br - cs * 0.11)
-                let badge = Path(ellipseIn: CGRect(x: badgeCenter.x - br, y: badgeCenter.y - br, width: br * 2, height: br * 2))
+                let badge = Self.notchedRect(CGRect(x: badgeCenter.x - br, y: badgeCenter.y - br, width: br * 2, height: br * 2), notch: 2)
                 context.fill(badge, with: .color(process.accent))
                 context.stroke(badge, with: .color(Color.white), lineWidth: 1.2)
                 context.draw(Text("\(step)").font(.system(size: br * 1.02, weight: .heavy)).foregroundColor(.white),
                              at: badgeCenter)
             }
-            // 計画レール込みでもつながらないゴーストは、装置と同じ切断プラグを左辺中央に点滅（§4.5）
-            if overlay.ghostUnconnected, now.truncatingRemainder(dividingBy: 1) < 0.6 {
+            if overlay.ghostUnconnected {
                 drawUnpluggedPlug(context, at: CGPoint(x: rect.minX, y: rect.midY), size: max(cs * 0.5, 8))
             }
         }
-        for point in overlay.strokeCells {
-            let rect = g.rect(origin: point, width: 1, depth: 1).insetBy(dx: 1, dy: 1)
-            context.fill(Path(rect), with: .color(Color.blue.opacity(0.3)))
-        }
-        // 背骨の戻り側の計画セル（第2段c）：本線側（青 0.3・セルいっぱい）より細く・灰色寄りに・薄く
-        if !overlay.plannedReturnCells.isEmpty {
-            var returnPlan = Path()
-            let inset = max(cs * 0.22, 1)
-            for point in overlay.plannedReturnCells {
-                returnPlan.addRect(g.rect(origin: point, width: 1, depth: 1).insetBy(dx: inset, dy: inset))
-            }
-            context.fill(returnPlan, with: .color(Color(red: 0.38, green: 0.44, blue: 0.56).opacity(0.2)))
-        }
-        for point in overlay.blockedCells {
-            let rect = g.rect(origin: point, width: 1, depth: 1).insetBy(dx: 1, dy: 1)
-            context.fill(Path(rect), with: .color(Color.red.opacity(0.35)))
-        }
-        for point in overlay.eraseCells {
-            let rect = g.rect(origin: point, width: 1, depth: 1).insetBy(dx: 1, dy: 1)
-            context.fill(Path(rect), with: .color(Color.red.opacity(0.35)))
-            context.stroke(Path(rect), with: .color(Color.red), lineWidth: 1.5)
-        }
-        // つなぐドラッグ（trackDRAG S1 §2.1・§2.3）：計画レールを判定の色で、終点の強調と札、ゴム紐、つまみ
-        if !overlay.connectCells.isEmpty || overlay.connectEndRect != nil || overlay.connectKnob != nil
+        if overlay.connectEndRect != nil || overlay.connectKnob != nil
             || !overlay.unconnectedKnobs.isEmpty {
             drawConnectOverlay(context, overlay: overlay, geometry: g)
         }
@@ -3178,18 +2620,8 @@ struct MapScene: View {
         }
     }
 
-    /// つなぐドラッグの描画（trackDRAG S1）。計画レールは今の計画レールと同じセルいっぱいの塗りで、色だけ判定で変える
     private func drawConnectOverlay(_ context: GraphicsContext, overlay: FloorEditOverlay, geometry g: FloorGridGeometry) {
         let cs = g.cellSize
-        if !overlay.connectCells.isEmpty {
-            let color = Self.connectColor(overlay.connectTone)
-            let opacity = overlay.connectStale ? 0.15 : (overlay.connectTone == .ok ? 0.3 : 0.4)
-            var cells = Path()
-            for point in overlay.connectCells {
-                cells.addRect(g.rect(origin: point, width: 1, depth: 1).insetBy(dx: 1, dy: 1))
-            }
-            context.fill(cells, with: .color(color.opacity(opacity)))
-        }
         if let end = overlay.connectEndRect {
             let rect = g.rect(origin: end.origin, width: end.width, depth: end.depth).insetBy(dx: -2, dy: -2)
             let color = overlay.connectEndTone.map { Self.connectColor($0) } ?? Color.accentColor
@@ -3202,7 +2634,7 @@ struct MapScene: View {
             var line = Path()
             line.move(to: g.point(unit: from))
             line.addLine(to: g.point(unit: to))
-            context.stroke(line, with: .color(Color.accentColor),
+            context.stroke(line, with: .color(Self.connectColor(overlay.connectTone)),
                            style: StrokeStyle(lineWidth: 2, lineCap: .round, dash: [6, 4]))
         }
         // 未接続の装置のつまみ（シボ条件(2)）も選択時のつまみと同じ見た目（操作が同じなので描き分けない）
@@ -3214,11 +2646,11 @@ struct MapScene: View {
         }
     }
 
-    /// つまみ 1 個（画面座標の中心）：強調色の丸に白い縁と link のアイコン
+    /// つまみ 1 個（画面座標の中心）：角欠きソケットに白い縁と link のアイコン
     private func drawConnectKnob(_ context: GraphicsContext, at center: CGPoint) {
         let r = Self.connectKnobDiameter / 2
-        let circle = Path(ellipseIn: CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2))
-        context.fill(circle, with: .color(Color.accentColor))
+        let circle = Self.notchedRect(CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2), notch: 3)
+        context.fill(circle, with: .color(Self.pixelOutline))
         context.stroke(circle, with: .color(Color.white), lineWidth: 1.5)
         context.draw(Text(Image(systemName: "link")).font(.system(size: r, weight: .bold)).foregroundColor(.white),
                      at: center)
@@ -3240,28 +2672,21 @@ struct MapScene: View {
         let pad: CGFloat = 5
         let rect = CGRect(x: anchor.x - size.width / 2 - pad, y: anchor.y - size.height - pad * 2 - 2,
                           width: size.width + pad * 2, height: size.height + pad * 2)
-        context.fill(Path(roundedRect: rect, cornerRadius: rect.height / 2),
-                     with: .color(Self.connectColor(tag.tone).opacity(0.92)))
+        drawPixelBox(context, rect, fill: Self.connectColor(tag.tone), edge: 1, notched: true)
         context.draw(resolved, at: CGPoint(x: rect.midX, y: rect.midY))
     }
 
-    /// FOUP（暫定：ベージュの小矩形）
     /// P5 スプライト描画（design/redesign-1.0.md §5）
-    /// 本体はフットプリント矩形に下端アンカーで重ね、上方向にオーバードローする。
+    /// 本体はフットプリント矩形に下端アンカーで重ね、設置面の幅と高さに収める。
     /// 可動部（プラテン）は processing（ランプ緑）のときだけ、正円テクスチャを
     /// 楕円に潰してから回す。輪郭のシルエットは回転不変で、表面の模様だけが回る。
     /// ズーム 0.5 未満では LOD として回転を止める（§5.2）。
     private func drawSpriteTool(_ context: GraphicsContext, item: FloorDrawData.ToolItem, rect: CGRect,
                                 sprite: EquipmentSpriteMeta, now: Double, zoom: CGFloat) {
         let front = sprite.orientations.front
-        let body = front.body
-        let aspect = CGFloat(body.pixelSize.height) / CGFloat(body.pixelSize.width)
-        let drawW = rect.width * CGFloat(body.drawScale)
-        let drawRect = CGRect(x: rect.midX - drawW / 2, y: rect.maxY - drawW * aspect,
-                              width: drawW, height: drawW * aspect)
         var base = context
-        base.opacity = item.isStandby ? 0.35 : 1
-        base.draw(base.resolve(Image(body.image)), in: drawRect)
+        base.opacity = item.isStandby ? 0.48 : 1
+        let drawRect = drawBody(base, sprite: sprite, rect: rect)
 
         guard zoom >= 0.5, item.lamp == .green, let layer = front.layers.first else { return }
         let anim = layer.animation
@@ -3278,6 +2703,17 @@ struct MapScene: View {
         let half = platen.width / 2
         spin.draw(spin.resolve(Image(layer.image)),
                   in: CGRect(x: -half, y: -half, width: platen.width, height: platen.width))
+    }
+
+    @discardableResult
+    private func drawBody(_ context: GraphicsContext, sprite: EquipmentSpriteMeta, rect: CGRect) -> CGRect {
+        let body = sprite.orientations.front.body
+        let aspect = CGFloat(body.pixelSize.height) / CGFloat(body.pixelSize.width)
+        let width = min(rect.width * CGFloat(body.drawScale), rect.height / aspect)
+        let target = CGRect(x: rect.midX - width / 2, y: rect.maxY - width * aspect,
+                            width: width, height: width * aspect)
+        context.draw(context.resolve(Image(body.image).interpolation(.none)), in: target)
+        return target
     }
 
     /// 環境ドット絵の輪郭色（装置スプライトの #222636 相当）
@@ -3302,6 +2738,20 @@ struct MapScene: View {
         return path
     }
 
+    private static func selectionCorners(_ rect: CGRect, arm: CGFloat) -> Path {
+        var path = Path()
+        for dx: CGFloat in [-1, 1] {
+            for dy: CGFloat in [-1, 1] {
+                let x = dx > 0 ? rect.minX : rect.maxX
+                let y = dy > 0 ? rect.minY : rect.maxY
+                path.move(to: CGPoint(x: x + dx * arm, y: y))
+                path.addLine(to: CGPoint(x: x, y: y))
+                path.addLine(to: CGPoint(x: x, y: y + dy * arm))
+            }
+        }
+        return path
+    }
+
     /// ピクセル調の箱：輪郭色の縁（太さ edge、角丸なし）＋内側の塗り。notched なら角を edge 分欠いた階段状シルエット。
     /// 縁は外形と内側の差（偶奇塗り）で描くので、半透明の塗りでも輪郭色と混ざらない
     private func drawPixelBox(_ context: GraphicsContext, _ rect: CGRect, fill: Color, edge: CGFloat,
@@ -3321,8 +2771,13 @@ struct MapScene: View {
     private func drawPortPlate(_ context: GraphicsContext, _ rect: CGRect, fill: Color, cellSize cs: CGFloat) {
         let edge = max(cs * 0.06, 1)
         drawPixelBox(context, rect, fill: fill, edge: edge)
-        context.stroke(Path(rect.insetBy(dx: edge * 2.5, dy: edge * 2.5)),
-                       with: .color(Color.white.opacity(0.6)), lineWidth: max(cs * 0.04, 1))
+        let bay = rect.insetBy(dx: rect.width * 0.20, dy: rect.height * 0.18)
+        drawPixelBox(context, bay, fill: Self.pixelOutline, edge: edge)
+        for i in 1...3 {
+            let roller = CGRect(x: bay.minX + edge, y: bay.minY + CGFloat(i) * bay.height / 4,
+                                width: bay.width - edge * 2, height: edge)
+            context.fill(Path(roller), with: .color(Color.white.opacity(0.67)))
+        }
     }
 
     /// FOUP のピクセル絵（矩形の接地影＋角を 1 段欠いた本体＋蓋の継ぎ目・窓帯・取っ手。すべて矩形の合成）
@@ -3334,7 +2789,7 @@ struct MapScene: View {
         context.fill(Path(CGRect(x: rect.minX + px, y: rect.maxY - px, width: width, height: px * 1.5)),
                      with: .color(Color.black.opacity(0.18)))
         // 本体（FOUP ベージュ）
-        drawPixelBox(context, rect, fill: Color(red: 0.93, green: 0.86, blue: 0.70), edge: px, notched: true)
+        drawPixelBox(context, rect, fill: Color(red: 0.92, green: 0.72, blue: 0.39), edge: px, notched: true)
         let inner = rect.insetBy(dx: px, dy: px)
         let seamY = rect.minY + height * 0.28
         // 蓋は 1 段明るく、下端は 1 段暗く
@@ -3473,9 +2928,8 @@ struct MapScene: View {
     private func drawForSaleSign(_ context: GraphicsContext, parcelRect rect: CGRect, cost: Double, cash: Double,
                                  cellSize cs: CGFloat) {
         let affordable = cash >= cost
-        context.stroke(Path(roundedRect: rect.insetBy(dx: 3, dy: 3), cornerRadius: cs * 0.3),
-                       with: .color(Color.white.opacity(affordable ? 0.28 : 0.12)),
-                       style: StrokeStyle(lineWidth: 1.5, dash: [6, 5]))
+        let stakes = Self.selectionCorners(rect.insetBy(dx: 4, dy: 4), arm: cs * 0.5)
+        context.stroke(stakes, with: .color(Color.white.opacity(affordable ? 0.38 : 0.20)), lineWidth: 2)
         let w = min(rect.width * 0.72, max(cs * 4.2, 64))
         let h = w * (affordable ? 0.5 : 0.62)
         let board = CGRect(x: rect.midX - w / 2, y: rect.midY - h * 0.75, width: w, height: h)
@@ -3515,9 +2969,8 @@ struct MapScene: View {
     /// 接する辺が複数ある時は 北 → 西 → 東 → 南 の順で最初の 1 辺に付ける（1 区画に 1 枚）
     private func drawForSaleTag(_ context: GraphicsContext, coord: ParcelCoord, parcelRect rect: CGRect,
                                 layout: FloorLayout, affordable: Bool, cellSize cs: CGFloat) {
-        context.stroke(Path(roundedRect: rect.insetBy(dx: 3, dy: 3), cornerRadius: cs * 0.3),
-                       with: .color(Color.white.opacity(affordable ? 0.28 : 0.12)),
-                       style: StrokeStyle(lineWidth: 1.5, dash: [6, 5]))
+        let stakes = Self.selectionCorners(rect.insetBy(dx: 4, dy: 4), arm: cs * 0.5)
+        context.stroke(stakes, with: .color(Color.white.opacity(affordable ? 0.38 : 0.20)), lineWidth: 2)
         let fontSize = max(cs * 0.42, 9)
         let width = Self.estimatedTextWidth(Copy.forSale, fontSize: fontSize) + fontSize * 0.9
         let height = fontSize * 1.5
@@ -3561,9 +3014,9 @@ struct MapScene: View {
         let outline = Self.pixelOutline
         // ドット 1 個分。建物の各部はこの格子に揃える
         let u = cs / 12
-        let bodyLight = Color(red: 0.95, green: 0.96, blue: 0.98)
-        let bodyMid = Color(red: 0.82, green: 0.85, blue: 0.90)
-        let bodyDark = Color(red: 0.65, green: 0.70, blue: 0.78)
+        let bodyLight = Color(red: 0.95, green: 0.96, blue: 0.87)
+        let bodyMid = Color(red: 0.78, green: 0.85, blue: 0.83)
+        let bodyDark = Color(red: 0.47, green: 0.60, blue: 0.62)
         let glass = Color(red: 0.62, green: 0.80, blue: 0.95)
         let door = Color(red: 0.30, green: 0.34, blue: 0.44)
         func snapX(_ f: CGFloat) -> CGFloat { plate.minX + (plate.width * f / u).rounded() * u }
@@ -3789,88 +3242,3 @@ struct MapScene: View {
     }
 }
 
-// MARK: - レールモードの2本指パン
-
-/// SwiftUI には2本指ドラッグが無いので、UIKit の 2 本指 UIPanGestureRecognizer をウィンドウに付けて拾う。
-/// 認識器は自分（キャンバスの背景に敷いた透明ビュー）の範囲内のタッチだけを受け取り、
-/// タッチは奪わない（cancelsTouchesInView = false）ので SwiftUI 側のピンチ・ドラッグと共存する
-private struct TwoFingerPanCatcher: UIViewRepresentable {
-    var isEnabled: Bool
-    /// 2本指が動き始めてからの移動量
-    var onChanged: (CGSize) -> Void
-    var onEnded: () -> Void
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator()
-    }
-
-    func makeUIView(context: Context) -> AnchorView {
-        let view = AnchorView()
-        view.backgroundColor = .clear
-        view.isUserInteractionEnabled = false
-        view.coordinator = context.coordinator
-        context.coordinator.parent = self
-        context.coordinator.recognizer.isEnabled = isEnabled
-        return view
-    }
-
-    func updateUIView(_ view: AnchorView, context: Context) {
-        context.coordinator.parent = self
-        context.coordinator.recognizer.isEnabled = isEnabled
-    }
-
-    static func dismantleUIView(_ view: AnchorView, coordinator: Coordinator) {
-        coordinator.recognizer.view?.removeGestureRecognizer(coordinator.recognizer)
-    }
-
-    final class AnchorView: UIView {
-        weak var coordinator: Coordinator?
-
-        override func didMoveToWindow() {
-            super.didMoveToWindow()
-            guard let coordinator else { return }
-            coordinator.anchor = self
-            let recognizer = coordinator.recognizer
-            recognizer.view?.removeGestureRecognizer(recognizer)
-            window?.addGestureRecognizer(recognizer)
-        }
-    }
-
-    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
-        var parent: TwoFingerPanCatcher?
-        weak var anchor: UIView?
-
-        lazy var recognizer: UIPanGestureRecognizer = {
-            let recognizer = UIPanGestureRecognizer(target: self, action: #selector(handle(_:)))
-            recognizer.minimumNumberOfTouches = 2
-            recognizer.maximumNumberOfTouches = 2
-            recognizer.cancelsTouchesInView = false
-            recognizer.delaysTouchesBegan = false
-            recognizer.delaysTouchesEnded = false
-            recognizer.delegate = self
-            return recognizer
-        }()
-
-        @objc func handle(_ recognizer: UIPanGestureRecognizer) {
-            switch recognizer.state {
-            case .began, .changed:
-                let t = recognizer.translation(in: recognizer.view)
-                parent?.onChanged(CGSize(width: t.x, height: t.y))
-            case .ended, .cancelled, .failed:
-                parent?.onEnded()
-            default:
-                break
-            }
-        }
-
-        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-            guard let anchor else { return false }
-            return anchor.bounds.contains(touch.location(in: anchor))
-        }
-
-        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
-                               shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
-            true
-        }
-    }
-}

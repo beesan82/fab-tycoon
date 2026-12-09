@@ -150,7 +150,6 @@ struct FromTo: View {
     }
 }
 
-// MARK: - フロア上カード共通の文言（LotCard・RailCard・StockerCard。ui-redesign U3 で §3.13 に短縮）
 
 enum MapCardText {
     /// 設置済み装置の表示名「E1 #2」（ID＋通し番号だけ。機種名は付けない、ui-redesign §3.13）。
@@ -165,21 +164,18 @@ enum MapCardText {
         return "\(tool.modelId) #\(serial)"
     }
 
-    /// 装置の工程（撤去済み・不明なら nil）。RailCard の増設ボタンに使う
     static func toolProcess(state: GameState, toolId: UUID) -> ProcessType? {
         Engine.installedTools(state: state)
             .first(where: { $0.id == toolId })
             .flatMap { Catalog.model(id: $0.modelId)?.process }
     }
 
-    /// ロットの行き先の装置 id（destinationToolId を優先し、無ければレール搬送の destination が装置のとき）
     static func destinationToolId(lot: Lot) -> UUID? {
         if let toolId = lot.destinationToolId { return toolId }
         if case .tool(let toolId)? = lot.destination { return toolId }
         return nil
     }
 
-    /// ロットの行き先（destinationToolId を優先し、無ければレール搬送の destination）
     static func destinationText(state: GameState, lot: Lot) -> String {
         if let toolId = lot.destinationToolId {
             return toolName(state: state, toolId: toolId)

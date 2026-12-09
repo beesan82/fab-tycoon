@@ -1,11 +1,9 @@
 import Foundation
 import SwiftUI
 
-/// 建設ドロワーの区分（ui-redesign §3.9）。rail は選んだ時点でレールモードへ入るので、ドロワーの面としては shop と同じに扱う
 enum BuildDrawerTab: Hashable {
     case shop
     case storage
-    case rail
 }
 
 /// 装置を置いた直後のフィードバック（§3.2）。接続状況とライン WPH の前後を View に渡す
@@ -27,14 +25,10 @@ enum BuildTarget: Equatable {
     case move(toolId: UUID)
 }
 
-/// 確定前のライブプレビュー（line-build U2・§4.4）。仮 state に装置と計画レールを足して
 /// Engine.derived／Engine.layoutProblems で求めた値。WPH は理論値（搬送距離の影響は入らない）
 struct BuildPreview: Equatable {
     /// 装置代（購入のときだけ。倉庫・移動は 0）
     let toolCostYen: Double
-    /// 計画レールの新設セルの敷設費
-    let railCostYen: Double
-    let newRailCount: Int
     let process: ProcessType
     let lineWPHBefore: Double
     let lineWPHAfter: Double
@@ -46,70 +40,11 @@ struct BuildPreview: Equatable {
     let detectionAfter: Double?
     /// 新しい装置に未接続（入口・出口）が無い
     let connected: Bool
-
-    var totalCostYen: Double { toolCostYen + railCostYen }
 }
 
-/// レールだけの下書き（つなぐ、trackDRAG S1）のプレビュー。仮 state にレールを足して Engine.derived で求めた値
-struct RailPlanPreview: Equatable {
-    let newRailCount: Int
-    let railCostYen: Double
-    let lineWPHBefore: Double
-    let lineWPHAfter: Double
-}
-
-/// まとめて確定（line-build U3）の結果
 enum BuildOutcome: Equatable {
-    case built(toolId: UUID)
-    /// レールだけの確定（つなぐ・手動レール、trackDRAG S0）
-    case railsOnly
-    /// 総額（装置＋計画レール）が所持金を超える。何も変えていない
-    case insufficientCash
-    /// 置けない・敷けない。何も変えていない
-    case failed
+    case built(toolId: UUID), insufficientCash, failed
 }
-
-// 確定の記録 BuildRecord は Models/Engine.swift へ移した（trackDRAG S0。HeadlessCheck で検証するため）
-
-/// 計画のキャッシュのキー：ゴーストの対象・セル・回転と、レイアウトの形が変わったかの目安（件数）
-private struct BuildPlanKey: Equatable {
-    let target: BuildTarget
-    let origin: GridPoint
-    let rotation: Int
-    let railCount: Int
-    let placedCount: Int
-    let storedCount: Int
-    let parcelCount: Int
-    let nodeId: String
-}
-
-/// 「どこなら付くか」のキャッシュのキー（line-build 第2段c）：ゴーストの対象・回転・区画と、planKey と同じ件数の目安。
-/// ゴーストの位置は入れない（区画の中の原点の集合なので、位置によらない）
-private struct AttachableKey: Equatable {
-    let target: BuildTarget
-    let rotation: Int
-    let parcel: ParcelCoord
-    let railCount: Int
-    let placedCount: Int
-    let storedCount: Int
-    let parcelCount: Int
-    let nodeId: String
-}
-
-/// つなぐ計画のキャッシュのキー（trackDRAG S1 §2.4）：両端と、レイアウトの版（layoutRevision）・ノード
-private struct ConnectPlanKey: Equatable {
-    let from: LinePlanner.ConnectEnd
-    let to: LinePlanner.ConnectEnd
-    let layoutRevision: Int
-    let nodeId: String
-}
-
-/// プレビューのキャッシュのキー：計画のキー＋敷くレール（自動レールの入切で変わる）
-private struct BuildPreviewKey: Equatable {
-    let plan: BuildPlanKey
-    let rails: [RailCell]
-}
-
 /// ゲーム状態の保持・時間進行・セーブを担う。メインスレッドからのみ使う。
 final class GameStore: ObservableObject {
     @Published var state: GameState
@@ -134,7 +69,6 @@ final class GameStore: ObservableObject {
     /// マップの操作状態。MapScene がゴーストの出入りと railMode の変化で書く
     @Published var mapMode: MapMode = .normal
     @Published var buildDrawerTab: BuildDrawerTab = .shop
-    @Published var railMode: Bool = false
     // 以下 R2 の実行時状態（セーブには入れない）
     /// FOUP 追跡の対象ロット（§4.5）
     @Published var trackedLotId: UUID?
@@ -152,19 +86,6 @@ final class GameStore: ObservableObject {
     private(set) var layoutRevision = 0
     /// 最後に計算したライブプレビュー（ゴーストのドラッグ中は計算せず、これを薄く出す）
     private(set) var lastBuildPreview: BuildPreview?
-    /// 自動レールの計画とプレビューのキャッシュ（ゴーストのセル＋回転をキーに 1 件だけ。§4.4・§6 U2）
-    /// 計画には、背骨の戻り側のセル（プレビューの描き分け用。第2段c）も一緒に持つ
-    private var detourCache: (key: BuildPlanKey, plan: LinePlanner.DetourPlan, spineReturnCells: Set<GridPoint>)?
-    private var previewCache: (key: BuildPreviewKey, preview: BuildPreview?)?
-    /// 未開区画で計画が立つセル（第2段c「どこなら付くか」）のキャッシュ。対象・回転・区画ごとに数件だけ持つ
-    private var attachableCache: [(key: AttachableKey, cells: Set<GridPoint>)] = []
-    private static let attachableCacheLimit = 8
-    /// つなぐ計画のキャッシュ（trackDRAG S1 §2.4）。指を往復させても同じ終点は計算し直さない。古いものから捨てる
-    private var connectCache: [(key: ConnectPlanKey, plan: LinePlanner.ConnectPlan)] = []
-    private static let connectCacheLimit = 16
-    /// 直前に実際に計算した（キャッシュに無かった）つなぐ計画の所要秒。MapScene の間引き（50ms 超なら 100ms 待つ）に使う
-    private(set) var lastConnectPlanSeconds: Double = 0
-
     static let tickInterval: TimeInterval = 0.25
     static let maxTickDelta: TimeInterval = 2
     static let autosaveInterval: TimeInterval = 5
@@ -713,39 +634,13 @@ final class GameStore: ObservableObject {
         return ok
     }
 
-    @discardableResult
-    func setRail(cell: RailCell) -> Bool {
-        let ok = Engine.setRail(state: &state, cell: cell)
-        invalidatePlanningCaches()
-        pruneBuildStack()
-        refresh()
-        return ok
-    }
-
-    @discardableResult
-    func removeRail(at point: GridPoint) -> Bool {
-        let ok = Engine.removeRail(state: &state, at: point)
-        invalidatePlanningCaches()
-        pruneBuildStack()
-        refresh()
-        return ok
-    }
-
-    // MARK: ライン作り（design/line-build-redesign-2026-12-05.md §5・§6 U2／U3／U6）
-
     /// 購入ゴーストの仮 id（計画・プレビューの仮 state の中だけで使う）
     private static let probeToolId = UUID()
 
-    /// 配置・レール・装置が変わった：計画・プレビュー・付く場所のキャッシュを捨て、layoutRevision を進める
-    /// （旧 didEditLayout の前半。trackDRAG S0 §1.6）
     private func invalidatePlanningCaches() {
-        detourCache = nil
-        previewCache = nil
-        attachableCache.removeAll()
-        connectCache.removeAll()
+        lastBuildPreview = nil
         layoutRevision &+= 1
     }
-
     /// スタック外の編集の後に呼ぶ：戻せなくなった段とそれより古い段を捨てる（Engine.prunedBuildStack。§1.6）。
     /// tick では呼ばない（期限切れ・補助金で変わるのは「全額返金か倉庫か」だけで、段は捨てない）
     private func pruneBuildStack() {
@@ -761,15 +656,7 @@ final class GameStore: ObservableObject {
         if buildStack.count > Self.buildStackLimit {
             buildStack.removeFirst(buildStack.count - Self.buildStackLimit)
         }
-    }
 
-    private func planKey(_ target: BuildTarget, origin: GridPoint, rotation: Int) -> BuildPlanKey {
-        BuildPlanKey(target: target, origin: origin, rotation: rotation,
-                     railCount: state.fab.layout?.rails.count ?? 0,
-                     placedCount: state.fab.placed.count,
-                     storedCount: state.fab.storedEquipment.count,
-                     parcelCount: state.fab.layout?.parcels.count ?? 0,
-                     nodeId: state.fab.currentNodeId)
     }
 
     /// ゴーストの装置を origin・rotation に置いたコピーと、それ以外の設置中の装置。置けなければ nil
@@ -801,92 +688,17 @@ final class GameStore: ObservableObject {
         return (base, others, layout)
     }
 
-    /// U1：ゴーストの位置での自動レールの計画（LinePlanner.plan）。ゴーストのセル＋回転をキーに 1 件だけキャッシュする
-    func detourPlan(target: BuildTarget, origin: GridPoint, rotation: Int) -> LinePlanner.DetourPlan {
-        detourPlanDetail(target: target, origin: origin, rotation: rotation).plan
+    func placementCost(_ target: BuildTarget) -> Double {
+        guard case .purchase(let id) = target, let model = Catalog.model(id: id) else { return 0 }
+        return Engine.purchasePriceYen(state: state, model: model)
     }
 
-    /// detourPlan の本体（第2段c）。計画が背骨の時は、その新設セルのうち戻り側のセルも返す（プレビューの描き分け用）。
-    /// キャッシュは detourPlan と共用（1 件）
-    func detourPlanDetail(target: BuildTarget, origin: GridPoint, rotation: Int)
-        -> (plan: LinePlanner.DetourPlan, spineReturnCells: Set<GridPoint>) {
-        let key = planKey(target, origin: origin, rotation: rotation)
-        if let cached = detourCache, cached.key == key { return (cached.plan, cached.spineReturnCells) }
-        var plan = LinePlanner.DetourPlan.notFound
-        var returnCells = Set<GridPoint>()
-        if let candidate = buildCandidate(target, origin: origin, rotation: rotation) {
-            let result = LinePlanner.planWithSpine(tool: candidate.tool, layout: candidate.layout,
-                                                   others: candidate.others,
-                                                   nodeId: state.fab.currentNodeId,
-                                                   lithoClass: Engine.topLithoClass(state: state) ?? .duvDry)
-            plan = result.plan
-            returnCells = result.spineReturnCells
-        }
-        detourCache = (key, plan, returnCells)
-        return (plan, returnCells)
-    }
-
-    /// 第2段c「どこなら付くか」：未開区画 parcel の中で、ゴーストを rotation で置くと自動レールの計画が立つ原点の
-    /// フットプリントの和集合（LinePlanner.attachableOrigins。判定は plan が notFound でないことと同じ）。
-    /// ゴーストの位置によらないので、対象・回転・区画（＋レイアウトの件数の目安）をキーに持っておき、
-    /// ドラッグのたび・フレームごとには計算しない。配置・レール・装置の編集で捨てる（invalidatePlanningCaches）
-    func attachableCells(target: BuildTarget, rotation: Int, parcel: ParcelCoord) -> Set<GridPoint> {
-        let key = AttachableKey(target: target, rotation: rotation, parcel: parcel,
-                                railCount: state.fab.layout?.rails.count ?? 0,
-                                placedCount: state.fab.placed.count,
-                                storedCount: state.fab.storedEquipment.count,
-                                parcelCount: state.fab.layout?.parcels.count ?? 0,
-                                nodeId: state.fab.currentNodeId)
-        if let cached = attachableCache.first(where: { $0.key == key }) { return cached.cells }
-        var cells = Set<GridPoint>()
-        if let source = buildSource(target) {
-            let origins = LinePlanner.attachableOrigins(tool: source.base, rotation: rotation, parcel: parcel,
-                                                        layout: source.layout, others: source.others,
-                                                        nodeId: state.fab.currentNodeId,
-                                                        lithoClass: Engine.topLithoClass(state: state) ?? .duvDry)
-            let size = FloorLayout.footprintSize(modelId: source.base.modelId, rotation: rotation)
-            for origin in origins {
-                cells.formUnion(FloorLayout.cells(origin: origin, size: size))
-            }
-        }
-        if attachableCache.count >= Self.attachableCacheLimit { attachableCache.removeFirst() }
-        attachableCache.append((key: key, cells: cells))
-        return cells
-    }
-
-    /// 確定ボタンの総額の内訳：装置代（購入だけ）と、計画レールの新設セルの敷設費
-    func buildCost(target: BuildTarget?, rails: [RailCell]) -> (toolYen: Double, railYen: Double, newRailCount: Int) {
-        let existing = state.fab.layout?.railIndex ?? [:]
-        let newCount = Set(rails.filter { existing[$0.point] == nil }.map { $0.point }).count
-        var toolYen = 0.0
-        if case .purchase(let modelId)? = target, let model = Catalog.model(id: modelId) {
-            toolYen = Engine.purchasePriceYen(state: state, model: model)
-        }
-        return (toolYen, Double(newCount) * Engine.railCellCostYen, newCount)
-    }
-
-    /// U2：ライブプレビュー。state のコピーに装置と計画レールを足した仮 state で Engine.derived と
-    /// Engine.layoutProblems を呼ぶ（Engine.derived は未接続を集計から外すので、つながらない位置なら変化なしになる）。
-    /// 結果はゴーストのセル＋回転（＋計画レール）をキーに 1 件だけ持つ。置けない位置なら nil
-    func buildPreview(target: BuildTarget, origin: GridPoint, rotation: Int, rails: [RailCell]) -> BuildPreview? {
-        let key = BuildPreviewKey(plan: planKey(target, origin: origin, rotation: rotation), rails: rails)
-        if let cached = previewCache, cached.key == key { return cached.preview }
-        let preview = makeBuildPreview(target: target, origin: origin, rotation: rotation, rails: rails)
-        previewCache = (key, preview)
-        if let preview { lastBuildPreview = preview }
-        return preview
-    }
-
-    private func makeBuildPreview(target: BuildTarget, origin: GridPoint, rotation: Int,
-                                  rails: [RailCell]) -> BuildPreview? {
+    func buildPreview(target: BuildTarget, origin: GridPoint, rotation: Int) -> BuildPreview? {
         guard let candidate = buildCandidate(target, origin: origin, rotation: rotation),
               let model = Catalog.model(id: candidate.tool.modelId)
         else { return nil }
         let allTools = candidate.others + [candidate.tool]
-        var layout = candidate.layout
-        for cell in rails {
-            guard layout.setRail(cell, among: allTools) else { return nil }
-        }
+        let layout = candidate.layout
         var trial = state
         trial.fab.layout = layout
         trial.fab.placed = allTools
@@ -904,11 +716,8 @@ final class GameStore: ObservableObject {
             }
         }
         let process = model.process
-        let cost = buildCost(target: target, rails: rails)
         let isInspection = process == .inspection
-        return BuildPreview(toolCostYen: cost.toolYen,
-                            railCostYen: cost.railYen,
-                            newRailCount: cost.newRailCount,
+        let preview = BuildPreview(toolCostYen: placementCost(target),
                             process: process,
                             lineWPHBefore: derived.lineWPH,
                             lineWPHAfter: after.lineWPH,
@@ -917,130 +726,57 @@ final class GameStore: ObservableObject {
                             detectionBefore: isInspection ? derived.detectionRate : nil,
                             detectionAfter: isInspection ? after.detectionRate : nil,
                             connected: connected)
+        lastBuildPreview = preview
+        return preview
     }
 
-    /// U3：まとめて確定（§5.1-4）。総額（装置＋計画レールの新設セル）が所持金に収まることを先に確かめ、
-    /// 計画レールを Engine.setRail で敷き、装置を Engine.buyAndPlace（倉庫は placeStoredTool、移動は movePlacedTool）で置く。
-    /// 全部を作業用のコピーの上で行い、どこかで失敗したらコピーを捨てる（state は何も変わらない）。
-    /// 1 回の関数呼び出しの中で完結するので tick は割り込まない。学習のフック（現場ノートの記録・railCellsBuilt）は
-    /// 既存の Engine API を通すので従来どおり成立する
     @discardableResult
-    func buildAndConnect(target: BuildTarget, origin: GridPoint, rotation: Int, rails: [RailCell]) -> BuildOutcome {
-        commit(target: target, origin: origin, rotation: rotation, rails: rails, kind: .placement)
+    func editLink(_ link: TransportLink, remove: Bool = false) -> Bool {
+        var working = state
+        let success = remove ? Engine.removeLink(state: &working, from: link.from, to: link.to)
+                             : Engine.setLink(state: &working, link: link)
+        guard success else { return false }
+        let record = Engine.makeBuildRecord(before: state, after: working, toolId: nil, kind: .connect)
+        state = working
+        pushBuild(record)
+        invalidatePlanningCaches()
+        refresh()
+        return true
     }
 
-    /// レールだけの確定（trackDRAG S0。S1 のつなぐ・S2 の手動レールが使う）。総額が所持金を超えれば何も変えない
-    @discardableResult
-    func commitRailPlan(rails: [RailCell], kind: BuildRecord.Kind) -> BuildOutcome {
-        commit(target: nil, origin: nil, rotation: 0, rails: rails, kind: kind)
-    }
-
-    // MARK: つなぐドラッグ（trackDRAG S1、design/connect-drag-plan-2026-12-07.md §2）
-
-    private func connectKey(from: LinePlanner.ConnectEnd, to: LinePlanner.ConnectEnd) -> ConnectPlanKey {
-        ConnectPlanKey(from: from, to: to, layoutRevision: layoutRevision, nodeId: state.fab.currentNodeId)
-    }
-
-    /// その両端の計画がキャッシュにあるか（あれば connectionPlan はすぐ返る。MapScene の間引きの判断に使う）
-    func hasConnectionPlan(from: LinePlanner.ConnectEnd, to: LinePlanner.ConnectEnd) -> Bool {
-        let key = connectKey(from: from, to: to)
-        return connectCache.contains { $0.key == key }
-    }
-
-    /// 2 点間の計画と判定（LinePlanner.planConnection）。キー (from, to, layoutRevision, nodeId) で 16 件まで持つ
-    func connectionPlan(from: LinePlanner.ConnectEnd, to: LinePlanner.ConnectEnd) -> LinePlanner.ConnectPlan {
-        let key = connectKey(from: from, to: to)
-        if let cached = connectCache.first(where: { $0.key == key }) { return cached.plan }
-        let started = Date()
-        let plan: LinePlanner.ConnectPlan
-        if let layout = state.fab.layout {
-            plan = LinePlanner.planConnection(from: from, to: to, layout: layout,
-                                              tools: Engine.installedTools(state: state),
-                                              nodeId: state.fab.currentNodeId,
-                                              lithoClass: Engine.topLithoClass(state: state) ?? .duvDry)
-        } else {
-            plan = LinePlanner.ConnectPlan(from: from, to: to, rails: [], newCellCount: 0, verdict: .blocked(.invalidEnd))
-        }
-        lastConnectPlanSeconds = Date().timeIntervalSince(started)
-        if connectCache.count >= Self.connectCacheLimit { connectCache.removeFirst() }
-        connectCache.append((key: key, plan: plan))
-        return plan
-    }
-
-    /// 確定の直前の再判定（§2.1）：下書きのレールを今の state で判定し直す
-    func evaluateConnection(rails: [RailCell], from: LinePlanner.ConnectEnd,
-                            to: LinePlanner.ConnectEnd) -> LinePlanner.ConnectVerdict {
-        guard let layout = state.fab.layout else { return .blocked(.invalidEnd) }
-        return LinePlanner.evaluateConnection(rails: rails, from: from, to: to, layout: layout,
-                                              tools: Engine.installedTools(state: state),
-                                              nodeId: state.fab.currentNodeId,
-                                              lithoClass: Engine.topLithoClass(state: state) ?? .duvDry)
-    }
-
-    /// 下書きのバーの From→To（§2.1・§2.4）：仮 state にレールを足して Engine.derived を呼ぶ。離した時に 1 回だけ呼ぶ。
-    /// 敷けないセルがあれば nil
-    func railPlanPreview(rails: [RailCell]) -> RailPlanPreview? {
-        let cost = buildCost(target: nil, rails: rails)
-        var trial = state
-        guard let layout = trial.fab.layout else { return nil }
-        var test = layout
-        let tools = Engine.installedTools(state: state)
-        for cell in rails {
-            guard test.setRail(cell, among: tools) else { return nil }
-        }
-        trial.fab.layout = test
-        return RailPlanPreview(newRailCount: cost.newRailCount, railCostYen: cost.railYen,
-                               lineWPHBefore: derived.lineWPH,
-                               lineWPHAfter: Engine.derived(state: trial).lineWPH)
-    }
-
-    /// 確定の共通部分（trackDRAG S0 §1.7）：作業用のコピーでレール（Engine.applyRailPlan）と装置
-    /// （buyAndPlace／placeStoredTool／movePlacedTool）を適用し、成功したら state に入れ、
-    /// Engine.makeBuildRecord で記録を作ってスタックに積む。どこかで失敗したらコピーを捨てる（state は何も変わらない）
-    private func commit(target: BuildTarget?, origin: GridPoint?, rotation: Int, rails: [RailCell],
-                        kind: BuildRecord.Kind) -> BuildOutcome {
-        guard state.fab.layout != nil else { return .failed }
-        let cost = buildCost(target: target, rails: rails)
-        guard cost.toolYen + cost.railYen <= state.cashYen else { return .insufficientCash }
+    func buildAndConnect(target: BuildTarget, origin: GridPoint, rotation: Int) -> BuildOutcome {
+        guard placementCost(target) <= state.cashYen else { return .insufficientCash }
         let wphBefore = derived.lineWPH
         var working = state
-        guard Engine.applyRailPlan(state: &working, rails: rails) else { return .failed }
-        var toolId: UUID?
-        if let target {
-            guard let origin else { return .failed }
-            switch target {
-            case .purchase(let modelId):
-                let before = Set(working.fab.placed.map(\.id))
-                guard Engine.buyAndPlace(state: &working, modelId: modelId, origin: origin, rotation: rotation),
-                      let newId = working.fab.placed.map(\.id).first(where: { !before.contains($0) })
-                else { return .failed }
-                toolId = newId
-            case .stored(let id):
-                guard Engine.placeStoredTool(state: &working, toolId: id, origin: origin, rotation: rotation)
-                else { return .failed }
-                toolId = id
-            case .move(let id):
-                guard Engine.movePlacedTool(state: &working, toolId: id, origin: origin, rotation: rotation)
-                else { return .failed }
-                toolId = id
-            }
+        let toolId: UUID
+        switch target {
+        case .purchase(let modelId):
+            let before = Set(working.fab.placed.map(\.id))
+            guard Engine.buyAndPlace(state: &working, modelId: modelId, origin: origin, rotation: rotation),
+                  let newId = working.fab.placed.map(\.id).first(where: { !before.contains($0) })
+            else { return .failed }
+            toolId = newId
+        case .stored(let id):
+            guard Engine.placeStoredTool(state: &working, toolId: id, origin: origin, rotation: rotation)
+            else { return .failed }
+            toolId = id
+        case .move(let id):
+            guard Engine.movePlacedTool(state: &working, toolId: id, origin: origin, rotation: rotation)
+            else { return .failed }
+            toolId = id
         }
-        let record = Engine.makeBuildRecord(before: state, after: working, toolId: toolId, kind: kind)
+
+        let record = Engine.makeBuildRecord(before: state, after: working, toolId: toolId, kind: .placement)
         state = working
-        // スタック経由の編集なので照合はしない（戻すのは末尾から。この段を戻せば古い段は元の state に戻る）
         invalidatePlanningCaches()
         refresh()
         pushBuild(record)
         switch target {
-        case .purchase?, .stored?:
-            if let toolId { recordPlacementFeedback(toolId: toolId, lineWPHBefore: wphBefore) }
-        case .move?, nil:
-            break
+        case .purchase, .stored: recordPlacementFeedback(toolId: toolId, lineWPHBefore: wphBefore)
+        case .move: break
         }
-        if let toolId { return .built(toolId: toolId) }
-        return .railsOnly
+        return .built(toolId: toolId)
     }
-
     /// 常設の「戻す」の表示用：末尾の段の取り消しの中身（返金額・倉庫へ落とすか）。戻せなければ nil
     var topBuildUndoPlan: BuildUndoPlan? {
         guard let record = buildStack.last else { return nil }
@@ -1177,7 +913,6 @@ final class GameStore: ObservableObject {
     }
 
     /// ガイド付きミッションを UI イベントで 1 段進める（段 0〜2：眺める／タップ／律速を見つける）。
-    /// 段 3・4（律速に装置を置く／レールを延ばす）は状態判定で evaluateR2AfterTick が自動で進めるので、ここでは進めない。
     /// 段 2 → 3 に進めた直後に、段 3・4 の基準値（ライン WPH・設備投資額・敷設セル数）を記録する
     func advanceTutorial() {
         guard (0...2).contains(state.stats.tutorialStep) else { return }

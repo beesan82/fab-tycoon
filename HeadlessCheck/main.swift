@@ -117,8 +117,8 @@ check(state.market.gameTimeMinutes == marketMinutesBeforeOffline, "オフライ�
 check(state.stats.playSeconds == playSecondsBeforeOffline, "オフライン前後でプレイ時間（stats.playSeconds）が変わらない")
 
 // 0.2.0: スキーマ・バランス定数
-print("== 0.2.0. スキーマ・バランス定数（schemaVersion は 1.0 で 4） ==")
-check(GameState.initial().schemaVersion == 4, "新規ゲームの schemaVersion は 4")
+print("== 0.2.0. スキーマ・バランス定数（schemaVersion 5） ==")
+check(GameState.initial().schemaVersion == 5, "新規ゲームの schemaVersion は 5")
 check(Catalog.node(id: "n28")?.learnWafers == 6_000, "28nm の learnWafers は 6,000")
 check(Engine.marketCycleMinutes == 90_000, "市況周期は 90,000 ゲーム内分")
 check(Engine.walkStep == 0.02, "ランダムウォーク幅は ±2%")
@@ -221,7 +221,7 @@ writeObject(v1Object, to: v1Dir.appendingPathComponent(SaveManager.fileName))
 var v1Manager = SaveManager(directory: v1Dir)
 let v1Loaded = v1Manager.load()
 check(v1Loaded != nil, "v1 セーブを読み込める")
-check(v1Loaded?.schemaVersion == 4, "v1 セーブは schemaVersion 4 に移行される")
+check(v1Loaded?.schemaVersion == 5, "v1 セーブは schemaVersion 5 に移行される")
 check(v1Manager.lastLoadedOriginalVersion == 1, "v1 セーブの元バージョンは 1")
 
 // schemaVersion キー自体が無いセーブ
@@ -555,7 +555,7 @@ let v2Pending = loadV2Fixture("v2-pending") { subsidy in
     subsidy.removeValue(forKey: "pendingGrantAt")
 }
 guard let v2PendingState = v2Pending else { fail("審査中の v2 セーブを読み込めない") }
-check(v2PendingState.schemaVersion == 4, "v2 セーブは schemaVersion 4 に移行される")
+check(v2PendingState.schemaVersion == 5, "v2 セーブは schemaVersion 5 に移行される")
 let v2PendingOffset = v2PendingState.subsidy.pendingGrantAt.map { $0.timeIntervalSince(beforeV2PendingLoad) }
 print("  交付予定: 読み込みの \(num(v2PendingOffset ?? -1, 1))秒後")
 check(v2PendingOffset.map { abs($0 - 360) <= 10 } == true, "残り60ゲーム時間は実360秒後の交付予定に移る")
@@ -724,7 +724,7 @@ writeObject(v3Object, to: v3Dir.appendingPathComponent(SaveManager.fileName))
 var v3Manager = SaveManager(directory: v3Dir)
 let v3Loaded = v3Manager.load()
 check(v3Loaded != nil, "v3 セーブを読み込める")
-check(v3Loaded?.schemaVersion == 4, "v3 セーブは schemaVersion 4 に移行される")
+check(v3Loaded?.schemaVersion == 5, "v3 セーブは schemaVersion 5 に移行される")
 check(v3Loaded?.fab.currentNodeId == "n28", "v3 セーブの現在ノードは n28")
 
 // 0.6.0: 歩留まり異常の原因究明
@@ -812,12 +812,7 @@ check(q2Cand.count == 2 && q2Cand.contains(.deposition), "Q2あり・ヒント1�
 
 print("== 0.6.0. 検査グレード（Q3） ==")
 var q3State = GameState.initial()
-// P4 読み替え：fab.equipment への直接代入をやめ、placed に D3・Q3 を置いて sim を作り直す。
-// ノードは freshSnapshot（state を読む）より前に n5 にする。
-// 位置は D3 (1,4)・Q3 (4,4) にする：一直線型テンプレートのレールは本線 y=6 と戻りレーンのみで、
-// y=0〜1 や旧第1レーン跡（y=5）に置くとポートが無く未接続になって derived（接続フィルタ付き）の成膜が 0 台になり、
-// forceStartExcursion（derived.units(.deposition) > 0 と接続済みの原因装置が必要）が失敗するため。
-// (1,4)・(4,4) は本線 y=6 に接し、投入口・出荷口と循環路で繋がる（旧蛇行型テンプレートでは (0,3)・(4,3) だった）
+// この検査グレード用の床には D3 と Q3 だけを接続する。
 q3State.fab.currentNodeId = "n5"
 guard let q3Layout = q3State.fab.layout,
       let q3D3 = q3Layout.placed(ToolInstance(instance: EquipmentInstance(modelId: "D3", level: 1, purchasedAt: t0)),
@@ -826,6 +821,8 @@ guard let q3Layout = q3State.fab.layout,
                                  origin: GridPoint(x: 4, y: 4), rotation: 0, among: [q3D3])
 else { fail("0.6.0: D3・Q3 をテンプレートに配置できない") }
 q3State.fab.placed = [q3D3, q3Q3]
+q3State.fab.layout?.links = []
+q3State.fab.layout?.connectProduction(tools: [q3D3, q3Q3])
 q3State.fab.sim = SimCore.freshSnapshot(state: q3State, tools: q3State.fab.placed, layout: q3State.fab.layout)
 check(Engine.bestInspectionGrade(state: q3State) == 3, "Q3 稼働でグレードは 3")
 check(Engine.forceStartExcursion(state: &q3State, causeProcess: .deposition), "成膜に異常を発生できた（n5）")
@@ -883,7 +880,7 @@ let v3ExcLoaded = v3ExcManager.load()
 check(v3ExcLoaded != nil, "0.5.0 形式のセーブ（異常フィールドなし）を読み込める")
 check(v3ExcLoaded?.activeExcursion == nil, "旧セーブでは異常なし")
 check(v3ExcLoaded?.stats.excursionsResolved == 0, "旧セーブの解決数は 0")
-check(v3ExcLoaded?.schemaVersion == 4, "schemaVersion は 4 に移行される（異常フィールドなしでも読める）")
+check(v3ExcLoaded?.schemaVersion == 5, "schemaVersion は 5 に移行される（異常フィールドなしでも読める）")
 
 try? fileManager.removeItem(at: tempRoot)
 
@@ -939,9 +936,9 @@ check((try? JSONDecoder().decode(Lot.self, from: JSONEncoder().encode(probeLot))
 let probeTool = ToolInstance(instance: GameState.initial().fab.equipment[0])
 check((try? JSONDecoder().decode(ToolInstance.self, from: JSONEncoder().encode(probeTool))) == probeTool,
       "P1: ToolInstance の Codable ラウンドトリップ")
-let probeCell = RailCell(point: GridPoint(x: 3, y: 4), direction: .east, kind: .corner)
-check((try? JSONDecoder().decode(RailCell.self, from: JSONEncoder().encode(probeCell))) == probeCell,
-      "P1: RailCell の Codable ラウンドトリップ")
+let probeLink = TransportLink(from: .entry, to: .stocker, mode: .manual)
+check((try? JSONDecoder().decode(TransportLink.self, from: JSONEncoder().encode(probeLink))) == probeLink,
+      "P1: 搬送方式と端点を含むリンクの Codable 往復")
 let probeStocker = Stocker(origin: GridPoint(x: 1, y: 1), capacity: 40, lotIds: [probeLot.id], handlingGameMin: 10)
 check((try? JSONDecoder().decode(Stocker.self, from: JSONEncoder().encode(probeStocker))) == probeStocker,
       "P1: Stocker の Codable ラウンドトリップ")
@@ -1019,7 +1016,8 @@ let p2Placed = p2Template.placed
 check(p2Placed.count == 11 && p2Template.stored.isEmpty,
       "P2: テンプレートに初期装置 11 台がすべて配置される（配置 \(p2Placed.count) 台・倉庫 \(p2Template.stored.count) 台）")
 check(p2Layout.parcels == FloorLayout.initialParcels, "P2: テンプレートの区画は初期 2×2")
-check(p2Layout.rails.count == 48, "P2: テンプレートのレールは一直線の本線 16 セル＋戻りレーン 32 セル（\(p2Layout.rails.count) セル）")
+check(!p2Layout.links.isEmpty && Set(p2Layout.links.map { $0.from }).contains(.entry)
+      && p2Layout.links.contains { $0.to == .shipping }, "P2: 初期リンクで投入・出荷できる")
 let p2PlacementErrors = p2Placed.compactMap { tool -> String? in
     guard let error = p2Layout.toolPlacementError(tool, origin: tool.origin, rotation: tool.rotation, among: p2Placed)
     else { return nil }
@@ -1030,35 +1028,17 @@ check(p2PlacementErrors.isEmpty, "P2: テンプレートの装置は区画内で
 
 check((try? JSONDecoder().decode(FloorLayout.self, from: JSONEncoder().encode(p2Layout))) == p2Layout,
       "P2: FloorLayout の Codable ラウンドトリップ")
-let p2RailLot = Lot(id: SimCore.lotId(serial: 998), nodeId: "n28", productId: "logic", lithoClass: .duvDry,
-                    location: .rail(cellIndex: 1, progress: 0.5), releasedAtGameMin: 0, learningWafersAtRelease: 0,
-                    path: [GridPoint(x: 0, y: 5), GridPoint(x: 1, y: 5), GridPoint(x: 2, y: 5)],
-                    destination: .tool(p2Placed.first?.id ?? UUID()))
-check((try? JSONDecoder().decode(Lot.self, from: JSONEncoder().encode(p2RailLot))) == p2RailLot,
-      "P2: レール上のロット（path・行き先つき）の Codable ラウンドトリップ")
+guard let p2Link = p2Layout.links.first(where: { p2Layout.linkError(for: TransportLink(from: $0.from, to: $0.to, mode: .efem), tools: p2Placed) == nil }) else { fail("P2: EFEM を使える近距離ペアが無い") }
+let p2Modes: [TransportMode] = [.manual, .efem, .oht]
+let p2ModeLinks = p2Modes.map { TransportLink(from: p2Link.from, to: p2Link.to, mode: $0) }
+let p2Times = p2ModeLinks.map { p2Layout.travelMinutes(for: $0, tools: p2Placed) }
+let p2Costs = p2ModeLinks.map { p2Layout.installCost(for: $0, tools: p2Placed) }
+check(Set(p2Times).count == 3 && p2Times.allSatisfy { $0 > 0 }, "P2: 同じ距離でも方式ごとに搬送時間が異なる")
+check(Set(p2Costs).count == 3 && Set(p2Modes.map { $0.capacity }).count >= 2, "P2: 方式で設置額・同時搬送数が変わる")
 
-let p2Graph = RailGraph(layout: p2Layout)
-let p2EntryPorts = p2Graph.portCells(footprint: p2Layout.entryCells())
-let p2StockerPorts = p2Graph.portCells(footprint: p2Layout.stockerCells())
-let p2ShippingPorts = p2Graph.portCells(footprint: p2Layout.shippingCells())
-check(p2Graph.shortestPath(from: p2EntryPorts, to: Set(p2ShippingPorts)) != nil, "P2: 投入口から出荷口へレール経路がある")
-if let d1 = p2Placed.first(where: { $0.modelId == "D1" }), let l1 = p2Placed.first(where: { $0.modelId == "L1" }) {
-    let d1Ports = p2Graph.portCells(footprint: p2Layout.cells(of: d1))
-    let l1Ports = p2Graph.portCells(footprint: p2Layout.cells(of: l1))
-    let direct = p2Graph.shortestPath(from: d1Ports, to: Set(l1Ports))
-    let toStocker = p2Graph.shortestPath(from: d1Ports, to: Set(p2StockerPorts))
-    let fromStocker = p2Graph.shortestPath(from: p2StockerPorts, to: Set(l1Ports))
-    if let direct = direct, let toStocker = toStocker, let fromStocker = fromStocker {
-        let directMin = Double(direct.count) * 3
-        let viaStockerMin = Double(toStocker.count + fromStocker.count) * 3 + p2Layout.stocker.handlingGameMin
-        check(directMin < viaStockerMin,
-              "P2: D1 → L1 の直結 \(Int(directMin)) 分はストッカー経由 \(Int(viaStockerMin)) 分より速い")
-    } else {
-        check(false, "P2: D1 → L1 の直結経路とストッカー経由の経路がある")
-    }
-} else {
-    check(false, "P2: テンプレートに D1 と L1 が配置されている")
-}
+var p2EmptyLinks = p2Layout
+p2EmptyLinks.links = []
+check(SimCore.operatingWipCap(layout: p2EmptyLinks) == 30, "P6: 接続装置0台のWIP下限は30")
 
 let p2LithoClass = Engine.topLithoClass(state: p2State) ?? .duvDry
 let p2Analysis = LayoutAnalysis.analyze(layout: p2Layout, tools: p2Placed, nodeId: "n28", lithoClass: p2LithoClass)
@@ -1066,11 +1046,9 @@ let p2AnalysisDetail = p2Analysis.problems.map { $0.message }.joined(separator: 
 check(p2Analysis.problems.isEmpty && p2Analysis.lineConnected,
       "P2: テンプレートは全ルートペア接続済み・未接続装置なし（問題 \(p2Analysis.problems.count) 件）\(p2AnalysisDetail)")
 
-// 寸断検出: 戻りレーン（西柱）の下部を欠いたレイアウト（x=0 の y=10〜13 を切る）
 var p2BrokenLayout = p2Layout
-for y in 10...13 {
-    p2BrokenLayout.removeRail(at: GridPoint(x: 0, y: y))
-}
+let p2D1Nodes = Set(p2Placed.filter { $0.modelId == "D1" }.map { LinkNode.tool($0.id) })
+p2BrokenLayout.links.removeAll { p2D1Nodes.contains($0.to) }
 let p2BrokenAnalysis = LayoutAnalysis.analyze(layout: p2BrokenLayout, tools: p2Placed, nodeId: "n28", lithoClass: p2LithoClass)
 var p2BreakCount = 0
 var p2BreakToDeposition = false
@@ -1087,47 +1065,12 @@ for problem in p2BrokenAnalysis.problems {
         p2UnconnectedInputs += 1
     }
 }
-check(p2BreakCount >= 1 && !p2BrokenAnalysis.lineConnected, "P2: 戻りレールを切るとライン寸断を検出（\(p2BreakCount) 件）")
-check(p2BreakToDeposition, "P2: 寸断に「→ 成膜」のペアが含まれる")
-// 一直線型でも期待値は不変：装置は全て本線（y=6）に接するため、戻りレーンを切っても
-// 装置の入出力は切れず（未接続 0 台）、切れるのは次層へ戻る再入ペア（→成膜）だけになる。
-// 旧リング型では出荷口が戻りの先にあったため「PKG → 出荷口」の寸断と未接続出口が併せて出ていた
-check(p2UnconnectedInputs == 0 && p2UnconnectedOutputs == 0,
-      "P2: 戻りレーン切断では装置の入出力は切れない（入口 \(p2UnconnectedInputs) 台・出口 \(p2UnconnectedOutputs) 台）")
-
-// デッドロック検出: ストッカー・出荷口に繋がらない 12 セルの閉リングに D1 だけを置く
-func p2Rail(_ x: Int, _ y: Int, _ direction: RailDirection, _ kind: RailCellKind = .straight) -> RailCell {
-    RailCell(point: GridPoint(x: x, y: y), direction: direction, kind: kind)
-}
-let p2RingLayout = FloorLayout(
-    parcels: [ParcelCoord(x: 0, y: 0)],
-    rails: [
-        p2Rail(2, 2, .east), p2Rail(3, 2, .east), p2Rail(4, 2, .east), p2Rail(5, 2, .south, .corner),
-        p2Rail(5, 3, .south), p2Rail(5, 4, .south), p2Rail(5, 5, .west, .corner),
-        p2Rail(4, 5, .west), p2Rail(3, 5, .west), p2Rail(2, 5, .north, .corner),
-        p2Rail(2, 4, .north), p2Rail(2, 3, .north),
-    ],
-    stocker: Stocker(origin: GridPoint(x: 6, y: 6)),
-    entry: EntryPort(origin: GridPoint(x: 3, y: 3)),
-    shipping: ShippingPort(origin: GridPoint(x: 6, y: 0))
-)
-if let ringD1Instance = p2State.fab.equipment.first(where: { $0.modelId == "D1" }) {
-    var ringD1 = ToolInstance(instance: ringD1Instance)
-    ringD1.origin = GridPoint(x: 2, y: 0)
-    check(p2RingLayout.toolPlacementError(ringD1, origin: ringD1.origin, rotation: 0, among: [ringD1]) == nil,
-          "P2: 閉リングのレイアウトに D1 を配置できる")
-    var ringSim = SimCore(state: p2State, tools: [ringD1], layout: p2RingLayout)
-    for _ in 0..<(30 * 60) { ringSim.step() }
-    check(ringSim.isDeadlocked && ringSim.stats.completedLots == 0,
-          "P2: 閉リングでデッドロックを検出（完了 \(ringSim.stats.completedLots) ロット、WIP \(ringSim.lots.count)）")
-    let ringAnalysis = LayoutAnalysis.analyze(layout: p2RingLayout, tools: [ringD1], nodeId: "n28", lithoClass: p2LithoClass)
-    let ringBreakToLitho = ringAnalysis.problems.contains { problem in
-        if case .lineBreak(_, let to) = problem { return to == .lithography }
-        return false
-    }
-    check(ringBreakToLitho, "P2: 閉リングのレイアウトで「→ 露光」の寸断を検出")
-} else {
-    check(false, "P2: 初期装備に D1 がある")
+check(p2BreakToDeposition && p2BreakCount >= 1 && !p2BrokenAnalysis.lineConnected, "P2: 成膜へ入るリンクを切るとライン寸断を検出（\(p2BreakCount) 件）")
+check(p2UnconnectedInputs >= 2, "P2: 成膜への入力を切ると両方の装置が未接続になる")
+func strandedLayout(for tool: ToolInstance) -> FloorLayout {
+    var layout = p2Layout
+    layout.links = [TransportLink(from: .entry, to: .tool(tool.id), mode: .manual)]
+    return layout
 }
 
 // 配置バリデーション
@@ -1145,10 +1088,7 @@ if p2Placed.count >= 3 {
     check(false, "P2: 配置バリデーション用の装置がテンプレートにある")
 }
 
-// 定常運転: P1 と同じプロトコル（ウォームアップ 900 ゲーム時間 → 計測 1200 ゲーム時間）をレール搬送で。
-// WIP 上限はテンプレートの運転点（operatingWipCap = レールセル数 + 5）を使う。トラックLINE（一直線型）で
-// レール 48 セル → 運転点 53 に移った（旧リング型は 40 セル → 45。設計上限は 200）。
-// 一直線型でも運転点で凍結しないことを、この測定のデッドロック監視で確認する
+// 初期リンク11台・WIP53で900ゲーム時間のウォームアップ後、1200ゲーム時間を計測する。
 var p2Sim = SimCore(state: p2State, tools: p2Placed, layout: p2Layout)
 p2Sim.wipCap = SimCore.operatingWipCap(layout: p2Layout)
 var p2EverDeadlocked = false
@@ -1171,14 +1111,9 @@ let p2WindowLots = p2Sim.stats.completedLots - p2Snap.completedLots
 let p2MeanDetection = p2WindowLots > 0
     ? (p2Sim.stats.sumDetectionRate - p2Snap.sumDetectionRate) / Double(p2WindowLots) : 0
 // 設計書 付録 C.5 に転記する実測値（判定より先に出力する）
-print("P2 定常（レール搬送）: スループット \(num(p2Throughput, 3)) WPH / 投入 \(num(p2ReleaseRate, 3)) 枚/時")
-print("P2 定常（レール搬送）: 検出率 \(num(p2MeanDetection, 4))（完了 \(p2WindowLots) ロット） / 最大 WIP \(p2MaxLots) ロット")
-var p2RailLotsAtEnd = 0
-for lot in p2Sim.lots.values {
-    if case .rail = lot.location { p2RailLotsAtEnd += 1 }
-}
-print("P2 定常（レール搬送）: ストッカー最大 \(p2MaxStocker) / 終了時レール上ロット \(p2RailLotsAtEnd) / 停止セル \(p2Sim.deadlockCells.count) / デッドロック \(p2EverDeadlocked)")
-// P2 の帯: 実レール＋ブロッキング搬送では行き先の陳腐化による台間偏りで律速（成膜）の稼働率が約 93.5% に留まり、
+print("P2 定常（直接リンク搬送）: スループット \(num(p2Throughput, 3)) WPH / 投入 \(num(p2ReleaseRate, 3)) 枚/時")
+let p2Travelling = p2Sim.lots.values.filter { if case .inTransit = $0.location { return true }; return false }.count
+print("P2: ストッカー最大 \(p2MaxStocker) / 搬送中 \(p2Travelling)")
 // 実測 7.92 WPH（P1 比 −6.8%）が物理的な着地点。予約・ゲート・リルート等は凍結または滞留で不採用（付録 C.5）
 // トラックE（蛇行化）で帯の基準をリング実測 7.917 の −10%〜+3% に変更：蛇行は循環路が長く再入の搬送が
 // 伸びる分、定常は 7.4 台に移る（運転点 59 での実測。WIP 45 に固定すると 6.73 で、−10% を割り込む。
@@ -1320,23 +1255,17 @@ print("P3 オフライン外挿（予算 30,000）: シミュレーション \(n
 print("P3 オフライン外挿（予算 30,000・参考計測（設計予算外））: シミュレーション \(num(p3Long30kReport.simulatedGameMinutes, 0)) 分 + 外挿 \(num(p3Long30kReport.extrapolatedGameMinutes, 0)) 分 / 純収入 \(num(p3Long30kReport.netYen, 0)) 円（うち外挿 \(num(p3Long30kReport.extrapolatedNetYen, 0)) 円） / 全量 \(num(p3LongFullNet, 0)) 円 / 差 \(num(p3Long30kDiff, 3))%")
 check(abs(p3Long30kReport.extrapolatedGameMinutes - 99_600) <= 1, "P3: 予算 30,000 では外挿 99,600 ゲーム分")
 
-// 設計エンベロープ内の別パターン：テンプレートに D1 を 1 台追加した 12 台構成で、WIP 上限 45 で 300 ゲーム時間回した定常 state。
-// 追加の D1 は戻りレーン東柱（x=15）に接する空き地 (13,12) に明示配置する（starter16 の貪欲配置に任せると (0,0) に置かれて
-// レール未接続になり、実質不参加の台になってしまうため。一直線型では (1,4) はテンプレートの D1 が占有している）
-// 旧方式（ブロッキング搬送）では、西柱に接する (1,12) や底辺に接する (5,13) に置くと成膜のキューが戻り交通を塞いで長期ランが
-// 凍結した（旧方式での実測：(1,12) は復元直後にデッドロック、(5,13) は 15,323 step で凍結）。東柱側の (13,12) は凍結せず、
-// 純収入・外挿差（実測 −0.492%）とも条件を満たしたため、ここでは (13,12) を使っている。
-// 2026-12-06 のフロー型搬送（デッドロック修正トラック 案B）では、(1,12)・(5,13)・(13,12) の 3 通りとも凍結しないことを
-// 末尾の DL-1(c) で確かめている
+// 別ラインは同じ初期床の (13,12) にD1を足して接続し、12台の運転点で比較する。
 var p3AltInitial = GameState.initial()
 let p3AltExtraD1 = EquipmentInstance(modelId: "D1", level: 1, purchasedAt: t0)
 p3AltInitial.fab.equipment.append(p3AltExtraD1)
-let p3AltTemplate = LayoutTemplate.starter16(equipment: GameState.initial().fab.equipment)
+var p3AltTemplate = LayoutTemplate.starter16(equipment: GameState.initial().fab.equipment)
 guard let p3AltPlacedD1 = p3AltTemplate.layout.placed(ToolInstance(instance: p3AltExtraD1),
                                                       origin: GridPoint(x: 13, y: 12), rotation: 0,
                                                       among: p3AltTemplate.placed)
 else { fail("P3: 別ラインの追加 D1 を (13,12) に配置できない") }
 let p3AltTools = p3AltTemplate.placed + [p3AltPlacedD1]
+p3AltTemplate.layout.connectProduction(tools: p3AltTools, newTool: p3AltPlacedD1.id)
 let p3AltAnalysis = LayoutAnalysis.analyze(layout: p3AltTemplate.layout, tools: p3AltTools, nodeId: "n28",
                                            lithoClass: Engine.topLithoClass(state: p3AltInitial) ?? .duvDry)
 check(p3AltAnalysis.problems.isEmpty, "P3: 別ライン（D1×3）は全装置が接続されている")
@@ -1363,11 +1292,9 @@ print("P3 オフライン外挿（別ライン D1×3、予算 120,000）: シミ
 check(abs(p3AltDiff) <= 3, "P3: 別ライン（D1×3）でも外挿ありの純収入が全量シミュレーションの ±3% 以内（差 \(num(p3AltDiff, 3))%）")
 
 print("== P3. 詰まったラインでは外挿しない ==")
-// 寸断：左端の戻りレール (0,10)〜(0,13) を取り除く（sim は作り直す）
+// 寸断：出荷口へのリンクをすべて外す（sim は作り直す）
 var p3BrokenLayout = p3TemplateFresh.layout
-for y in 10...13 {
-    p3BrokenLayout.removeRail(at: GridPoint(x: 0, y: y))
-}
+p3BrokenLayout.links.removeAll { $0.to == .shipping }
 var p3Broken = p3Base
 p3Broken.fab.layout = p3BrokenLayout
 p3Broken.fab.placed = p3TemplateFresh.placed
@@ -1382,23 +1309,23 @@ check(p3BrokenReport.extrapolatedGameMinutes > 0 && p3BrokenReport.extrapolatedN
 check(p3BrokenReport.netYen == p3BrokenSimNet, "P3: 寸断時の純収入はシミュレーション区間の精算分のみ")
 check(abs(p3Broken.cashYen - p3BrokenCashBefore - p3BrokenReport.netYen) < 1.0, "P3: 寸断時の資金増分はシミュレーション区間の精算分と一致")
 
-// デッドロック：P2 の閉リング（ストッカー・出荷口に接しない 12 セル）＋ D1 1 台
+// デッドロック：投入口→D1 のみで搬出できない床
 guard let p3RingD1Instance = p3Initial.fab.equipment.first(where: { $0.modelId == "D1" }) else { fail("P3: 初期装備に D1 が無い") }
 var p3RingD1 = ToolInstance(instance: p3RingD1Instance)
 p3RingD1.origin = GridPoint(x: 2, y: 0)
 var p3Ring = p3Initial
 p3Ring.fab.equipment = [p3RingD1Instance]
-p3Ring.fab.layout = p2RingLayout
+p3Ring.fab.layout = strandedLayout(for: p3RingD1)
 p3Ring.fab.placed = [p3RingD1]
-p3Ring.fab.sim = SimCore.freshSnapshot(state: p3Ring, tools: [p3RingD1], layout: p2RingLayout)
+p3Ring.fab.sim = SimCore.freshSnapshot(state: p3Ring, tools: [p3RingD1], layout: p3Ring.fab.layout)
 let p3RingCashBefore = p3Ring.cashYen
 let p3RingReport = OfflineProgress.advance(state: &p3Ring, elapsedRealSeconds: 30_000, stepBudget: 30_000)
 check(p3RingReport.lineJammed && p3RingReport.extrapolatedNetYen == 0 && p3RingReport.netYen == 0,
-      "P3: 閉リングのデッドロックでは lineJammed・外挿 0・純収入 0")
+      "P3: 搬出先のない装置では lineJammed・外挿 0・純収入 0")
 check(p3Ring.cashYen == p3RingCashBefore, "P3: デッドロック時は資金が増えない")
 check(SimCore(state: p3Ring, snapshot: p3Snapshot(p3Ring)).isDeadlocked, "P3: 保存された sim はデッドロック状態のまま")
 
-print("== P3. v3 → v4 移行 ==")
+print("== P3. v3 → v5 移行 ==")
 var p3V3 = GameState.initial()
 p3V3.cashYen = 100_000_000_000
 let p3ThroughputDone = completeResearch(&p3V3, "throughput_1", startAt: t0)
@@ -1431,7 +1358,7 @@ p3MigObject["schemaVersion"] = 3
 writeObject(p3MigObject, to: p3MigDir.appendingPathComponent(SaveManager.fileName))
 var p3MigManager = SaveManager(directory: p3MigDir)
 guard let p3Migrated = p3MigManager.load() else { fail("P3: v3 セーブを読み込めない") }
-check(p3Migrated.schemaVersion == 4, "P3: v3 セーブは schemaVersion 4 に移行される")
+check(p3Migrated.schemaVersion == 5, "P3: v3 セーブは schemaVersion 5 に移行される")
 check(p3MigManager.lastLoadedOriginalVersion == 3, "P3: 移行元のバージョンは 3")
 check(p3Migrated.cashYen == 12_345_678_901, "P3: 資金を保持")
 check(p3Migrated.research.completedIds == p3V3.research.completedIds
@@ -1478,14 +1405,14 @@ for _ in 0..<(1200 * 60) {
     if p3MigSim.isDeadlocked { p3MigEverDeadlocked = true }
 }
 let p3MigThroughput = (p3MigSim.stats.completedWafers - p3MigSnap.completedWafers) / 1200
-print("P3 移行後の定常（レール搬送）: スループット \(num(p3MigThroughput, 3)) WPH / デッドロック \(p3MigEverDeadlocked)")
+print("P3 移行後の定常（直接リンク搬送）: スループット \(num(p3MigThroughput, 3)) WPH / デッドロック \(p3MigEverDeadlocked)")
 // 2026-11-12 ユーザー承認済みの仕様変更：一直線テンプレ（S9c）採用に伴う移行ケースの下限引き下げ。
 // 移行後定常の実測は 7.312 WPH で、単一レーン基盤への自動パッキングの性能特性として下限を P2 実測 7.917 の 91.5%（≒7.24 WPH）へ変更した。
 // 無断の判定帯拡大ではなく承認記録つきの仕様変更。経緯は design/template-straight-log.md §10 を参照。
 check(p3MigThroughput >= 7.917 * 0.915,
       "P3: 移行後の定常スループット \(num(p3MigThroughput, 3)) WPH が P2 実測 7.917 の 91.5% 以上")
 
-print("== P3. v4 ラウンドトリップ ==")
+print("== P3. v5 ラウンドトリップ ==")
 var p3RtSim = SimCore(state: p3Base, snapshot: p3BaseSnapshot)
 for _ in 0..<(600 * 60) { p3RtSim.step() }
 var p3Rt = p3Base
@@ -1493,12 +1420,12 @@ p3Rt.fab.placed = p3RtSim.tools
 p3Rt.fab.sim = p3RtSim.snapshot()
 let p3RtData = try? JSONEncoder().encode(p3Rt)
 let p3RtDecoded = p3RtData.flatMap { try? JSONDecoder().decode(GameState.self, from: $0) }
-check(p3RtDecoded == p3Rt, "P3: ロットの流れている v4 の GameState がエンコード→デコードで完全一致")
+check(p3RtDecoded == p3Rt, "P3: ロットの流れている v5 の GameState がエンコード→デコードで完全一致")
 let p3RtDir = makeDirectory("p3-v4-roundtrip")
 var p3RtManager = SaveManager(directory: p3RtDir)
 do { try p3RtManager.save(p3Rt) } catch { fail("P3: v4 セーブを保存できない: \(error)") }
 let p3RtLoaded = p3RtManager.load()
-check(p3RtLoaded?.schemaVersion == 4 && p3RtManager.lastLoadedOriginalVersion == 4, "P3: v4 セーブは再移行されない")
+check(p3RtLoaded?.schemaVersion == 5 && p3RtManager.lastLoadedOriginalVersion == 5, "P3: v5 セーブは再移行されない")
 check(p3RtLoaded?.fab.sim?.lots.count == p3Snapshot(p3Rt).lots.count && p3Snapshot(p3Rt).lots.count > 0,
       "P3: SaveManager 経由でも sim のロット（\(p3Snapshot(p3Rt).lots.count) 件）を保持")
 check(p3RtLoaded?.fab.sim?.lots.map { $0.id } == p3Snapshot(p3Rt).lots.map { $0.id }, "P3: ロットの投入順を保持")
@@ -1567,25 +1494,15 @@ check(p4StatsAfter.completedLots > 0 && p4Derived.incomePerMinuteYen == p4Derive
 
 print("== P4. WIP 上限の運転点 ==")
 check(GameState.initial().fab.sim?.wipCap == 53, "P4: 新規ゲームの sim の WIP 上限は 53")
-check(SimCore.operatingWipCap(layout: GameState.initial().fab.layout) == 53, "P4: テンプレートの運転点は 53（レール 48 セル ＋ 5）")
-var p4Rail = GameState.initial()
-// 撤去対象は「経路にそのセルを含むロットをストッカーへ手運びしきれるセル」から決定的に選ぶ。
-// 旧リング型では先頭セル (0,5) がそのまま撤去できたが、トラックE（蛇行化）以降は固定セルを決め打ちしない。
-// 一直線型でも本線 y=6 と戻りレーンの合流点は大半のロットの経路に含まれ、手運びがストッカー容量を超えうる
-guard let p4RailCell = p4Rail.fab.layout?.rails.first(where: { candidate in
-    var trial = p4Rail
-    return Engine.removeRail(state: &trial, at: candidate.point)
-}) else { fail("P4: 撤去できるテンプレートのレールが無い") }
-let p4RailCash0 = p4Rail.cashYen
-check(Engine.removeRail(state: &p4Rail, at: p4RailCell.point), "P4: テンプレートのレール (\(p4RailCell.point.x),\(p4RailCell.point.y)) を撤去できる")
-check(p4Rail.fab.sim?.wipCap == 52, "P4: レール 1 セル撤去で WIP 上限が 52")
-// P6先行分で仕様変更：テンプレートの無償レールは撤去しても返金されない（無償レールの売却益対策）。
-// 購入したレールの返金は P6 セクションで検証する
-check(p4Rail.cashYen == p4RailCash0, "P4: テンプレートの無償レールの撤去では返金されない")
-check(Engine.setRail(state: &p4Rail, cell: p4RailCell), "P4: 同じセルにレールを敷き直せる")
-check(p4Rail.fab.sim?.wipCap == 53, "P4: 敷き直すと WIP 上限が 53 に戻る")
-check(p4Rail.cashYen == p4RailCash0 - Engine.railCellCostYen && p4Rail.stats.railCellsBuilt == 1,
-      "P4: 敷き直しは新規敷設として 1 セル分が引かれ、railCellsBuilt == 1")
+check(SimCore.operatingWipCap(layout: GameState.initial().fab.layout) == 53, "P4: テンプレートの運転点は 53（9 ＋ 接続装置 11 台 × 4）")
+var p4LinkState = GameState.initial()
+let p4Link = p4LinkState.fab.layout!.links[0]
+let p4Cash = p4LinkState.cashYen
+check(Engine.removeLink(state: &p4LinkState, from: p4Link.from, to: p4Link.to), "P4: 初期リンクを撤去できる")
+check(p4Cash == p4LinkState.cashYen, "P4: 無償リンク撤去で資金が増えない")
+let p4Quote = p4LinkState.fab.layout!.installCost(for: p4Link, tools: p4LinkState.fab.placed)
+check(Engine.setLink(state: &p4LinkState, link: p4Link) && p4LinkState.cashYen == p4Cash - p4Quote,
+      "P4: 再設置の請求は見積もりどおり")
 
 print("== P4. 学習連動（移行でリセットされない） ==")
 /// 刻印 W=0 のロット（serial 1）が完了したときの歩留まりを返す。
@@ -1675,7 +1592,7 @@ check((p4Off.learningWafers["n28"] ?? 0) > p4OffLearnBefore, "P4: オフライ�
 check(p4Off.fab.placed.count == p4OffPlacedCount, "P4: オフライン進行で配置台数は変わらない")
 check(p4Off.fab.sim != nil, "P4: オフライン進行後も fab.sim がある")
 
-print("== P4. 旧フィールド退役と v4 往復 ==")
+print("== P4. 旧フィールド退役と v5 往復 ==")
 var p4Legacy = GameState.initial()
 let p4LegacyEquipment = p4Legacy.fab.equipment
 let p4LegacySlots = p4Legacy.fab.slots
@@ -1730,20 +1647,20 @@ check(p4Immediate.stats.scrappedLots > p4ScrappedBefore,
       "P4: 即時切替で仕掛かりが廃棄される（scrappedLots \(p4ScrappedBefore) → \(p4Immediate.stats.scrappedLots)）")
 
 print("== P4. デッドロック検出と解消 ==")
-// P3 の p3Ring と同じ作り方（P2 の閉リング＋ D1 1 台を (2,0)）。fab.equipment は退役済みなので書かない
+// P3 の p3Ring と同じ作り方（投入口→D1 1 台を (2,0)）。fab.equipment は退役済みなので書かない
 var p4Ring = GameState.initial()
 guard var p4RingD1 = p4Ring.fab.placed.first(where: { $0.modelId == "D1" }) else { fail("P4: 初期配置に D1 が無い") }
 p4RingD1.origin = GridPoint(x: 2, y: 0)
 p4RingD1.rotation = 0
-p4Ring.fab.layout = p2RingLayout
+p4Ring.fab.layout = strandedLayout(for: p4RingD1)
 p4Ring.fab.placed = [p4RingD1]
-p4Ring.fab.sim = SimCore.freshSnapshot(state: p4Ring, tools: [p4RingD1], layout: p2RingLayout)
+p4Ring.fab.sim = SimCore.freshSnapshot(state: p4Ring, tools: [p4RingD1], layout: p4Ring.fab.layout)
 var p4RingTicks = 0
 while !Engine.isSimDeadlocked(state: p4Ring) && p4RingTicks < 20 {
     Engine.tick(state: &p4Ring, dtRealSeconds: 30)
     p4RingTicks += 1
 }
-check(Engine.isSimDeadlocked(state: p4Ring), "P4: 閉リングは tick 駆動でデッドロックする（\(p4RingTicks) tick）")
+check(Engine.isSimDeadlocked(state: p4Ring), "P4: 搬出リンクのない装置は tick 駆動で停止が検出される（\(p4RingTicks) tick）")
 let p4Resolved = Engine.resolveDeadlock(state: &p4Ring)
 print("P4 詰まり解消: ストッカーへ \(p4Resolved.moved) / 廃棄 \(p4Resolved.scrapped)")
 check(p4Resolved.moved + p4Resolved.scrapped >= 1, "P4: 詰まり解消でロットを手運び・廃棄した")
@@ -1808,76 +1725,11 @@ check(p6TicksToFirstCompletion > 0 && p6TicksToFirstCompletion <= 720,
 check(p6Seed.stats.totalGoodChips > 0 && p6Seed.cashYen > 3_000_000_000,
       "P6: 初回完了で良品と売上が立つ")
 
-print("== P6先行分. 無償レールの売却益の抜け穴 ==")
-var p6Rail = GameState.initial()
-let p6RailCash0 = p6Rail.cashYen
-let p6TemplateRailPoints = p6Rail.fab.layout?.rails.map { $0.point } ?? []
-check(p6TemplateRailPoints.count == 48, "P6: テンプレートのレールは 48 セル")
-check(p6Rail.fab.layout?.paidRailPoints.isEmpty == true, "P6: 新規ゲームでは購入済みレールは 0 セル")
-check(Engine.railRefundYen(state: p6Rail, points: p6TemplateRailPoints) == 0,
-      "P6: テンプレート全セルの返金合計が 0")
-// テンプレのレールを全部撤去しても資金が増えない（撤去可否はロットの手運びで変わるので、資金が増えないことだけを見る）
-for point in p6TemplateRailPoints {
-    _ = Engine.removeRail(state: &p6Rail, at: point)
-}
-check(p6Rail.cashYen <= p6RailCash0, "P6: テンプレートのレールを撤去しても資金は増えない（開始時 \(num(p6RailCash0, 0)) 円 → \(num(p6Rail.cashYen, 0)) 円）")
-// 購入したレールは従来どおり全額返金される
-var p6Paid = GameState.initial()
-let p6PaidPoint = GridPoint(x: 1, y: 0)
-let p6PaidCell = RailCell(point: p6PaidPoint, direction: .east, kind: .straight)
-let p6PaidCash0 = p6Paid.cashYen
-check(Engine.setRail(state: &p6Paid, cell: p6PaidCell), "P6: 空きセルに有償レールを敷ける")
-check(p6Paid.cashYen == p6PaidCash0 - Engine.railCellCostYen, "P6: 敷設で 1 セル分が引かれる")
-check(p6Paid.fab.layout?.paidRailPoints.contains(p6PaidPoint) == true, "P6: 敷いたセルが購入済みとして記録される")
-check(Engine.railRefundYen(state: p6Paid, at: p6PaidPoint) == Engine.railCellCostYen, "P6: 購入したレールの返金は全額")
-check(Engine.removeRail(state: &p6Paid, at: p6PaidPoint), "P6: 購入したレールを撤去できる")
-check(p6Paid.cashYen == p6PaidCash0, "P6: 購入したレールの撤去で全額戻り、資金は敷設前と一致する")
-check(p6Paid.fab.layout?.paidRailPoints.contains(p6PaidPoint) == false, "P6: 撤去したセルの購入記録が消える")
-// 旧セーブ互換：paidRailPoints の無い β1 形式 JSON でも、テンプレ位置は無償・それ以外は購入済みとして読める
-do {
-    var legacy = GameState.initial()
-    // テンプレ位置 (0,5) と、テンプレに無い位置 (1,0) のレールを持つ状態を作り、paidRailPoints を落として保存する
-    _ = Engine.setRail(state: &legacy, cell: RailCell(point: GridPoint(x: 1, y: 0), direction: .east, kind: .straight))
-    legacy.fab.layout?.paidRailPoints = []
-    let encoder = JSONEncoder()
-    var jsonObject = try JSONSerialization.jsonObject(with: encoder.encode(legacy.fab.layout!)) as! [String: Any]
-    jsonObject.removeValue(forKey: "paidRailPoints")
-    let legacyData = try JSONSerialization.data(withJSONObject: jsonObject)
-    let decoded = try JSONDecoder().decode(FloorLayout.self, from: legacyData)
-    check(decoded.paidRailPoints.contains(GridPoint(x: 1, y: 0)), "P6: 旧セーブではテンプレ外のレールを購入済みとみなす")
-    check(!decoded.paidRailPoints.contains(GridPoint(x: 0, y: 5)), "P6: 旧セーブではテンプレ位置のレールを無償とみなす")
-} catch {
-    fail("P6: 旧セーブ形式のレール判定で例外 \(error)")
-}
-
-print("== P6先行分. WIP 上限の運転点と区画拡張 ==")
-// 区画を買うだけでは上限は上がらない（上限はレールセル数で決まる）
 var p6Wip = GameState.initial()
 p6Wip.cashYen = 100_000_000_000
+let p6CapacityBefore = p6Wip.fab.sim?.wipCap
 check(Engine.buyParcel(state: &p6Wip, coord: ParcelCoord(x: 2, y: 0)), "P6: 区画 (2,0) を購入できた")
-check(p6Wip.fab.sim?.wipCap == 53, "P6: 区画購入だけでは WIP 上限は 53 のまま（レールを足すまで上がらない）")
-// 拡張した区画にレールを足すと上限が伸びる
-var p6WipRails = 0
-for x in 16..<24 {
-    if Engine.setRail(state: &p6Wip, cell: RailCell(point: GridPoint(x: x, y: 0), direction: .east, kind: .straight)) {
-        p6WipRails += 1
-    }
-}
-check(p6WipRails == 8 && p6Wip.fab.sim?.wipCap == 61, "P6: レール 8 セル追加で WIP 上限が 61 に伸びる")
-// 合成レイアウトでの式の境界：下限 30・上限 200
-func p6Cap(railCount: Int) -> Int {
-    let layout = FloorLayout(
-        parcels: FloorLayout.initialParcels,
-        rails: (0..<railCount).map { RailCell(point: GridPoint(x: $0, y: 0), direction: .east, kind: .straight) },
-        stocker: Stocker(origin: GridPoint(x: 4, y: 6)),
-        entry: EntryPort(origin: GridPoint(x: 3, y: 7)),
-        shipping: ShippingPort(origin: GridPoint(x: 14, y: 6))
-    )
-    return SimCore.operatingWipCap(layout: layout)
-}
-check(p6Cap(railCount: 10) == 30, "P6: レール 10 セルでは下限 30")
-check(p6Cap(railCount: 40) == 45, "P6: レール 40 セルでは 45")
-check(p6Cap(railCount: 500) == 200, "P6: レール 500 セルでも上限 200 で頭打ち")
+check(p6Wip.fab.sim?.wipCap == p6CapacityBefore, "P6: 空地購入だけで運転点は変わらない")
 
 // MARK: - P7: β1 実機フィードバック対応（流れの可読性・配置スナップ）
 
@@ -1893,9 +1745,7 @@ check(p7Ranks[.deposition] == 1 && p7Ranks[.lithography] == 2 && p7Ranks[.etchin
       && p7Ranks[.implant] == 4 && p7Ranks[.inspection] == 5 && p7Ranks[.cmp] == 6 && p7Ranks[.packaging] == 7,
       "P7: 工程順ランクは 成膜1・露光2・エッチ3・注入4・検査5・CMP6・PKG7")
 
-// テンプレートの並び：一直線型は本線 y=6（東向き）の両岸に装置を並べ、全ポートが本線に接する。
-// 岸ごとにポートの x 順を工程順に寄せてあり（北岸 D1→L1→C1→Q1、南岸 P1→E1→I1）、
-// 成膜への帰還だけが東端から南端の戻りレーンを通る
+// リンク移行後も北側と南側の装置の並びを保つ。
 func p7Bank(_ tools: [ToolInstance]) -> [String] {
     tools.sorted { $0.origin.x < $1.origin.x }.map { $0.modelId }
 }
@@ -1922,23 +1772,9 @@ let p7ActualSpots = Dictionary(grouping: p7Placed, by: { $0.modelId })
 check(p7Placed.count == 11 && p7ActualSpots == p7ExpectedSpots,
       "P7: 全 11 台の配置が一直線テンプレートの固定位置と一致（\(p7ActualSpots.sorted { $0.key < $1.key }.map { "\($0.key): \($0.value.map { "(\($0.x),\($0.y)) r\($0.rotation)" }.sorted())" })）")
 
-// 投入口から最初の工程（成膜）まではごく短い（「入口のすぐ先が①」に見える配置）。
-// D1 は 2 台あるので近い方で見る（遠い方は一方向循環路の上流側にあり周回距離になる）
-let p7Graph = RailGraph(layout: p7Layout)
-let p7EntryPorts = p7Graph.portCells(footprint: p7Layout.entryCells())
-let p7D1Distances = p7Placed.filter { $0.modelId == "D1" }.compactMap { d1 -> Int? in
-    let d1Ports = p7Graph.portCells(footprint: p7Layout.cells(of: d1))
-    return p7Graph.shortestPath(from: p7EntryPorts, to: Set(d1Ports))?.count
-}
-check(p7D1Distances.count == 2 && (p7D1Distances.min() ?? 99) <= 3,
-      "P7: 投入口→成膜（近い方）は \(p7D1Distances.min() ?? -1) セルで届く")
-
-// レール本数と無償区分：一直線型は本線 16 ＋ 戻り 32 の 48 セルで、全て無償区分のまま。
-// paidRailPoints の旧セーブ互換は、照合先を旧リング位置（legacyTemplateRailPoints）に固定することで保つ
-check(p7Layout.rails.count == 48 && p7Layout.paidRailPoints.isEmpty,
-      "P7: テンプレートのレールは 48 セル（本線 16 ＋ 戻り 32）・全て無償区分のまま")
-check(LayoutTemplate.legacyTemplateRailPoints.count == 40,
-      "P7: 旧セーブ照合用のリング位置は 40 セルで固定されている")
+check(p7Placed.filter { $0.modelId == "D1" }.allSatisfy { d1 in
+    p7Layout.links.contains { $0.from == .entry && $0.to == .tool(d1.id) }
+}, "P7: 投入口から両成膜装置に直接搬入できる")
 
 // 配置スナップ：置ける場所はそのまま、重なる場所は近傍の空きへ、範囲内に空きが無ければ nil。
 // 重なる場所はテンプレートの D1 (1,4) が占有するセル：同じ desired (1,4) へ新規 D1 を直接置くと失敗し、近傍の (1,2) へ吸着する
@@ -2208,7 +2044,7 @@ check(Engine.buyAndPlace(state: &r2Bought, modelId: r2OtherModel.id, origin: r2B
 check(r2Bought.stats.noteTriggerMemo["fn.not_bottleneck.at"] != nil, "R2: 購入で noteTriggerMemo[fn.not_bottleneck.at] が記録される")
 check(r2Pending(r2Bought).contains("fn.not_bottleneck"), "R2: 律速以外の増設で fn.not_bottleneck が出る")
 
-// fn.unconnected：未接続は装置ごとのポート到達性で決まるので、レールに接しない位置へ装置を置いて作る。
+// fn.unconnected：未接続は装置ごとのポート到達性で決まるので、手置きで未接続の装置を置いて作る。
 // 購入可能なモデル（価格→id 昇順）× 原点（y→x）× 回転 0→90 を r2Initial のコピー上で試し、
 // buyAndPlace が成功し、かつその装置の unconnectedInput／unconnectedOutput が出る最初の組み合わせを使う。
 // 見つからなければ check は省き、その旨を出力する（テンプレートは左上 (0,0)〜(1,1) などレールから離れた空きを持つので、通常は見つかる）
@@ -2246,23 +2082,22 @@ if let spot = r2UnconnectedSpot {
     print("  未接続の配置: \(spot.modelId)  原点: (\(spot.origin.x),\(spot.origin.y)) 回転 \(spot.rotation)")
     var r2Unconnected = r2Initial
     check(Engine.buyAndPlace(state: &r2Unconnected, modelId: spot.modelId, origin: spot.origin, rotation: spot.rotation, now: t0),
-          "R2: レールに接しない位置へ \(spot.modelId) を buyAndPlace できる")
+          "R2: 手置きで未接続の \(spot.modelId) を buyAndPlace できる")
     check(r2Unconnected.fab.placed.last.map { r2HasUnconnected(r2Unconnected, toolId: $0.id) } == true,
           "R2: 配置した \(spot.modelId) について未接続（unconnectedInput／unconnectedOutput）が出る")
     check(r2Pending(r2Unconnected).contains("fn.unconnected"), "R2: 未接続の装置で fn.unconnected が出る")
 } else {
-    print("  未接続になる配置が見つからないため fn.unconnected の check は省く")
+    fail("R2: 未接続装置を配置できる空きがない")
 }
 
 var r2Break = r2Initial
-check(r2Break.fab.layout?.rails.contains { $0.point.y == 14 } == true, "R2: 前提としてテンプレートに y == 14 の戻りレーンがある")
-r2Break.fab.layout?.rails.removeAll { $0.point.y == 14 }
+r2Break.fab.layout?.links.removeAll { $0.to == .shipping }
 let r2LineBreak = Engine.layoutProblems(state: r2Break).first { problem in
     if case .lineBreak = problem { return true }
     return false
 }
-print("  戻りレーン除去後: \(r2LineBreak?.message ?? "-")")
-check(r2LineBreak != nil, "R2: 戻りレーン（y == 14）を除去すると lineBreak が発生する")
+print("  出荷リンク切断後: \(r2LineBreak?.message ?? "-")")
+check(r2LineBreak != nil, "R2: 出荷リンクを切ると lineBreak が発生する")
 check(r2Pending(r2Break).contains("fn.line_break"), "R2: lineBreak で fn.line_break が出る")
 check(r2LineBreak.flatMap { Engine.lineBreakAnchors(state: r2Break, problem: $0) } != nil,
       "R2: その lineBreak について lineBreakAnchors が nil でない")
@@ -2270,24 +2105,13 @@ check(r2LineBreak.flatMap { Engine.lineBreakAnchors(state: r2Break, problem: $0)
 // R2. railCongestion・railLoopCount・lotProgress
 print("== R2. railCongestion・railLoopCount・lotProgress ==")
 guard let r2Sim0 = r2Initial.fab.sim else { fail("R2: 初期状態に sim が無い") }
-guard let r2RailLot = r2Sim0.lots.first(where: { r2IsRailLot($0) && $0.path.count >= 5 })
-else { fail("R2: 初期状態にレール上のロット（経路 5 セル以上）が無い") }
-let r2QueueCells = Array(r2RailLot.path.prefix(5))
-check(Set(r2QueueCells).count == 5, "R2: 前提として経路の連続5セルが相異なる")
 var r2Queue = r2Initial
-r2Queue.fab.sim?.lots.removeAll { r2IsRailLot($0) }
-for cellIndex in 0..<5 {
-    var copy = r2RailLot
-    copy.id = UUID()
-    copy.location = .rail(cellIndex: cellIndex, progress: 0.999)
-    r2Queue.fab.sim?.lots.append(copy)
+r2Queue.fab.sim?.lots = Array(r2Sim0.lots.prefix(5))
+let r2QueueDest = r2Initial.fab.placed[0].id
+for i in 0..<5 {
+    r2Queue.fab.sim?.lots[i].location = .inTransit(remainingGameMin: 0, destinationToolId: r2QueueDest)
 }
-let r2Congestion = Engine.railCongestion(state: r2Queue)
-print("  滞留: \(r2QueueCells.map { "(\($0.x),\($0.y))=\(r2Congestion[$0] ?? 0)" }.joined(separator: " "))")
-check(r2QueueCells.allSatisfy { r2Congestion[$0] == 5 }, "R2: 連続5セルに停止ロットを置くと railCongestion が5セルとも 5")
-check(r2Pending(r2Queue).contains("fn.queue_seen"), "R2: 5セルの滞留で fn.queue_seen が出る")
-
-check(Engine.railLoopCount(state: r2Initial) == 1, "R2: 初期状態（蛇行テンプレート）の railLoopCount は 1")
+check(Engine.railCongestion(state: r2Queue)[r2Initial.fab.placed[0].origin] == 5 && r2Pending(r2Queue).contains("fn.queue_seen"), "R2: 到着待ち 5 ロットで行列の現場ノートが出る")
 
 guard let r2FirstLot = r2Sim0.lots.first else { fail("R2: 初期状態の sim にロットが無い") }
 guard let r2Progress = Engine.lotProgress(state: r2Initial, lotId: r2FirstLot.id) else { fail("R2: 初期状態の先頭ロットで lotProgress が nil") }
@@ -2343,7 +2167,7 @@ check(!r2Achieved("first_lot_complete", r2Lots0), "R2: first_lot_complete は co
 check(r2Achieved("first_lot_complete", r2FirstComplete), "R2: first_lot_complete は completedLots 1 で達成")
 check(r2Achieved("line_connected", r2Initial), "R2: line_connected は初期状態で達成")
 check(r2Achieved("return_lane", r2Initial), "R2: return_lane は初期状態で達成")
-check(!r2Achieved("second_loop", r2Initial), "R2: second_loop は初期状態で未達成")
+check(r2Achieved("second_loop", r2Initial), "R2: 初期リンク網は複数の独立した環を持つ")
 
 var r2Cycle = r2Initial
 r2Cycle.fab.sim?.cycleTimeEMA = 1_800
@@ -2354,24 +2178,11 @@ r2Cycle.fab.sim?.cycleTimeEMA = 0
 check(!r2Achieved("cycle_time_40", r2Cycle), "R2: cycle_time_40 はサイクルタイム未計測（0）で未達成")
 
 var r2NoStall = r2Initial
-if var sim = r2NoStall.fab.sim {
-    for index in sim.lots.indices {
-        if case .rail(let cellIndex, _) = sim.lots[index].location {
-            sim.lots[index].location = .rail(cellIndex: cellIndex, progress: 0.5)
-        }
-    }
-    if sim.stats.releasedLots == 0 {
-        sim.stats.releasedLots = 1
-    }
-    r2NoStall.fab.sim = sim
-}
+r2NoStall.fab.sim?.lots.removeAll()
+r2NoStall.fab.sim?.stats.releasedLots = 1
 r2NoStall.stats.noteTriggerMemo["ms.lastStallGameHours"] = r2NoStall.gameHoursElapsed - 25
-check(r2Achieved("no_stall_day", r2NoStall), "R2: no_stall_day は滞留なしで最後の滞留から 25 ゲーム時間なら達成")
-guard let r2StallIndex = r2NoStall.fab.sim?.lots.firstIndex(where: { r2IsRailLot($0) })
-else { fail("R2: レール上のロットが無い") }
-if case .rail(let cellIndex, _)? = r2NoStall.fab.sim?.lots[r2StallIndex].location {
-    r2NoStall.fab.sim?.lots[r2StallIndex].location = .rail(cellIndex: cellIndex, progress: 0.999)
-}
+check(r2Achieved("no_stall_day", r2NoStall), "R2: 滞留のない運転日は達成")
+r2NoStall.fab.sim = r2Queue.fab.sim
 Engine.evaluateMilestones(state: &r2NoStall)
 check(r2NoStall.stats.noteTriggerMemo["ms.lastStallGameHours"] == r2NoStall.gameHoursElapsed,
       "R2: 停止ロットがあると evaluateMilestones が最後の滞留時刻を現在時刻に更新する")
@@ -2402,7 +2213,7 @@ check(Engine.buyAndPlace(state: &r2TutOther, modelId: r2OtherModel.id, origin: r
       "R2: 基準記録後に律速以外の \(r2OtherModel.id) を buyAndPlace できる")
 check(!Engine.tutorialStepSatisfied(state: r2TutOther, step: 3), "R2: 段 3 は律速でない工程の購入（WPH が上がらない）では false")
 // K-3：旧期待値（初期状態で true）はレビュー指摘の不具合そのものだったため、偽に改める
-check(!Engine.tutorialStepSatisfied(state: r2Initial, step: 4), "R2: 段 4 は初期状態（新しいレールなし）で false")
+check(!Engine.tutorialStepSatisfied(state: r2Initial, step: 4), "R2: 段 4 は初期状態（手動リンクなし）で false")
 
 // R2. 図鑑の新解放条件
 print("== R2. 図鑑の解放（現場ノート既読） ==")
@@ -2501,80 +2312,38 @@ for model in Catalog.equipment {
           "R3: \(model.id): Assets.xcassets の \(imageName).imageset/\(imageName).png が generated の PNG とバイト一致")
 }
 
-// R3. 性能計測：3×3 区画にレーン6本の蛇行レール（48 列まで）・装置60台を置き、tick ＋ derived の 1 tick 平均を計る
+// R3. 48×48セルの床に60台と300本以上のリンクを配置して測定する。
 print("== R3. 性能計測（48×48・装置60台） ==")
 var r3Perf = GameState.initial()
 guard var r3Layout = r3Perf.fab.layout else { fail("R3: 新規ゲームに layout が無い") }
 var r3Parcels = Set<ParcelCoord>()
-for y in 0...2 {
-    for x in 0...2 {
+for y in 0..<6 {
+    for x in 0..<6 {
         r3Parcels.insert(ParcelCoord(x: x, y: y))
     }
 }
 r3Layout.parcels = r3Parcels
 
-// レール：同じ位置のセルは先に置いたものを残す（レーン間の折れ角はレーン本体より先に置かれる）
-var r3Rails: [RailCell] = []
-var r3RailSeen = Set<GridPoint>()
-func r3Rail(_ x: Int, _ y: Int, _ direction: RailDirection, _ kind: RailCellKind) {
-    let point = GridPoint(x: x, y: y)
-    guard r3RailSeen.insert(point).inserted else { return }
-    r3Rails.append(RailCell(point: point, direction: direction, kind: kind))
-}
-let r3LaneYs = [5, 11, 19, 27, 35, 43]
-for (index, y) in r3LaneYs.enumerated() {
-    let eastbound = index % 2 == 0
-    for x in 0...46 {
-        if eastbound {
-            if x == 46 { r3Rail(x, y, .south, .corner) } else { r3Rail(x, y, .east, .straight) }
-        } else {
-            if x == 0 { r3Rail(x, y, .south, .corner) } else { r3Rail(x, y, .west, .straight) }
-        }
-    }
-    if index + 1 < r3LaneYs.count {
-        let nextY = r3LaneYs[index + 1]
-        let turnX = eastbound ? 46 : 0
-        for turnY in (y + 1)..<nextY {
-            r3Rail(turnX, turnY, .south, .straight)
-        }
-        r3Rail(turnX, nextY, eastbound ? .west : .east, .corner)
-    }
-}
-// 戻りレーン：最終レーン西端から南下し、y=45 を東へ、x=47 を北上して第1レーン東端へ
-r3Rail(0, 44, .south, .straight)
-r3Rail(0, 45, .east, .corner)
-for x in 1...46 { r3Rail(x, 45, .east, .straight) }
-r3Rail(47, 45, .north, .corner)
-for y in stride(from: 44, through: 6, by: -1) { r3Rail(47, y, .north, .straight) }
-r3Rail(47, 5, .west, .corner)
-r3Layout.rails = r3Rails
-r3Layout.stocker = Stocker(origin: GridPoint(x: 3, y: 6))
-r3Layout.entry = EntryPort(origin: GridPoint(x: 1, y: 6))
-r3Layout.shipping = ShippingPort(origin: GridPoint(x: 9, y: 9))
 
-// 装置：パス1はレールに4近傍で接する原点だけ、パス2は通常の first-fit（いずれも y → x・回転 0）
+// 初期装置を残し、空きセルへ y → x・回転0の順に残りの装置を置く。
 let r3FillerIds = ["L4", "L3", "L2", "D2", "E3", "I2", "C2", "Q3", "P3", "D3", "E2", "Q2", "P2",
                    "L1", "D1", "E1", "I1", "C1", "Q1", "P1",
                    "L1", "D1", "E1", "I1", "C1", "Q1", "P1",
                    "L1", "D1", "E1", "I1", "C1", "Q1", "P1",
                    "L1", "D1", "E1", "I1", "C1", "Q1", "P1", "D1",
                    "L1", "D1", "E1", "I1", "C1", "Q1", "P1"]
-let r3RailPoints = Set(r3Layout.rails.map { $0.point })
+
 let r3Width = ((r3Layout.parcels.map { $0.x }.max() ?? 0) + 1) * FloorLayout.parcelSize
 let r3Height = ((r3Layout.parcels.map { $0.y }.max() ?? 0) + 1) * FloorLayout.parcelSize
-func r3TouchesRail(_ tool: ToolInstance, origin: GridPoint) -> Bool {
-    let footprint = FloorLayout.cells(origin: origin, size: FloorLayout.footprintSize(modelId: tool.modelId, rotation: 0))
-    return footprint.contains { cell in RailDirection.ordered.contains { r3RailPoints.contains(cell.moved($0)) } }
-}
+
 var r3Placed = r3Perf.fab.placed
 var r3NewTools: [ToolInstance] = []
-var r3Leftovers: [ToolInstance] = []
 for tool in r3FillerIds.map({ ToolInstance(instance: EquipmentInstance(modelId: $0)) }) {
     var result: ToolInstance? = nil
     r3Pass1: for y in 0..<r3Height {
         for x in 0..<r3Width {
             let origin = GridPoint(x: x, y: y)
-            guard r3TouchesRail(tool, origin: origin) else { continue }
+
             if let candidate = r3Layout.placed(tool, origin: origin, rotation: 0, among: r3Placed) {
                 result = candidate
                 break r3Pass1
@@ -2585,29 +2354,27 @@ for tool in r3FillerIds.map({ ToolInstance(instance: EquipmentInstance(modelId: 
         r3Placed.append(placedTool)
         r3NewTools.append(placedTool)
     } else {
-        r3Leftovers.append(tool)
-    }
-}
-for tool in r3Leftovers {
-    r3Pass2: for y in 0..<r3Height {
-        for x in 0..<r3Width {
-            if let candidate = r3Layout.placed(tool, origin: GridPoint(x: x, y: y), rotation: 0, among: r3Placed) {
-                r3Placed.append(candidate)
-                r3NewTools.append(candidate)
-                break r3Pass2
-            }
-        }
+        fail("R3: \(tool.modelId) を配置できない")
     }
 }
 for tool in r3NewTools {
     r3Perf.fab.equipment.append(EquipmentInstance(id: tool.id, modelId: tool.modelId))
 }
+// 各装置から次の5台へ向かう300本の有向リンクを加える。
+for (i, tool) in r3Placed.enumerated() {
+    for offset in 1...5 {
+        let next = r3Placed[(i + offset) % r3Placed.count]
+        if !r3Layout.links.contains(where: { $0.from == .tool(tool.id) && $0.to == .tool(next.id) }) {
+            r3Layout.links.append(TransportLink(from: .tool(tool.id), to: .tool(next.id), mode: .oht))
+        }
+    }
+}
 r3Perf.fab.placed = r3Placed
 r3Perf.fab.layout = r3Layout
 r3Perf.fab.sim = nil
-print("  区画: \(r3Layout.parcels.count)  レール: \(r3Layout.rails.count)セル  配置: \(r3Perf.fab.placed.count)台（追加 \(r3NewTools.count)／\(r3FillerIds.count)台）")
-check(r3Layout.parcels.count == 9, "R3: 区画は 3×3 = 9")
-check(r3Layout.rails.count >= 300, "R3: レールは 300 セル以上（実数 \(r3Layout.rails.count)）")
+
+check(r3Layout.parcels.count == 36, "R3: 48×48 セルに 6×6 区画")
+check(r3Layout.links.count >= 300, "R3: 300 本以上の有向リンク")
 check(r3Perf.fab.placed.count == 60, "R3: 配置台数は 60（実数 \(r3Perf.fab.placed.count)）")
 
 // ウォームアップ 400 tick（実100秒）
@@ -2615,6 +2382,7 @@ for _ in 0..<400 {
     Engine.tick(state: &r3Perf, dtRealSeconds: 0.25)
 }
 let r3WarmLots = r3Perf.fab.sim?.lots.count ?? 0
+check(SimCore.operatingWipCap(layout: r3Layout) == 200, "P6: 接続装置60台でもWIP上限は200")
 check(r3WarmLots >= 80, "R3: ウォームアップ後のロット数が 80 以上（実数 \(r3WarmLots)）")
 
 // 計測 200 tick：tick ＋ derived の合計時間
@@ -3014,7 +2782,7 @@ let s2TutMemo = s2Tut.stats.noteTriggerMemo
 check(s2TutMemo[Engine.tutorialBaseWPHMemoKey] == Engine.derived(state: s2Tut).lineWPH
         && s2TutMemo[Engine.tutorialBaseInvestMemoKey] == s2Tut.subsidy.totalInvestedYen
         && s2TutMemo[Engine.tutorialBaseRailMemoKey] == Double(s2Tut.stats.railCellsBuilt),
-      "S2: 基準値 tut.base.wph／invest／rail に現在のライン WPH・設備投資額・敷設セル数が入る")
+      "S2: 基準値 tut.base.wph／invest／rail に現在のライン WPH・設備投資額・手動リンクの累計が入る")
 check(Engine.tutorialBaseWPHMemoKey == "tut.base.wph" && Engine.tutorialBaseInvestMemoKey == "tut.base.invest"
         && Engine.tutorialBaseRailMemoKey == "tut.base.rail",
       "S2: 基準値のキーは設計どおり tut.base.wph・tut.base.invest・tut.base.rail")
@@ -3028,54 +2796,56 @@ var s2WphOnly = s2Tut
 s2WphOnly.stats.noteTriggerMemo[Engine.tutorialBaseWPHMemoKey] = Engine.derived(state: s2Tut).lineWPH - 1
 check(!Engine.tutorialStepSatisfied(state: s2WphOnly, step: 3), "S2: 段 3 は WPH が基準より高くても設備投資額が増えていなければ false")
 
-// 段 3：律速の購入で真（既存レールに接する自動配置なのでレールは増えず、段 4 は残る）
+// 段 3：律速の購入で真（自動接続は手動リンクの累計に入らず、段4は残る）
 var s2TutBought = s2Tut
 check(Engine.buy(state: &s2TutBought, modelId: r2BottleneckModel.id, now: t0), "S2: 基準記録後に律速工程の \(r2BottleneckModel.id) を購入できる")
 check(Engine.tutorialStepSatisfied(state: s2TutBought, step: 3), "S2: 段 3 は律速の購入で WPH が 0.05 以上上がると true")
 check(s2TutBought.stats.railCellsBuilt == s2Tut.stats.railCellsBuilt && !Engine.tutorialStepSatisfied(state: s2TutBought, step: 4),
-      "S2: レールが増えない置き方では段 4 は false のまま")
+      "S2: 自動購入では段 4 は false のまま")
 
-// 段 4：Engine.setRail で 1 セル敷き、問題が出なければ true
-guard let s2Layout = s2Tut.fab.layout else { fail("S2: 初期状態にレイアウトが無い") }
-let s2Width = ((s2Layout.parcels.map { $0.x }.max() ?? 0) + 1) * FloorLayout.parcelSize
-let s2Height = ((s2Layout.parcels.map { $0.y }.max() ?? 0) + 1) * FloorLayout.parcelSize
-/// base の上で、空きセルに 1 セル敷けて accept を満たす最初の状態（y → x、向き east → south）
-func s2FirstRail(on base: GameState, accept: (GameState) -> Bool) -> GameState? {
-    for y in 0..<s2Height {
-        for x in 0..<s2Width {
-            let point = GridPoint(x: x, y: y)
-            guard base.fab.layout?.railIndex[point] == nil else { continue }
-            for direction in [RailDirection.east, .south] {
-                var trial = base
-                guard Engine.setRail(state: &trial, cell: RailCell(point: point, direction: direction, kind: .straight)),
-                      trial.stats.railCellsBuilt == base.stats.railCellsBuilt + 1 else { continue }
-                if accept(trial) { return trial }
-            }
+func s2FirstLink(on base: GameState, accept: (GameState) -> Bool) -> GameState? {
+    for source in base.fab.placed {
+        for target in base.fab.placed where source.id != target.id {
+            let link = TransportLink(from: .tool(source.id), to: .tool(target.id), mode: .manual)
+            guard base.fab.layout?.links.contains(where: { $0.from == link.from && $0.to == link.to }) == false else { continue }
+            var trial = base
+            if Engine.setLink(state: &trial, link: link), accept(trial) { return trial }
         }
     }
     return nil
 }
-guard let s2Railed = s2FirstRail(on: s2Tut, accept: { Engine.layoutProblems(state: $0).isEmpty }) else {
-    fail("S2: 問題を出さずに 1 セル敷ける空きセルが無い")
-}
-check(Engine.tutorialStepSatisfied(state: s2Railed, step: 4), "S2: 段 4 は基準記録後に 1 セル敷き、寸断・未接続が無ければ true")
-
+guard let s2Linked = s2FirstLink(on: s2Tut, accept: { Engine.layoutProblems(state: $0).isEmpty })
+else { fail("S2: ラインに追加できるリンクが無い") }
+check(Engine.tutorialStepSatisfied(state: s2Linked, step: 4), "S2: 明示的なリンク確定で段4を達成")
 // 段 4：未接続の装置が残っていれば false（R2 の未接続の配置を使う）
 if let spot = r2UnconnectedSpot {
     var s2Unconnected = s2Tut
     check(Engine.buyAndPlace(state: &s2Unconnected, modelId: spot.modelId, origin: spot.origin, rotation: spot.rotation, now: t0),
-          "S2: 基準記録後にレールに接しない位置へ \(spot.modelId) を置ける")
+          "S2: 基準記録後に手置きで未接続の \(spot.modelId) を置ける")
     let s2UnconnectedTool = s2Unconnected.fab.placed.last?.id
     let s2StillUnconnected: (GameState) -> Bool = { s in
         s2UnconnectedTool.map { r2HasUnconnected(s, toolId: $0) } ?? false
     }
-    guard let s2UnconnectedRailed = s2FirstRail(on: s2Unconnected, accept: s2StillUnconnected) else {
-        fail("S2: 未接続を残したまま 1 セル敷ける空きセルが無い")
+    guard let s2UnconnectedLinked = s2FirstLink(on: s2Unconnected, accept: s2StillUnconnected) else {
+        fail("S2: 未接続を残したまま接続できる端点対がない")
     }
-    check(!Engine.tutorialStepSatisfied(state: s2UnconnectedRailed, step: 4), "S2: 段 4 は 1 セル敷いても未接続の装置が残っていれば false")
+    check(!Engine.tutorialStepSatisfied(state: s2UnconnectedLinked, step: 4), "S2: 段 4 は手動リンクを追加しても未接続の装置が残っていれば false")
 } else {
-    print("  未接続になる配置が見つからないため、段 4 の未接続の check は省く")
+    fail("S2: 未接続装置を配置できる空きがない")
 }
+
+// 新しい成膜装置を実際に手置きし、入出力をプレイヤー操作で結ぶ。
+var s2Manual = s2Tut
+check(Engine.buyAndPlace(state: &s2Manual, modelId: "D1", origin: r1Origin, rotation: r1Rotation, now: t0),
+      "S2: 初期床に律速の成膜装置を手置きできる")
+let s2AddedNode = LinkNode.tool(s2Manual.fab.placed.last!.id)
+guard let s2Litho = s2Manual.fab.placed.first(where: { $0.modelId == "L1" }) else { fail("S2: 露光装置がない") }
+check(Engine.setLink(state: &s2Manual, link: TransportLink(from: .entry, to: s2AddedNode, mode: .manual))
+      && Engine.setLink(state: &s2Manual, link: TransportLink(from: s2AddedNode, to: .tool(s2Litho.id), mode: .manual)),
+      "S2: 投入口→増設D1→露光を確定できる")
+check(Engine.tutorialStepSatisfied(state: s2Manual, step: 3) && Engine.tutorialStepSatisfied(state: s2Manual, step: 4),
+      "S2: 同じ手置きと接続操作で段3と段4の条件を満たす")
+check(SimCore.operatingWipCap(layout: s2Manual.fab.layout) == 57, "P6: 12台の接続装置でWIP上限は57")
 
 print("== S2. 既存セーブ（段 3・4 の途中）の基準取り直し ==")
 for s2Step in [3, 4] {
@@ -3108,53 +2878,6 @@ var s2FixtureBaseline = r1FixtureState
 check(!Engine.ensureTutorialBaselineForLoadedSave(state: &s2FixtureBaseline) && s2FixtureBaseline.stats.noteTriggerMemo.isEmpty,
       "S2: fixture-v4（番兵の段 5）には基準取り直しで触らない")
 
-// LinePlanner を呼ぶので、コンパイル対象に FabTycoon/ViewModels/LinePlanner.swift が要る（Foundation だけで書かれている）。
-// 見つからない時に fail で止まっても他の S2 チェックを隠さないよう、S2 の最後に置く
-print("== S2. 律速を空き地に置いて自動レールを引く（LinePlanner、§2.2.5） ==")
-// 建設ドロワーで律速機種を空き地に置いたときの GameStore.buildAndConnect と同じ手順：LinePlanner.plan の計画レールを
-// Engine.setRail で敷き（既存セルは向き・種類だけ描き替え）、装置を Engine.buyAndPlace で置く
-let s2Installed = Engine.installedTools(state: s2Tut)
-let s2Litho = Engine.topLithoClass(state: s2Tut) ?? .duvDry
-var s2PlanSpot: (origin: GridPoint, rotation: Int, rails: [RailCell])? = nil
-s2PlanScan: for y in 0..<s2Height {
-    for x in 0..<s2Width {
-        for rotation in [0, 90] {
-            let origin = GridPoint(x: x, y: y)
-            guard Engine.buyBlockReason(state: s2Tut, modelId: r2BottleneckModel.id, origin: origin, rotation: rotation) == nil,
-                  let ghost = s2Layout.placed(ToolInstance(instance: EquipmentInstance(modelId: r2BottleneckModel.id)),
-                                              origin: origin, rotation: rotation, among: s2Installed)
-            else { continue }
-            let plan = LinePlanner.plan(tool: ghost, layout: s2Layout, others: s2Installed,
-                                        nodeId: s2Tut.fab.currentNodeId, lithoClass: s2Litho)
-            if case .planned(let cells) = plan, cells.contains(where: { s2Layout.railIndex[$0.point] == nil }) {
-                s2PlanSpot = (origin: origin, rotation: rotation, rails: cells)
-                break s2PlanScan
-            }
-        }
-    }
-}
-guard let s2Plan = s2PlanSpot else { fail("S2: 初期床に、律速の \(r2BottleneckModel.id) を空き地に置いて自動レールが引ける場所が無い") }
-let s2PlanNewCells = s2Plan.rails.filter { s2Layout.railIndex[$0.point] == nil }.count
-print("  律速 \(r2BottleneckModel.id) の空き地: 原点 (\(s2Plan.origin.x),\(s2Plan.origin.y)) 回転 \(s2Plan.rotation)  計画 \(s2Plan.rails.count) セル（新設 \(s2PlanNewCells)）")
-check(true, "S2: 初期床に、律速の \(r2BottleneckModel.id) を空き地に置いて自動レールが引ける場所が 1 か所以上ある")
-var s2Built = s2Tut
-var s2RailFailures = 0
-for planned in s2Plan.rails {
-    var cell = planned
-    if let old = s2Built.fab.layout?.railIndex[planned.point] {
-        // 既存セルは向き・種類だけを描き替える（buildAndConnect と同じ）
-        cell = old
-        cell.direction = planned.direction
-        cell.kind = planned.kind
-    }
-    if !Engine.setRail(state: &s2Built, cell: cell) { s2RailFailures += 1 }
-}
-check(s2RailFailures == 0, "S2: 計画レールを全セル敷ける（失敗 \(s2RailFailures) セル）")
-check(Engine.buyAndPlace(state: &s2Built, modelId: r2BottleneckModel.id, origin: s2Plan.origin, rotation: s2Plan.rotation, now: t0),
-      "S2: 計画レールを敷いた後に律速の \(r2BottleneckModel.id) を置ける")
-print("  ライン WPH \(num(Engine.derived(state: s2Tut).lineWPH)) → \(num(Engine.derived(state: s2Built).lineWPH))  敷設セル \(s2Tut.stats.railCellsBuilt) → \(s2Built.stats.railCellsBuilt)")
-check(Engine.tutorialStepSatisfied(state: s2Built, step: 3) && Engine.tutorialStepSatisfied(state: s2Built, step: 4),
-      "S2: 律速を空き地に置く 1 回の建設で段 3・段 4 が両方 true になる")
 
 // MARK: - S3: リテンション最低限（design/improvement-plan-2026-12-06.md §2.3.9）
 
@@ -3626,10 +3349,11 @@ for origin in [GridPoint(x: 1, y: 12), GridPoint(x: 5, y: 13), GridPoint(x: 13, 
     var initial = GameState.initial()
     let extraD1 = EquipmentInstance(modelId: "D1", level: 1, purchasedAt: t0)
     initial.fab.equipment.append(extraD1)
-    let template = LayoutTemplate.starter16(equipment: GameState.initial().fab.equipment)
+    var template = LayoutTemplate.starter16(equipment: GameState.initial().fab.equipment)
     guard let placedD1 = template.layout.placed(ToolInstance(instance: extraD1), origin: origin, rotation: 0,
                                                 among: template.placed)
     else { fail("DL-1(c): 追加 D1 を \(label) に配置できない") }
+    template.layout.connectProduction(tools: template.placed + [placedD1], newTool: placedD1.id)
     var sim = SimCore(state: initial, tools: template.placed + [placedD1], layout: template.layout)
     sim.wipCap = SimCore.operatingWipCap(layout: template.layout)
     var windowDeltas: [Int] = []
@@ -3657,14 +3381,10 @@ func dlInvariantViolation(_ sim: SimCore) -> String? {
     for id in sim.lotReleaseOrder {
         guard let lot = sim.lots[id] else { continue }
         switch lot.location {
-        case .rail(let cellIndex, let progress):
-            let lastIndex = lot.path.count - 1
-            if cellIndex < lastIndex && progress >= 0.999 {
-                return "I-1: 途中のセルで止まっているロット \(lot.id)（cellIndex \(cellIndex)／最終 \(lastIndex)、progress \(progress)）"
-            }
-            if progress >= 0.999 && cellIndex != lastIndex {
-                return "I-2: progress \(progress) のロット \(lot.id) が最終セルにいない（cellIndex \(cellIndex)／最終 \(lastIndex)）"
-            }
+        case .rail:
+            return "旧レール位置にロットが残っている"
+        case .inTransit(let remaining, _):
+            if !remaining.isFinite || remaining < 0 { return "搬送時間が不正" }
         case .port(let toolId, let portIndex):
             guard let tool = sim.tools.first(where: { $0.id == toolId }) else {
                 return "I-4: ロット \(lot.id) のポートの装置 \(toolId) が無い"
@@ -3712,69 +3432,131 @@ for step in 1...20_000 {
 }
 print("  20,000 step: 完了 \(dl2Sim.stats.completedLots) ロット / 最大 WIP \(dl2MaxLots)（上限 \(dl2Sim.wipCap)）")
 check(dl2Sim.stats.completedLots > 0, "DL-2: テンプレートの 20,000 step でロットが完了している（\(dl2Sim.stats.completedLots) ロット）")
-check(true, "DL-2: 20,000 step の毎 step で I-1（途中のセルの progress < 0.999）・I-2（progress ≥ 0.999 は最終セル）・I-4（ポートとロットの 1 対 1）・I-6（ロット数 ≤ WIP 上限）が成り立つ")
+check(true, "DL-2: 20,000 step の毎 step で 旧レール上のロットなし・リンク残り時間は有限かつ非負・I-4（ポートとロットの 1 対 1）・I-6（ロット数 ≤ WIP 上限）が成り立つ")
 check(true, "DL-2: 20,000 step を通して isDeadlocked が偽")
 
-print("== DL-3. 旧セーブ（fixture-v4）の回復 ==")
-// R1 節でデコードした fixture-v4.json（旧方式で保存した凍結中のセーブ）を、そのまま Engine.tick で進める
-var dl3State = r1FixtureState
-guard let dl3Snapshot = dl3State.fab.sim else { fail("DL-3: fixture-v4 に sim が無い") }
-let dl3CompletedBefore = dl3Snapshot.stats.completedLots
-// 途中のセルに progress 1 でいたロット（旧方式の停止状態）
-var dl3Stuck: [UUID: LotLocation] = [:]
-for lot in dl3Snapshot.lots {
-    if case .rail(let cellIndex, let progress) = lot.location, progress >= 0.999, cellIndex < lot.path.count - 1 {
-        dl3Stuck[lot.id] = lot.location
+for name in ["fixture-v4", "fixture-v4-starter"] {
+    let url = r1FixtureURL.deletingLastPathComponent().appendingPathComponent(name + ".json")
+    let dir = makeDirectory(name)
+    do { try FileManager.default.copyItem(at: url, to: dir.appendingPathComponent(SaveManager.fileName)) }
+    catch { fail("DL-3: fixture copy failed \(error)") }
+    var manager = SaveManager(directory: dir)
+    guard var migrated = manager.load(), let layout = migrated.fab.layout else { fail("DL-3: migration failed") }
+    check(manager.lastLoadedOriginalVersion == 4 && migrated.schemaVersion == 5 && !layout.links.isEmpty,
+          "DL-3: \(name) を SaveManager で v4 → v5 に移行")
+    for window in 1...3 {
+        let before = migrated.stats.completedLots
+        for _ in 0..<100 { Engine.tick(state: &migrated, dtRealSeconds: 30) }
+        check(migrated.stats.completedLots > before && !Engine.isSimDeadlocked(state: migrated),
+              "DL-3: \(name) の第\(window)窓で完了ロットが増え続ける")
     }
+    do { try manager.save(migrated) } catch { fail("DL-3: migrated save failed") }
+    let reloaded = manager.load()
+    check(reloaded?.fab.layout?.links == migrated.fab.layout?.links && manager.lastLoadedOriginalVersion == 5,
+          "DL-3: v5 再読込でリンクが増減しない")
 }
-print("  読み込み直後: ロット \(dl3Snapshot.lots.count) / 完了 \(dl3CompletedBefore) / 途中のセルに progress 1 でいるロット \(dl3Stuck.count) 件")
-check(!dl3Stuck.isEmpty, "DL-3: fixture-v4 に途中のセルで progress 1 のロットがある（\(dl3Stuck.count) 件）")
-for _ in 0..<400 { Engine.tick(state: &dl3State, dtRealSeconds: 30) }
-guard let dl3After = dl3State.fab.sim else { fail("DL-3: tick 後に sim が無い") }
-let dl3AfterLots = Dictionary(uniqueKeysWithValues: dl3After.lots.map { ($0.id, $0) })
-let dl3StillStuck = dl3Stuck.filter { id, location in dl3AfterLots[id]?.location == location }
-let dl3Gone = dl3Stuck.keys.filter { dl3AfterLots[$0] == nil }.count
-print("  tick 400 回（dt 30）後: 完了 \(dl3After.stats.completedLots) / 対象ロットのうち sim から消えた（出荷済み） \(dl3Gone) 件・位置が変わった \(dl3Stuck.count - dl3Gone - dl3StillStuck.count) 件・動いていない \(dl3StillStuck.count) 件")
-check(dl3After.stats.completedLots > dl3CompletedBefore,
-      "DL-3: fixture-v4 を読み込んで tick を回すと sim の完了ロット数が増える（\(dl3CompletedBefore) → \(dl3After.stats.completedLots)）")
-check(dl3StillStuck.isEmpty,
-      "DL-3: 途中のセルに progress 1 でいたロット \(dl3Stuck.count) 件がすべて動いた（位置が変わった、または完了した。動いていない \(dl3StillStuck.count) 件）")
 
 print("  DL 節の所要時間: \(num(Date().timeIntervalSince(dlStart), 1)) 秒")
 Engine.excursionRandomUnit = dlSavedExcursionRandom
 Engine.eventRandomUnit = dlSavedEventRandom
 
-// MARK: - DR-S0: 戻すの会計と取消（trackDRAG S0、design/connect-drag-plan-2026-12-07.md §4.2）
+// Direct drag, commit, change mode, remove and unwind the three independent edits.
+let drBase = GameState.initial()
+let drLayout = drBase.fab.layout!
+let drTools = drBase.fab.placed
+let drD = drTools.first { $0.modelId == "D1" }!
+let drOtherD = drTools.first { $0.modelId == "D1" && $0.id != drD.id }!
+let drL = drTools.first { $0.modelId == "L1" }!
+let drFrom = LinkNode.tool(drD.id)
+let drTo = LinkNode.tool(drOtherD.id)
+func drPreview(_ from: LinkNode, _ to: LinkNode, _ mode: TransportMode) -> LinePlanner.ConnectPlan {
+    LinePlanner.planConnection(from: from, to: to, mode: mode, state: drBase)
+}
+let drGreen = drPreview(drFrom, .tool(drL.id), .oht)
+let drYellow = drPreview(drFrom, drTo, .oht)
+check(drGreen.verdict == .flows && drGreen.canCommit, "DR: 連続工程の接続は緑・確定可")
+if case .outOfOrder = drYellow.verdict {
+    check(drYellow.canCommit, "DR: 同工程の接続は黄・確定可")
+} else { fail("DR: 工程順の注意がない") }
+check(drPreview(drFrom, drFrom, .manual).verdict == .blocked
+      && drPreview(.shipping, drFrom, .manual).verdict == .blocked
+      && drPreview(.entry, drFrom, .efem).verdict == .blocked, "DR: 自己接続・逆向き固定設備・装置以外のEFEMは赤")
+for tool in drTools {
+    for cell in drLayout.cells(of: tool) {
+        check(LinePlanner.resolveConnectEnd(at: cell, layout: drLayout, tools: drTools) == .tool(tool.id),
+              "DR: 装置フットプリントからドラッグ端点を解決")
+    }
+}
+let drNodes: [LinkNode] = [.entry, .shipping, .stocker] + drTools.map { .tool($0.id) }
+var drMaxMs = 0.0
+for source in drNodes {
+    for target in drNodes {
+        for mode in TransportMode.allCases {
+            let then = Date()
+            let plan = drPreview(source, target, mode)
+            drMaxMs = max(drMaxMs, Date().timeIntervalSince(then) * 1000)
+            if plan != drPreview(source, target, mode) { fail("DR: プレビュー判定が再現しない") }
+        }
+    }
+}
+check(drMaxMs <= 250, "DR: 全端点組合せ×3方式のプレビューは決定的・最大250 ms以内")
+var drState = drBase
+// Start with an absent endpoint pair even when the template changes.
+_ = Engine.removeLink(state: &drState, from: drFrom, to: drTo)
+let drBefore = drState
+let drLink = drYellow.link
+var drPoor = drBefore
+drPoor.cashYen = drYellow.cost - 1
+let drPoorBefore = drPoor
+check(!Engine.setLink(state: &drPoor, link: drLink) && drPoor == drPoorBefore, "DR: 見積額−1円の接続は無課金・状態不変")
+check(Engine.setLink(state: &drState, link: drLink) && drBefore.cashYen - drState.cashYen == drYellow.cost,
+      "DR: 確定時だけ見積額を支払う")
+let drCreated = drState
+let drCreate = Engine.makeBuildRecord(before: drBefore, after: drCreated, toolId: nil, kind: .connect)
+check(!Engine.setLink(state: &drState, link: drLink) && drState == drCreated, "DR: 同じ接続の再確定は無課金")
+let drRevised = TransportLink(from: drFrom, to: drTo, mode: .efem)
+check(Engine.setLink(state: &drState, link: drRevised) && drCreated.cashYen - drState.cashYen == drLayout.installCost(for: drRevised, tools: drTools), "DR: EFEMに方式変更・切替額を精算")
+let drChanged = drState
+let drChange = Engine.makeBuildRecord(before: drCreated, after: drChanged, toolId: nil, kind: .connect)
+let drOldUndo = Engine.undoBuild(state: &drState, record: drCreate)
+check(drOldUndo != nil && drState == drChanged, "DR: 変更済みリンクの古い取消は状態を変更しない")
+check(Engine.removeLink(state: &drState, from: drFrom, to: drTo) && drState.cashYen == drChanged.cashYen, "DR: 撤去は無償")
+let drRemoved = Engine.makeBuildRecord(before: drChanged, after: drState, toolId: nil, kind: .connect)
+let drStack = [drCreate, drChange, drRemoved]
+check(Engine.prunedBuildStack(state: drState, stack: drStack) == drStack, "DR: 末尾から照合すると3段とも有効")
+for (record, expected) in [(drRemoved, drChanged), (drChange, drCreated), (drCreate, drBefore)] {
+    check(Engine.undoBuild(state: &drState, record: record) == nil
+          && Set(drState.fab.layout!.links) == Set(expected.fab.layout!.links) && drState.cashYen == expected.cashYen,
+          "DR: 取消で接続・方式・資金が各確定の直前に戻る")
+}
+var drBought = drBase
+check(Engine.buyAndPlace(state: &drBought, modelId: "D1", origin: r1Origin, rotation: r1Rotation, now: t0), "DR: 装置を指定位置に購入")
+let drBoughtID = drBought.fab.placed.last!.id
+let drBuy = Engine.makeBuildRecord(before: drBase, after: drBought, toolId: drBoughtID, kind: .placement)
+for condition in ["12h", "expired", "upgraded", "grant"] {
+    var candidate = drBought
+    candidate.gameHoursElapsed += condition == "expired" ? 12.01 : 12
+    if condition == "upgraded" { candidate.fab.placed[candidate.fab.placed.count - 1].level += 1 }
+    if condition == "grant" { candidate.subsidy.pendingGrantYen += 1_000_000 }
+    check(Engine.undoBuild(state: &candidate, record: drBuy) == nil, "DR: 装置取消 " + condition)
+    let full = condition == "12h"
+    check(candidate.cashYen == (full ? drBase.cashYen : drBought.cashYen)
+          && candidate.subsidy.totalInvestedYen == (full ? drBase.subsidy.totalInvestedYen : drBought.subsidy.totalInvestedYen)
+          && candidate.fab.storedEquipment.contains { $0.id == drBoughtID } == !full,
+          "DR: 12時間境界・期限超過・改造・交付後の返金と倉庫 " + condition)
+}
 
-print("== DR-S0. 戻すの会計と取消（Engine.applyRailPlan／makeBuildRecord／buildUndoCheck／undoBuild／prunedBuildStack） ==")
-// 異常の通常抽選と市場イベントは当たらない値に固定する（DL 節と同じ。最後に戻す）
-let drSavedEventRandom = Engine.eventRandomUnit
-let drSavedExcursionRandom = Engine.excursionRandomUnit
-Engine.excursionRandomUnit = { 0.999_999 }
-Engine.eventRandomUnit = { 0.999_999 }
 
-// 土台は S2 節の「律速を空き地に置いて自動レールを引く」状態と計画（s2Tut・s2Plan）
-let drBase = s2Tut
-let drModel = r2BottleneckModel
-let drYenTolerance = 0.01
-
-/// GameStore.commit と同じ手順の確定：applyRailPlan → buyAndPlace → makeBuildRecord（作業用のコピー上）
-func drBuild(_ base: GameState, modelId: String, origin: GridPoint, rotation: Int, rails: [RailCell])
+/// GameStore.commit と同じ手順の確定：buyAndPlace → makeBuildRecord（作業用のコピー上）
+func drBuild(_ base: GameState, modelId: String, origin: GridPoint, rotation: Int)
     -> (state: GameState, record: BuildRecord, toolId: UUID)? {
     var working = base
-    guard Engine.applyRailPlan(state: &working, rails: rails) else { return nil }
     let before = Set(working.fab.placed.map { $0.id })
     guard Engine.buyAndPlace(state: &working, modelId: modelId, origin: origin, rotation: rotation, now: t0),
           let newId = working.fab.placed.map({ $0.id }).first(where: { !before.contains($0) })
     else { return nil }
     return (working, Engine.makeBuildRecord(before: base, after: working, toolId: newId, kind: .placement), newId)
 }
-
-/// レールの向き・種類を並び順のまま文字列にしたもの（ロットの占有は比べない）
-func drRailShapes(_ s: GameState) -> [String] {
-    (s.fab.layout?.rails ?? []).map { "\($0.point.x),\($0.point.y),\($0.direction.rawValue),\($0.kind.rawValue)" }
-}
-
 /// §4.2 DR-S0-1 の比較項目のうち、一致しないものの名前
 func drBookDiff(_ a: GameState, _ b: GameState) -> [String] {
     var diffs: [String] = []
@@ -3783,8 +3565,7 @@ func drBookDiff(_ a: GameState, _ b: GameState) -> [String] {
     if a.subsidy.totalReceivedYen != b.subsidy.totalReceivedYen { diffs.append("totalReceivedYen") }
     if Set(a.fab.placed.map { $0.id }) != Set(b.fab.placed.map { $0.id }) { diffs.append("placed の id") }
     if a.fab.storedEquipment.map({ $0.id }) != b.fab.storedEquipment.map({ $0.id }) { diffs.append("storedEquipment") }
-    if drRailShapes(a) != drRailShapes(b) { diffs.append("layout.rails") }
-    if a.fab.layout?.paidRailPoints != b.fab.layout?.paidRailPoints { diffs.append("paidRailPoints") }
+    if Set(a.fab.layout?.links ?? []) != Set(b.fab.layout?.links ?? []) { diffs.append("layout.links") }
     return diffs
 }
 
@@ -3811,8 +3592,8 @@ func drIsFullRefund(_ plan: BuildUndoPlan?) -> Bool {
 /// 設置中の装置を、今と違う原点（回転は同じ）へ動かした state。y → x の走査で最初に動かせた位置。無ければ nil
 func drMoved(_ base: GameState, toolId: UUID) -> GameState? {
     guard let tool = base.fab.placed.first(where: { $0.id == toolId }) else { return nil }
-    for y in 0..<s2Height {
-        for x in 0..<s2Width {
+    for y in 0..<r1Height {
+        for x in 0..<r1Width {
             let origin = GridPoint(x: x, y: y)
             guard origin != tool.origin else { continue }
             var moved = base
@@ -3823,46 +3604,21 @@ func drMoved(_ base: GameState, toolId: UUID) -> GameState? {
     }
     return nil
 }
-
-print("-- DR-S0-1. 購入＋計画レール → 取消で確定前に戻る")
-guard let dr1 = drBuild(drBase, modelId: drModel.id, origin: s2Plan.origin, rotation: s2Plan.rotation, rails: s2Plan.rails)
-else { fail("DR-S0-1: 律速の \(drModel.id) を計画レールつきで確定できない") }
-let dr1Price = drPrice(dr1.record) ?? -1
-print("  記録: 新設 \(dr1.record.newRails.count) セル・描き替え \(dr1.record.rewrittenAfter.count) セル・装置代 \(num(dr1Price, 0)) 円")
-check(dr1.record.kind == .placement && dr1.record.tool?.toolId == dr1.toolId && dr1.record.newRails.count == s2PlanNewCells,
-      "DR-S0-1: 記録は購入の段で、新設セル数が計画の新設セル数（\(s2PlanNewCells)）と一致")
-check(dr1.record.railYen == Double(s2PlanNewCells) * Engine.railCellCostYen,
-      "DR-S0-1: 記録の敷設費は 新設セル × 200 万円")
-check(drPlan(dr1.state, dr1.record)?.toolAction == .refundAndRemove(priceYen: dr1Price),
-      "DR-S0-1: 確定直後の段は全額返金（refundAndRemove）")
-var dr1Undone = dr1.state
-check(Engine.undoBuild(state: &dr1Undone, record: dr1.record) == nil, "DR-S0-1: undoBuild が成功する")
-let dr1Diff = drBookDiff(dr1Undone, drBase)
-check(dr1Diff.isEmpty,
-      "DR-S0-1: 所持金・totalInvestedYen・totalReceivedYen・placed の id・storedEquipment・layout.rails・paidRailPoints が確定前と一致（差 \(dr1Diff.isEmpty ? "なし" : dr1Diff.joined(separator: "・"))）")
-check(!dr1Undone.fab.storedEquipment.contains { $0.id == dr1.toolId },
-      "DR-S0-1: 全額返金した装置は倉庫に残らない（完全に取り除く）")
-check(dr1Undone.stats.railCellsBuilt == dr1.state.stats.railCellsBuilt,
-      "DR-S0-1: 取消で stats.railCellsBuilt は減らさない（removeRail と同じ）")
-
-print("-- DR-S0-2. 装置代の実績（割引なし・設備割引あり）")
-check(abs(dr1Price - ((drBase.cashYen - dr1.state.cashYen) - dr1.record.railYen)) < drYenTolerance,
-      "DR-S0-2: 記録の装置代 = 所持金の減り − 新設セル × 200 万円（\(num(dr1Price, 0)) 円）")
-check(abs(dr1Price - Engine.purchasePriceYen(state: drBase, model: drModel)) < drYenTolerance,
-      "DR-S0-2: 割引の無い時の記録の装置代は purchasePriceYen と一致")
+let drYenTolerance = 0.01
+let drModel = Catalog.model(id: "D1")!
+let dr1 = (state: drBought, record: drBuy, toolId: drBoughtID)
 var drDiscountBase = drBase
 drDiscountBase.market.activeEvents = [ActiveMarketEvent(specId: "ev.subsidy_boost", remainingRealSeconds: 600)]
 let drDiscountPrice = Engine.purchasePriceYen(state: drDiscountBase, model: drModel)
 check(Engine.equipmentDiscountFactor(state: drDiscountBase) < 1 && drDiscountPrice < drModel.priceYen,
       "DR-S0-2: 設備割引の市場イベント中は実価格が定価より安い（\(num(drDiscountPrice, 0)) 円 < \(num(drModel.priceYen, 0)) 円）")
-guard let drDiscount = drBuild(drDiscountBase, modelId: drModel.id, origin: s2Plan.origin, rotation: s2Plan.rotation,
-                               rails: s2Plan.rails)
+guard let drDiscount = drBuild(drDiscountBase, modelId: drModel.id, origin: r1Origin, rotation: r1Rotation)
 else { fail("DR-S0-2: 設備割引中に律速の \(drModel.id) を確定できない") }
 check(abs((drPrice(drDiscount.record) ?? -1) - drDiscountPrice) < drYenTolerance,
       "DR-S0-2: 割引中の記録の装置代は割引後の額")
 var drDiscountUndone = drDiscount.state
 check(Engine.undoBuild(state: &drDiscountUndone, record: drDiscount.record) == nil
-        && abs((drDiscountUndone.cashYen - drDiscount.state.cashYen) - (drDiscountPrice + drDiscount.record.railYen)) < drYenTolerance
+        && abs((drDiscountUndone.cashYen - drDiscount.state.cashYen) - (drDiscountPrice + drDiscount.record.linkYen)) < drYenTolerance
         && drBookDiff(drDiscountUndone, drDiscountBase).isEmpty,
       "DR-S0-2: 割引中に買った装置を戻すと、返金は割引後の額（定価ではない）で、確定前に戻る")
 
@@ -3871,8 +3627,7 @@ let drCapBefore = Engine.subsidyCapYen(state: drBase)
 var drRepeat = drBase
 var drRepeatCount = 0
 for _ in 0..<5 {
-    guard let built = drBuild(drRepeat, modelId: drModel.id, origin: s2Plan.origin, rotation: s2Plan.rotation,
-                              rails: s2Plan.rails),
+    guard let built = drBuild(drRepeat, modelId: drModel.id, origin: r1Origin, rotation: r1Rotation),
           drIsFullRefund(drPlan(built.state, built.record))
     else { break }
     var undone = built.state
@@ -3898,7 +3653,7 @@ if Engine.applySubsidy(state: &dr4, now: t0) {
 check(drPlan(dr4, dr1.record)?.toolAction == .toStorage, "DR-S0-4: 申請後の購入の段は倉庫へ落ちる（toStorage）")
 var dr4Undone = dr4
 check(Engine.undoBuild(state: &dr4Undone, record: dr1.record) == nil, "DR-S0-4: 申請後の段も取り消せる")
-check(abs((dr4Undone.cashYen - dr4.cashYen) - dr1.record.railYen) < drYenTolerance,
+check(abs((dr4Undone.cashYen - dr4.cashYen) - dr1.record.linkYen) < drYenTolerance,
       "DR-S0-4: 所持金は新設セルの返金分だけ増える（装置代は戻らない）")
 check(dr4Undone.fab.storedEquipment.contains { $0.id == dr1.toolId } && !dr4Undone.fab.placed.contains { $0.id == dr1.toolId },
       "DR-S0-4: 装置は倉庫へ移る")
@@ -3916,8 +3671,7 @@ check(drPlan(dr4Emergency, dr1.record)?.toolAction == .toStorage,
 var dr4PendingBase = drBase
 dr4PendingBase.subsidy.pendingGrantYen = Engine.subsidyMinimumGrantYen
 dr4PendingBase.subsidy.pendingGrantAt = t0.addingTimeInterval(Engine.subsidyReviewSeconds)
-guard let dr4Pending = drBuild(dr4PendingBase, modelId: drModel.id, origin: s2Plan.origin, rotation: s2Plan.rotation,
-                               rails: s2Plan.rails)
+guard let dr4Pending = drBuild(dr4PendingBase, modelId: drModel.id, origin: r1Origin, rotation: r1Rotation)
 else { fail("DR-S0-4: 審査中の土台で律速の \(drModel.id) を確定できない") }
 var dr4PendingSettled = dr4Pending.state
 Engine.settleSubsidyIfDue(state: &dr4PendingSettled, now: t0.addingTimeInterval(Engine.subsidyReviewSeconds + 1))
@@ -3938,111 +3692,18 @@ check(Engine.undoBuild(state: &dr5Undone, record: dr1.record) == nil
         && dr5Undone.subsidy.totalInvestedYen == dr5.subsidy.totalInvestedYen,
       "DR-S0-5: 戻すと倉庫にレベル 2 のまま入り、totalInvestedYen は変わらない（改良費も購入代も戻らない）")
 
-print("-- DR-S0-6. 全額返金の期限（\(num(Engine.buildRefundWindowGameHours, 0)) ゲーム時間）")
-check(Engine.buildRefundWindowGameHours == 12, "DR-S0-6: 全額返金の期限は 12 ゲーム時間（コーディネーター確定値）")
-var dr6Edge = dr1.state
-dr6Edge.gameHoursElapsed = dr1.record.gameHoursAtBuild + Engine.buildRefundWindowGameHours
-check(drIsFullRefund(drPlan(dr6Edge, dr1.record)), "DR-S0-6: 確定からちょうど 12 ゲーム時間なら全額返金")
-var dr6Over = dr1.state
-dr6Over.gameHoursElapsed = dr1.record.gameHoursAtBuild + Engine.buildRefundWindowGameHours + 0.01
-check(drPlan(dr6Over, dr1.record)?.toolAction == .toStorage, "DR-S0-6: 12 ゲーム時間を少し超えると倉庫へ落ちる")
-
-print("-- DR-S0-7. 2 段（A：購入＋計画レール、B：A の新設セルを描き替えるレールだけの確定）を末尾から戻す")
-guard let drLayoutA = dr1.state.fab.layout else { fail("DR-S0-7: レイアウトが無い") }
-var drBRailsFound: [RailCell]? = nil
-drBSearch: for cell in dr1.record.newRails {
-    for (dx, dy) in [(1, 0), (0, 1), (-1, 0), (0, -1)] {
-        let point = GridPoint(x: cell.point.x + dx, y: cell.point.y + dy)
-        guard drLayoutA.railIndex[point] == nil,
-              drLayoutA.railPlacementError(at: point, among: dr1.state.fab.placed) == nil
-        else { continue }
-        var rewritten = cell
-        rewritten.kind = cell.kind == .branch ? .straight : .branch
-        drBRailsFound = [rewritten, RailCell(point: point, direction: .east, kind: .straight)]
-        break drBSearch
-    }
-}
-guard let drBRails = drBRailsFound else { fail("DR-S0-7: A の新設セルの隣に敷ける空きが無い") }
-var drBState = dr1.state
-check(Engine.applyRailPlan(state: &drBState, rails: drBRails), "DR-S0-7: 段 B（レールだけ）を applyRailPlan で敷ける")
-let drBRecord = Engine.makeBuildRecord(before: dr1.state, after: drBState, toolId: nil, kind: .connect)
-check(drBRecord.kind == .connect && drBRecord.tool == nil && drBRecord.newRails.count == 1 && drBRecord.rewrittenAfter.count == 1,
-      "DR-S0-7: B の記録は装置なし・新設 1 セル・描き替え 1 セル")
-check(drBlock(drBState, dr1.record) == .railsChanged,
-      "DR-S0-7: B を戻す前に A を照合すると railsChanged（末尾から戻す理由）")
-check(Engine.prunedBuildStack(state: drBState, stack: [dr1.record, drBRecord]) == [dr1.record, drBRecord],
-      "DR-S0-7: prunedBuildStack は B を戻した後の state で A を見るので、2 段とも残す")
-var dr7 = drBState
-check(Engine.undoBuild(state: &dr7, record: drBRecord) == nil
-        && drRailShapes(dr7) == drRailShapes(dr1.state) && abs(dr7.cashYen - dr1.state.cashYen) < drYenTolerance,
-      "DR-S0-7: B を戻すと A の確定直後に戻る（B の新設 1 セルは全額返金、描き替えたセルは元へ）")
-check(Engine.undoBuild(state: &dr7, record: dr1.record) == nil && drBookDiff(dr7, drBase).isEmpty,
-      "DR-S0-7: 続けて A を戻すと最初の state に戻る")
-
-print("-- DR-S0-8. スタック外の編集で戻せなくなった段とそれより古い段を捨てる")
-let drStackAB = [dr1.record, drBRecord]
-guard let dr8MovedA = drMoved(dr1.state, toolId: dr1.toolId), let dr8MovedAB = drMoved(drBState, toolId: dr1.toolId)
-else { fail("DR-S0-8: A の装置を動かせる空きが無い") }
-check(drBlock(dr8MovedA, dr1.record) == .toolMoved, "DR-S0-8: 確定後に装置を movePlacedTool → toolMoved")
-check(Engine.prunedBuildStack(state: dr8MovedAB, stack: drStackAB) == [drBRecord],
-      "DR-S0-8: 移動の後の照合は A を捨て、新しい B は残す")
-var dr8SoldA = dr1.state
-var dr8SoldAB = drBState
-check(Engine.sellEquipment(state: &dr8SoldA, instanceId: dr1.toolId)
-        && Engine.sellEquipment(state: &dr8SoldAB, instanceId: dr1.toolId),
-      "DR-S0-8: 確定した装置を売却できる")
-check(drBlock(dr8SoldA, dr1.record) == .toolMissing, "DR-S0-8: 売却の後は toolMissing")
-check(Engine.prunedBuildStack(state: dr8SoldAB, stack: drStackAB) == [drBRecord],
-      "DR-S0-8: 売却の後の照合は A を捨て、新しい B は残す")
-if let drOtherNewCell = dr1.record.newRails.first(where: { $0.point != drBRails[0].point }) {
-    var dr8ErasedA = dr1.state
-    var dr8ErasedAB = drBState
-    check(Engine.removeRail(state: &dr8ErasedA, at: drOtherNewCell.point)
-            && Engine.removeRail(state: &dr8ErasedAB, at: drOtherNewCell.point),
-          "DR-S0-8: A の新設セルを消しゴム（removeRail）で撤去できる")
-    check(drBlock(dr8ErasedA, dr1.record) == .railsChanged, "DR-S0-8: 新設セルの撤去の後は railsChanged")
-    check(Engine.prunedBuildStack(state: dr8ErasedAB, stack: drStackAB) == [drBRecord],
-          "DR-S0-8: 撤去の後の照合は A を捨て、新しい B は残す")
-} else {
-    print("  A の新設セルが B の描き替えたセルしか無いため、撤去の場合は省いた")
-}
-
-print("-- DR-S0-9. 関係の無いセルの撤去の後も段は残り、記録どおりの額が返る")
-let drRecordPoints = Set(dr1.record.newRails.map { $0.point } + dr1.record.rewrittenBefore.map { $0.point })
-var dr9: GameState? = nil
-var dr9Point: GridPoint? = nil
-for cell in dr1.state.fab.layout?.rails ?? [] where !drRecordPoints.contains(cell.point) {
-    var trial = dr1.state
-    if Engine.removeRail(state: &trial, at: cell.point) {
-        dr9 = trial
-        dr9Point = cell.point
-        break
-    }
-}
-guard let dr9State = dr9, let dr9Cell = dr9Point else { fail("DR-S0-9: 記録に無いセルを撤去できない") }
-print("  撤去したセル: (\(dr9Cell.x),\(dr9Cell.y))")
-check(Engine.prunedBuildStack(state: dr9State, stack: [dr1.record]) == [dr1.record],
-      "DR-S0-9: 関係の無いセルの撤去では段を捨てない")
-check(abs((drPlan(dr9State, dr1.record)?.refundYen ?? -1) - (dr1Price + dr1.record.railYen)) < drYenTolerance,
-      "DR-S0-9: 返金額は記録どおり（装置代＋新設セルの敷設費）")
-var dr9Undone = dr9State
-check(Engine.undoBuild(state: &dr9Undone, record: dr1.record) == nil
-        && abs((dr9Undone.cashYen - dr9State.cashYen) - (dr1Price + dr1.record.railYen)) < drYenTolerance,
-      "DR-S0-9: 戻すと記録どおりの額が所持金に戻る")
-
 print("-- DR-S0-10. 倉庫から置いた段・移動の段")
 guard let drT = drBase.fab.placed.first else { fail("DR-S0-10: 初期床に装置が無い") }
 var dr10Stored = drBase
 check(Engine.detachEquipment(state: &dr10Stored, instanceId: drT.id), "DR-S0-10: 初期床の装置 \(drT.modelId) を倉庫へ外せる")
 var dr10Placed = dr10Stored
-check(Engine.applyRailPlan(state: &dr10Placed, rails: [])
-        && Engine.placeStoredTool(state: &dr10Placed, toolId: drT.id, origin: drT.origin, rotation: drT.rotation),
+check(Engine.placeStoredTool(state: &dr10Placed, toolId: drT.id, origin: drT.origin, rotation: drT.rotation),
       "DR-S0-10: 倉庫の装置を元の位置へ置ける")
 let dr10Record = Engine.makeBuildRecord(before: dr10Stored, after: dr10Placed, toolId: drT.id, kind: .placement)
 check(dr10Record.tool == .fromStorage(toolId: drT.id, origin: drT.origin, rotation: drT.rotation)
-        && dr10Record.newRails.isEmpty && dr10Record.rewrittenAfter.isEmpty,
+        && dr10Record.linkYen == 0,
       "DR-S0-10: 倉庫から置いた記録は fromStorage（レールなし）")
-check(drPlan(dr10Placed, dr10Record) == BuildUndoPlan(toolAction: .toStorage, railRefundYen: 0),
+check(drPlan(dr10Placed, dr10Record) == BuildUndoPlan(toolAction: .toStorage, linkRefundYen: 0),
       "DR-S0-10: 倉庫から置いた段の取消は倉庫へ（返金 0）")
 var dr10Undone = dr10Placed
 check(Engine.undoBuild(state: &dr10Undone, record: dr10Record) == nil && drBookDiff(dr10Undone, dr10Stored).isEmpty,
@@ -4084,12 +3745,12 @@ dr12Base.stats.noteTriggerMemo[Engine.notBottleneckMemoKey] = nil
 var dr12Found: (state: GameState, record: BuildRecord, toolId: UUID)? = nil
 dr12Models: for model in Catalog.equipment where model.process != drModel.process {
     guard Engine.buyBlockReason(state: dr12Base, modelId: model.id) == nil else { continue }
-    for y in 0..<s2Height {
-        for x in 0..<s2Width {
+    for y in 0..<r1Height {
+        for x in 0..<r1Width {
             let origin = GridPoint(x: x, y: y)
             guard Engine.buyBlockReason(state: dr12Base, modelId: model.id, origin: origin, rotation: 0) == nil else { continue }
             // 機種ごとに最初に置ける位置だけ試す（未接続の位置なら WPH が上がらず記録が書かれる）
-            if let built = drBuild(dr12Base, modelId: model.id, origin: origin, rotation: 0, rails: []),
+            if let built = drBuild(dr12Base, modelId: model.id, origin: origin, rotation: 0),
                built.state.stats.noteTriggerMemo[Engine.notBottleneckMemoKey] != nil {
                 dr12Found = built
                 break dr12Models
@@ -4116,763 +3777,33 @@ check(Engine.undoBuild(state: &dr12Later, record: dr12.record) == nil
         && dr12Later.stats.noteTriggerMemo[Engine.notBottleneckMemoKey] == dr12LaterValue,
       "DR-S0-12: 後から別の購入が書いた値は、戻しても残す")
 
-print("-- DR-S0-13. applyRailPlan は総額が所持金を超えると何も変えない")
-let drPlanCost = Double(s2PlanNewCells) * Engine.railCellCostYen
-var dr13Short = drBase
-dr13Short.cashYen = drPlanCost - 1
-let dr13ShortBefore = dr13Short
-check(!Engine.applyRailPlan(state: &dr13Short, rails: s2Plan.rails) && dr13Short == dr13ShortBefore,
-      "DR-S0-13: 総額が所持金を 1 円超えると false で、state は変わらない（1 セルも敷かない）")
-var dr13Exact = drBase
-dr13Exact.cashYen = drPlanCost
-check(Engine.applyRailPlan(state: &dr13Exact, rails: s2Plan.rails) && dr13Exact.cashYen == 0
-        && dr13Exact.stats.railCellsBuilt == drBase.stats.railCellsBuilt + s2PlanNewCells,
-      "DR-S0-13: 所持金がちょうど総額なら全セル敷け、所持金は 0、railCellsBuilt は新設セル数だけ増える")
-
-print("-- DR-S0 §5-1. 全額返金の期限の確かめ（判定にはしない。ログ用）")
-let dr51Before = Engine.derived(state: drBase)
-let dr51After = Engine.derived(state: dr1.state)
-let dr51WaferYen = Double(Engine.productDiesPerWafer(state: dr1.state)) * dr51After.currentPriceYen * dr51After.lineYield
-let dr51GainYen = (dr51After.lineWPH - dr51Before.lineWPH) * Engine.buildRefundWindowGameHours * dr51WaferYen
-print("  律速 \(drModel.id) を 1 台足す: ライン WPH \(num(dr51Before.lineWPH, 3)) → \(num(dr51After.lineWPH, 3))、ウェハ 1 枚の売上の目安 \(num(dr51WaferYen, 0)) 円")
-print("  12 ゲーム時間の増収の目安 \(num(dr51GainYen, 0)) 円 ／ 装置代 \(num(dr1Price, 0)) 円 = \(num(dr51GainYen / max(dr1Price, 1) * 100, 3))%（1% を超えるなら期限を短くする、設計 §5-1）")
-
-Engine.excursionRandomUnit = drSavedExcursionRandom
-Engine.eventRandomUnit = drSavedEventRandom
-
-// MARK: - DR-0: 計画の非退行（trackDRAG S1、design/connect-drag-plan-2026-12-07.md §4.2）
-
-print("== DR-0. 計画の非退行（planDetour を 2 点間探索 searchLink 経由にした前後の照合） ==")
-
-/// 旧 passesAnalysis の写し（LinePlanner では private）
-func legacyPassesAnalysis(_ cells: [RailCell], layout: FloorLayout, allTools: [ToolInstance], tool: ToolInstance,
-                          baseline: [LayoutProblem], nodeId: String, lithoClass: LithoClass) -> Bool {
-    var test = layout
-    for cell in cells {
-        guard test.setRail(cell, among: allTools) else { return false }
+// Six FOUPs leave the same stocker in one minute. Reservations must arrive in
+// waves of 1 or 4 without holding a source port or stopping any earlier FOUP.
+for mode in [TransportMode.manual, .oht] {
+    var state = drBase
+    let link = TransportLink(from: .stocker, to: drFrom, mode: mode)
+    state.fab.layout!.links = [link]
+    var snapshot = SimCore.freshSnapshot(state: state, tools: drTools, layout: state.fab.layout)
+    snapshot.lots = (0..<6).map { i in
+        Lot(id: SimCore.lotId(serial: 100 + i), nodeId: "n28", productId: "logic", lithoClass: .duvDry,
+            location: .stocker, releasedAtGameMin: 0, learningWafersAtRelease: 0)
     }
-    let problems = LayoutAnalysis.analyze(layout: test, tools: allTools, nodeId: nodeId, lithoClass: lithoClass).problems
-    for problem in problems {
-        switch problem {
-        case .unconnectedInput(let id, _), .unconnectedOutput(let id, _):
-            if id == tool.id || !baseline.contains(problem) { return false }
-        case .lineBreak:
-            if !baseline.contains(problem) { return false }
-        }
+    snapshot.stocker.lotIds = snapshot.lots.map { $0.id }
+    var sim = SimCore(state: state, snapshot: snapshot)
+    sim.step()
+    let duration = ceil(drLayout.travelMinutes(for: link, tools: drTools))
+    let remaining = snapshot.lots.compactMap { lot -> Double? in
+        guard case .inTransit(let value, let id)? = sim.lots[lot.id]?.location, id == drD.id else { return nil }
+        return value
     }
-    return true
+    check(remaining == (0..<6).map { Double(1 + $0 / mode.capacity) * duration } && sim.stocker.lotIds.isEmpty,
+          "DL: 同時6件が搬送能力に応じた有限の到着時刻を持つ " + mode.title)
+    for _ in 0..<Int(duration * 6) { sim.step() }
+    check(sim.lots.values.allSatisfy {
+        if case .inTransit(let time, _) = $0.location { return time == 0 }
+        return true
+    }, "DL: 全予約が期限までに行き先へ到着 " + mode.title)
 }
-
-/// 旧 planDetour の写し（searchLink への一般化の前の形）。始点（範囲内の直線・角から直交 2 方向へ分岐）、
-/// 通過条件（ゴーストの外周を 1 つ通る）、終点（直線・角・合流へ合流）、検証の回数を固定値で 1 つの関数に持つ。
-/// 公開 API（FloorLayout・LayoutAnalysis・LinePlanner の定数・outline・plannedRailCells）だけで書く
-func legacyPlanDetour(layout: FloorLayout, tools others: [ToolInstance], tool: ToolInstance,
-                      nodeId: String, lithoClass: LithoClass) -> [RailCell]? {
-    let footprint = layout.cells(of: tool)
-    guard !footprint.isEmpty else { return nil }
-    let rails = layout.railIndex
-    var occupied = layout.facilityCells()
-    for other in others {
-        occupied.formUnion(layout.cells(of: other))
-    }
-    occupied.formUnion(footprint)
-    let radius = LinePlanner.searchRadius
-    let minX = (footprint.map { $0.x }.min() ?? 0) - radius
-    let maxX = (footprint.map { $0.x }.max() ?? 0) + radius
-    let minY = (footprint.map { $0.y }.min() ?? 0) - radius
-    let maxY = (footprint.map { $0.y }.max() ?? 0) + radius
-    func inBounds(_ p: GridPoint) -> Bool { p.x >= minX && p.x <= maxX && p.y >= minY && p.y <= maxY }
-    func isFree(_ p: GridPoint) -> Bool {
-        inBounds(p) && rails[p] == nil && !occupied.contains(p) && layout.isPurchased(cell: p)
-    }
-    let touching = LinePlanner.outline(of: footprint)
-    func exitsInto(_ x: RailCell, _ p: GridPoint) -> Bool {
-        let directions: [RailDirection]
-        switch x.kind {
-        case .straight, .corner, .merge:
-            directions = [x.direction]
-        case .branch, .cross:
-            directions = [x.direction, x.direction.rotatedCW, x.direction.rotatedCCW]
-        }
-        return directions.contains { x.point.moved($0) == p }
-    }
-    func receivesStray(_ p: GridPoint, start: GridPoint) -> Bool {
-        for d in RailDirection.ordered {
-            let neighbor = p.moved(d)
-            guard neighbor != start, let x = rails[neighbor] else { continue }
-            if exitsInto(x, p) { return true }
-        }
-        return false
-    }
-    struct LegacyNode: Hashable {
-        let point: GridPoint
-        let touched: Bool
-    }
-    var parent: [LegacyNode: LegacyNode] = [:]
-    var startOf: [LegacyNode: (start: GridPoint, direction: RailDirection)] = [:]
-    var depth: [LegacyNode: Int] = [:]
-    var queue: [LegacyNode] = []
-    let starts = layout.rails
-        .filter { inBounds($0.point) && ($0.kind == .straight || $0.kind == .corner) }
-        .sorted { ($0.point.y, $0.point.x) < ($1.point.y, $1.point.x) }
-    for cell in starts {
-        guard rails[cell.point.moved(cell.direction)] != nil else { continue }
-        for d in [cell.direction.rotatedCCW, cell.direction.rotatedCW] {
-            let first = cell.point.moved(d)
-            guard isFree(first), !receivesStray(first, start: cell.point) else { continue }
-            if let other = rails[cell.point.moved(d.opposite)], other.direction != d { continue }
-            let node = LegacyNode(point: first, touched: touching.contains(first))
-            guard depth[node] == nil else { continue }
-            depth[node] = 1
-            startOf[node] = (start: cell.point, direction: d)
-            queue.append(node)
-        }
-    }
-    let allTools = others + [tool]
-    let baseline = LayoutAnalysis.analyze(layout: layout, tools: others, nodeId: nodeId, lithoClass: lithoClass).problems
-    var validations = 0
-    var head = 0
-    while head < queue.count {
-        let node = queue[head]
-        head += 1
-        guard let origin = startOf[node], let currentDepth = depth[node] else { continue }
-        let forbidden = origin.start.moved(origin.direction.opposite)
-        for d in RailDirection.ordered {
-            let next = node.point.moved(d)
-            if let end = rails[next] {
-                guard node.touched, next != origin.start, inBounds(next),
-                      end.kind == .straight || end.kind == .corner || end.kind == .merge,
-                      end.direction != d.opposite
-                else { continue }
-                var path = [node.point]
-                var cursor = node
-                while let previous = parent[cursor] {
-                    path.append(previous.point)
-                    cursor = previous
-                }
-                path.reverse()
-                guard Set(path).count == path.count, !path.contains(forbidden) else { continue }
-                let cells = LinePlanner.plannedRailCells(stroke: [origin.start] + path + [next], layout: layout)
-                if legacyPassesAnalysis(cells, layout: layout, allTools: allTools, tool: tool, baseline: baseline,
-                                        nodeId: nodeId, lithoClass: lithoClass) {
-                    return cells
-                }
-                validations += 1
-                if validations >= LinePlanner.maxValidations { return nil }
-                continue
-            }
-            guard currentDepth < LinePlanner.maxNewCells, isFree(next), !receivesStray(next, start: origin.start)
-            else { continue }
-            let child = LegacyNode(point: next, touched: node.touched || touching.contains(next))
-            guard depth[child] == nil else { continue }
-            depth[child] = currentDepth + 1
-            parent[child] = node
-            startOf[child] = origin
-            queue.append(child)
-        }
-    }
-    return nil
-}
-
-let drzNodeId = s2Tut.fab.currentNodeId
-let drzLitho = Engine.topLithoClass(state: s2Tut) ?? .duvDry
-let drzModels = ["D1", "I1", "L1"]
-let drzGhostId = UUID(uuidString: "00000000-0000-0000-0000-0000000D0D01")!
-
-/// 照合の集計
-struct DrzTally {
-    var ghosts = 0
-    var detourMismatches: [String] = []
-    var planMismatches: [String] = []
-    var planned = 0
-    var notNeeded = 0
-    var notFound = 0
-}
-
-/// layout の上で、drzModels × 範囲の全原点 × 回転 0・90 のゴーストについて、planDetour と旧の写しの一致と、
-/// plan と旧の基本計画（isConnected なら notNeeded、そうでなければ旧 planDetour）の整合を見る。
-/// exact なら plan と旧の基本計画の完全一致（初期フロア＝basicPlan の経路）。exact でなければ、買い足した区画の
-/// keepsCapacity の経路で plan が返しうる値（旧の基本計画そのもの、または notFound）に収まるかを見る
-func drzCompare(layout: FloorLayout, installed: [ToolInstance], xs: Range<Int>, ys: Range<Int>, exact: Bool) -> DrzTally {
-    var tally = DrzTally()
-    for modelId in drzModels {
-        for rotation in [0, 90] {
-            for y in ys {
-                for x in xs {
-                    let origin = GridPoint(x: x, y: y)
-                    guard let ghost = layout.placed(ToolInstance(instance: EquipmentInstance(id: drzGhostId, modelId: modelId)),
-                                                    origin: origin, rotation: rotation, among: installed)
-                    else { continue }
-                    tally.ghosts += 1
-                    let label = "\(modelId)@(\(x),\(y))r\(rotation)"
-                    let current = LinePlanner.planDetour(layout: layout, tools: installed, tool: ghost,
-                                                         nodeId: drzNodeId, lithoClass: drzLitho)
-                    let legacy = legacyPlanDetour(layout: layout, tools: installed, tool: ghost,
-                                                  nodeId: drzNodeId, lithoClass: drzLitho)
-                    if current != legacy { tally.detourMismatches.append(label) }
-                    let plan = LinePlanner.plan(tool: ghost, layout: layout, others: installed,
-                                                nodeId: drzNodeId, lithoClass: drzLitho)
-                    let legacyBasic: LinePlanner.DetourPlan
-                    if LinePlanner.isConnected(ghost, layout: layout, others: installed, nodeId: drzNodeId, lithoClass: drzLitho) {
-                        legacyBasic = .notNeeded
-                    } else if let cells = legacy {
-                        legacyBasic = .planned(cells)
-                    } else {
-                        legacyBasic = .notFound
-                    }
-                    switch plan {
-                    case .planned: tally.planned += 1
-                    case .notNeeded: tally.notNeeded += 1
-                    case .notFound: tally.notFound += 1
-                    }
-                    let consistent: Bool
-                    if exact {
-                        consistent = plan == legacyBasic
-                    } else {
-                        consistent = plan == legacyBasic || plan == .notFound
-                    }
-                    if !consistent { tally.planMismatches.append(label) }
-                }
-            }
-        }
-    }
-    return tally
-}
-
-func drzList(_ labels: [String]) -> String {
-    labels.isEmpty ? "なし" : labels.prefix(8).joined(separator: "・") + (labels.count > 8 ? " ほか \(labels.count - 8) 件" : "")
-}
-
-print("-- DR-0-1. 変更前のバイナリの出力との一致（verify/run-s0.log の S2 節）")
-// S0 時点（searchLink への一般化の前）の HeadlessCheck の出力：「律速 D1 の空き地: 原点 (2,9) 回転 0  計画 3 セル（新設 2）」
-let drz1SameSpot: Bool = r2BottleneckModel.id == "D1" && s2Plan.origin == GridPoint(x: 2, y: 9) && s2Plan.rotation == 0
-let drz1SameCells: Bool = s2Plan.rails.count == 3 && s2PlanNewCells == 2
-check(drz1SameSpot && drz1SameCells,
-      "DR-0-1: S2 節の自動レールの計画が、変更前のバイナリの出力（D1・原点 (2,9)・回転 0・3 セル・新設 2）と同じ")
-
-print("-- DR-0-2. 初期フロアの全原点 × 3 機種 × 回転 0・90")
-guard let drzLayout = s2Tut.fab.layout else { fail("DR-0: 初期状態にレイアウトが無い") }
-let drzInstalled = Engine.installedTools(state: s2Tut)
-let drzStart = Date()
-let drzInitial = drzCompare(layout: drzLayout, installed: drzInstalled, xs: 0..<s2Width, ys: 0..<s2Height, exact: true)
-print("  ゴースト \(drzInitial.ghosts) 件（plan：planned \(drzInitial.planned)・notNeeded \(drzInitial.notNeeded)・notFound \(drzInitial.notFound)）  \(num(Date().timeIntervalSince(drzStart), 1)) 秒")
-check(drzInitial.ghosts > 0 && drzInitial.planned > 0 && drzInitial.notNeeded > 0 && drzInitial.notFound > 0,
-      "DR-0-2: 照合の対象に planned・notNeeded・notFound がそろう（ゴースト \(drzInitial.ghosts) 件）")
-check(drzInitial.detourMismatches.isEmpty,
-      "DR-0-2: planDetour が旧の写しと全件一致（nil か、セル列の全体。不一致 \(drzList(drzInitial.detourMismatches))）")
-check(drzInitial.planMismatches.isEmpty,
-      "DR-0-2: plan が旧の基本計画と全件一致（不一致 \(drzList(drzInitial.planMismatches))）")
-
-print("-- DR-0-3. 買い足した区画 (2,0) に D1 の背骨を引いた後（keepsCapacity の経路）")
-var drzParcel = s2Tut
-drzParcel.cashYen = 1e13
-check(Engine.buyParcel(state: &drzParcel, coord: ParcelCoord(x: 2, y: 0)), "DR-0-3: 区画 (2,0) を買える")
-guard let drzParcelLayout0 = drzParcel.fab.layout else { fail("DR-0-3: レイアウトが無い") }
-var drzSpine: (origin: GridPoint, rotation: Int, rails: [RailCell])? = nil
-drzSpineScan: for y in 0..<FloorLayout.parcelSize {
-    for x in (2 * FloorLayout.parcelSize)..<(3 * FloorLayout.parcelSize) {
-        for rotation in [0, 90] {
-            let origin = GridPoint(x: x, y: y)
-            guard Engine.buyBlockReason(state: drzParcel, modelId: "D1", origin: origin, rotation: rotation) == nil,
-                  let ghost = drzParcelLayout0.placed(ToolInstance(instance: EquipmentInstance(id: drzGhostId, modelId: "D1")),
-                                                      origin: origin, rotation: rotation, among: drzInstalled)
-            else { continue }
-            if case .planned(let cells) = LinePlanner.plan(tool: ghost, layout: drzParcelLayout0, others: drzInstalled,
-                                                          nodeId: drzNodeId, lithoClass: drzLitho), !cells.isEmpty {
-                drzSpine = (origin: origin, rotation: rotation, rails: cells)
-                break drzSpineScan
-            }
-        }
-    }
-}
-guard let drzSpinePlan = drzSpine else { fail("DR-0-3: 区画 (2,0) に D1 の背骨が引ける位置が無い") }
-let drzSpineRailed = Engine.applyRailPlan(state: &drzParcel, rails: drzSpinePlan.rails)
-let drzSpinePlaced = drzSpineRailed && Engine.buyAndPlace(state: &drzParcel, modelId: "D1", origin: drzSpinePlan.origin,
-                                                          rotation: drzSpinePlan.rotation, now: t0)
-check(drzSpinePlaced,
-      "DR-0-3: D1 を (\(drzSpinePlan.origin.x),\(drzSpinePlan.origin.y)) 回転 \(drzSpinePlan.rotation) に背骨 \(drzSpinePlan.rails.count) セルつきで確定できる")
-guard let drzParcelLayout = drzParcel.fab.layout else { fail("DR-0-3: レイアウトが無い") }
-let drzParcelTally = drzCompare(layout: drzParcelLayout, installed: Engine.installedTools(state: drzParcel),
-                                xs: (2 * FloorLayout.parcelSize)..<(3 * FloorLayout.parcelSize),
-                                ys: 0..<FloorLayout.parcelSize, exact: false)
-print("  ゴースト \(drzParcelTally.ghosts) 件（plan：planned \(drzParcelTally.planned)・notNeeded \(drzParcelTally.notNeeded)・notFound \(drzParcelTally.notFound)）")
-check(drzParcelTally.ghosts > 0 && drzParcelTally.detourMismatches.isEmpty,
-      "DR-0-3: 区画 (2,0) の全原点で planDetour が旧の写しと全件一致（ゴースト \(drzParcelTally.ghosts) 件、不一致 \(drzList(drzParcelTally.detourMismatches))）")
-check(drzParcelTally.planMismatches.isEmpty,
-      "DR-0-3: 区画 (2,0) の plan が旧の基本計画そのものか notFound（keepsCapacity で落とした）に収まる（不一致 \(drzList(drzParcelTally.planMismatches))）")
-
-// MARK: - DR-S1: つなぐ計画（trackDRAG S1、design/connect-drag-plan-2026-12-07.md §4.2）
-
-print("== DR-S1. つなぐ計画（LinePlanner.resolveConnectEnd／planConnection／evaluateConnection） ==")
-// 異常の通常抽選と市場イベントは当たらない値に固定する（DL・DR-S0 節と同じ。最後に戻す）
-let drcSavedEventRandom = Engine.eventRandomUnit
-let drcSavedExcursionRandom = Engine.excursionRandomUnit
-Engine.excursionRandomUnit = { 0.999_999 }
-Engine.eventRandomUnit = { 0.999_999 }
-
-// 土台はテンプレートの初期状態（s2Tut）。本線 y=6 の両岸は装置で埋まっているので、分岐の始点は戻りレーン
-// （東端 x=15 を南下・南端 y=15 を西へ）のセルを使う。B は戻りレーンの内側の空き床 (6,10) に置いた D1（未接続）
-let drcBase = s2Tut
-guard let drcLayout0 = drcBase.fab.layout else { fail("DR-S1: 初期状態にレイアウトが無い") }
-let drcInstalled0 = Engine.installedTools(state: drcBase)
-let drcNodeId = drcBase.fab.currentNodeId
-let drcLitho = Engine.topLithoClass(state: drcBase) ?? .duvDry
-let drcRanks = LinePlanner.stepRanks(state: drcBase)
-let drcSteps = RouteBuilder.routeSteps(node: Catalog.node(id: drcNodeId) ?? Catalog.defaultNode, lithoClass: drcLitho)
-var drcFollowers: [ProcessType: Set<ProcessType>] = [:]
-if drcSteps.count >= 2 {
-    for i in 0..<(drcSteps.count - 1) {
-        drcFollowers[drcSteps[i], default: []].insert(drcSteps[i + 1])
-    }
-}
-var drcTimes: [Double] = []
-
-/// 所要時間を測りながら planConnection を呼ぶ
-func drcPlan(_ from: LinePlanner.ConnectEnd, _ to: LinePlanner.ConnectEnd, layout: FloorLayout,
-             tools: [ToolInstance]) -> LinePlanner.ConnectPlan {
-    let started = Date()
-    let plan = LinePlanner.planConnection(from: from, to: to, layout: layout, tools: tools,
-                                          nodeId: drcNodeId, lithoClass: drcLitho)
-    drcTimes.append(Date().timeIntervalSince(started))
-    return plan
-}
-
-/// レールを足した仮のレイアウト（置けないセルがあれば nil）
-func drcApplied(_ rails: [RailCell], layout: FloorLayout, tools: [ToolInstance]) -> FloorLayout? {
-    var test = layout
-    for cell in rails {
-        guard test.setRail(cell, among: tools) else { return nil }
-    }
-    return test
-}
-
-/// 計画を足した後の LayoutAnalysis に、足す前に無い問題が出ない（§2.3 の 1 の見張り）
-func drcNoNewProblems(_ rails: [RailCell], layout: FloorLayout, tools: [ToolInstance]) -> Bool {
-    guard let after = drcApplied(rails, layout: layout, tools: tools) else { return false }
-    let before = LayoutAnalysis.analyze(layout: layout, tools: tools, nodeId: drcNodeId, lithoClass: drcLitho).problems
-    let problems = LayoutAnalysis.analyze(layout: after, tools: tools, nodeId: drcNodeId, lithoClass: drcLitho).problems
-    return problems.allSatisfy { before.contains($0) }
-}
-
-func drcVerdictText(_ verdict: LinePlanner.ConnectVerdict) -> String {
-    switch verdict {
-    case .notNeeded: return "notNeeded"
-    case .flows: return "flows"
-    case .flowsWithNote(.outOfOrder(let a, let b)): return "outOfOrder(\(a)→\(b))"
-    case .flowsWithNote(.viaStocker): return "viaStocker"
-    case .blocked(.noRoute): return "blocked(noRoute)"
-    case .blocked(.unconnected): return "blocked(unconnected)"
-    case .blocked(.noDestination): return "blocked(noDestination)"
-    case .blocked(.invalidEnd): return "blocked(invalidEnd)"
-    }
-}
-
-/// シナリオの記録（不変条件の見張りに使う）
-var drcScenarios: [(label: String, from: LinePlanner.ConnectEnd, to: LinePlanner.ConnectEnd, plan: LinePlanner.ConnectPlan,
-                    layout: FloorLayout, tools: [ToolInstance])] = []
-
-func drcRecord(_ label: String, _ from: LinePlanner.ConnectEnd, _ to: LinePlanner.ConnectEnd,
-               layout: FloorLayout, tools: [ToolInstance]) -> LinePlanner.ConnectPlan {
-    let plan = drcPlan(from, to, layout: layout, tools: tools)
-    drcScenarios.append((label: label, from: from, to: to, plan: plan, layout: layout, tools: tools))
-    print("  \(label): \(drcVerdictText(plan.verdict))  レール \(plan.rails.count) セル（新設 \(plan.newCellCount)）")
-    return plan
-}
-
-// 端の装置
-// A：成膜（B の工程）の 1 つ前の工程の装置。南岸で下に空き床がある I1、無ければ E1
-var drcACandidate: ToolInstance? = nil
-for modelId in ["I1", "E1"] {
-    guard drcACandidate == nil,
-          let tool = drcInstalled0.first(where: { $0.modelId == modelId }),
-          let process = Catalog.model(id: modelId)?.process,
-          drcFollowers[process]?.contains(.deposition) == true
-    else { continue }
-    drcACandidate = tool
-}
-guard let drcD1 = drcInstalled0.first(where: { $0.modelId == "D1" && $0.origin == GridPoint(x: 1, y: 4) }),
-      let drcL1 = drcInstalled0.first(where: { $0.modelId == "L1" }),
-      let drcA = drcACandidate
-else { fail("DR-S1: テンプレートに D1 (1,4)・L1・成膜の 1 つ前の工程（I1 か E1）の装置が無い") }
-let drcAProcess = Catalog.model(id: drcA.modelId)?.process ?? .implant
-print("  A（成膜の 1 つ前の工程）: \(drcA.modelId) (\(drcA.origin.x),\(drcA.origin.y))")
-
-// B：戻りレーンの内側の空き床に置いた D1（どのレールにも接しない）
-let drcBOrigin = GridPoint(x: 6, y: 10)
-var drcB = drcBase
-check(Engine.buyAndPlace(state: &drcB, modelId: "D1", origin: drcBOrigin, rotation: 0, now: t0),
-      "DR-S1: 前提：D1 を空き床 (6,10) に買って置ける")
-guard let drcBTool = drcB.fab.placed.last, drcBTool.modelId == "D1", let drcBLayout = drcB.fab.layout
-else { fail("DR-S1: 置いた D1 が見つからない") }
-let drcBId = drcBTool.id
-let drcBTools = Engine.installedTools(state: drcB)
-check(r2HasUnconnected(drcB, toolId: drcBId), "DR-S1: 前提：(6,10) の D1（B）は未接続")
-
-print("-- DR-S1 (1). レール → レール（戻りレーンの直線 S から下流の直線 E へ）")
-let drc1S = GridPoint(x: 15, y: 10)
-let drc1E = GridPoint(x: 15, y: 13)
-check(drcLayout0.railIndex[drc1S]?.kind == .straight && drcLayout0.railIndex[drc1E]?.kind == .straight,
-      "DR-S1 (1): 前提：S (15,10)・E (15,13) は直線")
-let drc1 = drcRecord("(1)", .rail(drc1S), .rail(drc1E), layout: drcLayout0, tools: drcInstalled0)
-let drc1Branches = drc1.rails.contains { $0.point == drc1S && $0.kind == .branch }
-check(drc1.verdict == .flows && drc1.newCellCount > 0 && drc1Branches,
-      "DR-S1 (1): flows で、S を分岐に変えて新設セルを敷く計画")
-if let drc1After = drcApplied(drc1.rails, layout: drcLayout0, tools: drcInstalled0) {
-    let graph = RailGraph(layout: drc1After)
-    let newPoints = Set(drc1.rails.map { $0.point }).subtracting([drc1S])
-    check(graph.reachableCells(from: [drc1S]).contains(drc1E)
-            && newPoints.contains { point in graph.exits(of: point).contains { $0.to == drc1E } },
-          "DR-S1 (1): 計画を足すと S から E へ届き、新設セルから E へ入る")
-} else {
-    check(false, "DR-S1 (1): 計画のレールを仮のレイアウトに敷ける")
-}
-
-print("-- DR-S1 (2). レール → 装置（戻りレーンの直線から未接続の B へ）")
-let drc2S = GridPoint(x: 7, y: 15)
-check(drcBLayout.railIndex[drc2S]?.kind == .straight, "DR-S1 (2): 前提：S (7,15) は直線")
-let drc2 = drcRecord("(2)", .rail(drc2S), .tool(drcBId), layout: drcBLayout, tools: drcBTools)
-check(drc2.verdict == .flows && drc2.newCellCount > 0, "DR-S1 (2): flows（新設 \(drc2.newCellCount) セル）")
-var drc2Committed = drcB
-check(Engine.applyRailPlan(state: &drc2Committed, rails: drc2.rails) && !r2HasUnconnected(drc2Committed, toolId: drcBId),
-      "DR-S1 (2): applyRailPlan で敷くと B の未接続が無くなる")
-
-print("-- DR-S1 (3). 装置 → 装置（\(drcA.modelId) から B へ）")
-let drc3 = drcRecord("(3)", .tool(drcA.id), .tool(drcBId), layout: drcBLayout, tools: drcBTools)
-check(drc3.verdict == .flows && drc3.newCellCount > 0, "DR-S1 (3): flows（新設 \(drc3.newCellCount) セル）")
-var drc3Committed = drcB
-let drc3Applied = Engine.applyRailPlan(state: &drc3Committed, rails: drc3.rails)
-let drc3WPHBefore = Engine.derived(state: drcB).lineWPH
-let drc3WPHAfter = Engine.derived(state: drc3Committed).lineWPH
-print("  ライン WPH \(num(drc3WPHBefore, 3)) → \(num(drc3WPHAfter, 3))")
-check(drc3Applied && !r2HasUnconnected(drc3Committed, toolId: drcBId) && drc3WPHAfter >= drc3WPHBefore - 1e-9,
-      "DR-S1 (3): 確定後に B の未接続が無く、derived のライン WPH が下がらない")
-
-print("-- DR-S1 (4). すでに流れている 2 台（テンプレートの D1 (1,4) → L1）")
-let drc4 = drcRecord("(4)", .tool(drcD1.id), .tool(drcL1.id), layout: drcLayout0, tools: drcInstalled0)
-check(drc4.verdict == .notNeeded && drc4.rails.isEmpty, "DR-S1 (4): notNeeded で、レールは空")
-
-print("-- DR-S1 (5). 工程順外（\(drcA.modelId) の次に来ない工程の装置へ）")
-let drc5Id = UUID(uuidString: "00000000-0000-0000-0000-0000000D0C05")!
-var drc5Ghost: ToolInstance? = nil
-let drcAFollowers = drcFollowers[drcAProcess] ?? []
-for model in Catalog.equipment {
-    guard drc5Ghost == nil, model.supports(nodeId: drcNodeId), model.process != drcAProcess,
-          !drcAFollowers.contains(model.process), drcRanks[model.process] != nil
-    else { continue }
-    if let ghost = drcLayout0.placed(ToolInstance(instance: EquipmentInstance(id: drc5Id, modelId: model.id)),
-                                     origin: drcBOrigin, rotation: 0, among: drcInstalled0) {
-        drc5Ghost = ghost
-        break
-    }
-}
-guard let drc5B = drc5Ghost, let drc5Process = Catalog.model(id: drc5B.modelId)?.process
-else { fail("DR-S1 (5): \(drcA.modelId) の次に来ない工程で、(6,10) に置ける機種が無い") }
-let drc5Tools = drcInstalled0 + [drc5B]
-let drc5 = drcRecord("(5) \(drc5B.modelId)", .tool(drcA.id), .tool(drc5Id), layout: drcLayout0, tools: drc5Tools)
-let drc5Expected = LinePlanner.ConnectVerdict.flowsWithNote(.outOfOrder(fromRank: drcRanks[drcAProcess] ?? -1,
-                                                                        toRank: drcRanks[drc5Process] ?? -1))
-check(drc5.verdict == drc5Expected && drc5.newCellCount > 0,
-      "DR-S1 (5): flowsWithNote(.outOfOrder) で、順位が stepRanks と一致（\(drcRanks[drcAProcess] ?? -1)→\(drcRanks[drc5Process] ?? -1)）")
-
-print("-- DR-S1 (6). 経路なし（本線の北岸の L1 から南の B へ。交差は作らないので本線を越えられない）")
-let drc6 = drcRecord("(6)", .tool(drcL1.id), .tool(drcBId), layout: drcBLayout, tools: drcBTools)
-check(drc6.verdict == .blocked(.noRoute) && drc6.rails.isEmpty, "DR-S1 (6): blocked(.noRoute) で、レールは空")
-
-print("-- DR-S1 (7). 未接続が残る（終点のレールが出荷口にもストッカーにも届かない孤立区間）")
-var drc7Layout = drcBLayout
-let drc7E = GridPoint(x: 10, y: 13)
-let drc7First = drc7Layout.setRail(RailCell(point: drc7E, direction: .east, kind: .straight), among: drcBTools)
-let drc7Second = drc7Layout.setRail(RailCell(point: GridPoint(x: 11, y: 13), direction: .east, kind: .straight),
-                                    among: drcBTools)
-check(drc7First && drc7Second,
-      "DR-S1 (7): 前提：孤立した 2 セルの区間 (10,13)→(11,13) を置ける")
-let drc7 = drcRecord("(7)", .tool(drcBId), .rail(drc7E), layout: drc7Layout, tools: drcBTools)
-check(drc7.verdict == .blocked(.unconnected(toolId: drcBId)) && !drc7.rails.isEmpty,
-      "DR-S1 (7): 装置の端に blocked(.unconnected) で、最初の候補のレールが入る（赤で描ける）")
-
-print("-- DR-S1 (8). 始点と終点が同じ装置")
-let drc8 = drcRecord("(8)", .tool(drcBId), .tool(drcBId), layout: drcBLayout, tools: drcBTools)
-check(drc8.verdict == .blocked(.invalidEnd) && drc8.rails.isEmpty, "DR-S1 (8): blocked(.invalidEnd) で、レールは空")
-
-print("-- DR-S1 不変条件（全シナリオ）")
-var drcNewProblemLabels: [String] = []
-var drcReevalLabels: [String] = []
-var drcNondeterministic: [String] = []
-for scenario in drcScenarios {
-    if !scenario.plan.rails.isEmpty {
-        if !drcNoNewProblems(scenario.plan.rails, layout: scenario.layout, tools: scenario.tools) {
-            drcNewProblemLabels.append(scenario.label)
-        }
-        let reevaluated = LinePlanner.evaluateConnection(rails: scenario.plan.rails, from: scenario.from, to: scenario.to,
-                                                         layout: scenario.layout, tools: scenario.tools,
-                                                         nodeId: drcNodeId, lithoClass: drcLitho)
-        if reevaluated != scenario.plan.verdict { drcReevalLabels.append(scenario.label) }
-    }
-    let again = LinePlanner.planConnection(from: scenario.from, to: scenario.to, layout: scenario.layout,
-                                           tools: scenario.tools, nodeId: drcNodeId, lithoClass: drcLitho)
-    if again != scenario.plan { drcNondeterministic.append(scenario.label) }
-}
-check(drcNewProblemLabels.isEmpty,
-      "DR-S1: 全シナリオで、計画を足した後の LayoutAnalysis に足す前に無い問題が出ない（該当 \(drzList(drcNewProblemLabels))）")
-check(drcReevalLabels.isEmpty,
-      "DR-S1: レールのある計画は、evaluateConnection を計画のレールで呼び直すと同じ判定（該当 \(drzList(drcReevalLabels))）")
-check(drcNondeterministic.isEmpty,
-      "DR-S1: 同じ入力で 2 回呼ぶと同じ計画と判定（決定性。該当 \(drzList(drcNondeterministic))）")
-
-print("-- DR-S1 端の決め方（resolveConnectEnd）")
-let drcEndB: LinePlanner.ConnectEnd? = LinePlanner.ConnectEnd.tool(drcBId)
-let drcEndOnB = LinePlanner.resolveConnectEnd(at: drcBOrigin, role: .end, from: LinePlanner.ConnectEnd.tool(drcA.id),
-                                              layout: drcBLayout, tools: drcBTools)
-let drcEndBesideB = LinePlanner.resolveConnectEnd(at: GridPoint(x: 8, y: 10), role: .end,
-                                                  from: LinePlanner.ConnectEnd.tool(drcA.id),
-                                                  layout: drcBLayout, tools: drcBTools)
-check(drcEndOnB == drcEndB && drcEndBesideB == drcEndB,
-      "DR-S1 端: 終点は装置のフットプリントでも外周 1 セル（脇）でもその装置")
-let drcEndOwn = LinePlanner.resolveConnectEnd(at: drcBOrigin, role: .end, from: LinePlanner.ConnectEnd.tool(drcBId),
-                                              layout: drcBLayout, tools: drcBTools)
-check(drcEndOwn != drcEndB, "DR-S1 端: 始点の装置そのものは終点にならない")
-let drcEndRail: LinePlanner.ConnectEnd? = LinePlanner.ConnectEnd.rail(drc2S)
-let drcEndOnRail = LinePlanner.resolveConnectEnd(at: drc2S, role: .end, from: LinePlanner.ConnectEnd.tool(drcBId),
-                                                 layout: drcBLayout, tools: drcBTools)
-let drcEndNearRail = LinePlanner.resolveConnectEnd(at: GridPoint(x: 7, y: 14), role: .end,
-                                                   from: LinePlanner.ConnectEnd.tool(drcBId),
-                                                   layout: drcBLayout, tools: drcBTools)
-check(drcEndOnRail == drcEndRail && drcEndNearRail == drcEndRail,
-      "DR-S1 端: 終点はレールのセル、または 1 セル以内の合流できるレール")
-if let drc1After = drcApplied(drc1.rails, layout: drcLayout0, tools: drcInstalled0) {
-    // (1) を足した後の S は分岐なので、始点は 4 近傍の直線・角（y → x の順で最初＝北隣 (15,9)）へ寄せる
-    let snapped = LinePlanner.resolveConnectEnd(at: drc1S, role: .start, from: nil, layout: drc1After, tools: drcInstalled0)
-    let expected: LinePlanner.ConnectEnd? = LinePlanner.ConnectEnd.rail(GridPoint(x: 15, y: 9))
-    check(snapped == expected, "DR-S1 端: 始点のレールが分岐なら 4 近傍の直線・角（y → x の順）へ寄せる")
-} else {
-    check(false, "DR-S1 端: (1) の計画のレールを仮のレイアウトに敷ける")
-}
-
-print("-- DR-S1 確定 → 取消（applyRailPlan → makeBuildRecord(kind: .connect) → undoBuild）")
-for (label, plan, committed) in [("(2)", drc2, drc2Committed), ("(3)", drc3, drc3Committed)] {
-    let record = Engine.makeBuildRecord(before: drcB, after: committed, toolId: nil, kind: .connect)
-    let railsOnly: Bool = record.kind == BuildRecord.Kind.connect && record.tool == nil
-    let cellsMatch: Bool = record.newRails.count == plan.newCellCount
-    let expectedYen = Double(plan.newCellCount) * Engine.railCellCostYen
-    let paid = drcB.cashYen - committed.cashYen
-    let yenMatch: Bool = abs(paid - record.railYen) < drYenTolerance && abs(record.railYen - expectedYen) < drYenTolerance
-    check(railsOnly && cellsMatch && yenMatch,
-          "DR-S1 \(label): 記録はレールだけの段（kind .connect・装置なし）で、新設 \(plan.newCellCount) セル × 200 万円")
-    var undone = committed
-    let failure = Engine.undoBuild(state: &undone, record: record)
-    let diff = drBookDiff(undone, drcB)
-    check(failure == nil && diff.isEmpty,
-          "DR-S1 \(label): undoBuild で確定前に戻る（所持金・レール・paidRailPoints が一致。差 \(diff.isEmpty ? "なし" : diff.joined(separator: "・"))）")
-}
-
-print("-- DR-S1 フロー型搬送で本当に流れるか（確定後に 30 分セッション相当の tick）")
-for (label, committed) in [("(2)", drc2Committed), ("(3)", drc3Committed)] {
-    var run = committed
-    let completedBefore = run.stats.completedLots
-    for _ in 0..<1_800 { Engine.tick(state: &run, dtRealSeconds: 1.0) }
-    let busy = run.fab.placed.first(where: { $0.id == drcBId })?.busyEMA ?? 0
-    print("  \(label): B の busyEMA \(num(busy, 4))  完了ロット +\(run.stats.completedLots - completedBefore)")
-    check(busy > 0, "DR-S1 \(label): 確定後の tick で B がロットを処理する（busyEMA > 0）")
-    check(!Engine.isSimDeadlocked(state: run), "DR-S1 \(label): 確定後の tick でデッドロックにならない")
-}
-
-print("-- DR-S1 性能（\(drcA.modelId) → 初期フロアの全空き床に置いた D1）")
-let drcPerfId = UUID(uuidString: "00000000-0000-0000-0000-0000000D0CFF")!
-var drcPerfCount = 0
-var drcPerfVerdicts: [String: Int] = [:]
-var drcPerfInvariantFailures: [String] = []
-for y in 0..<s2Height {
-    for x in 0..<s2Width {
-        let origin = GridPoint(x: x, y: y)
-        guard let ghost = drcLayout0.placed(ToolInstance(instance: EquipmentInstance(id: drcPerfId, modelId: "D1")),
-                                            origin: origin, rotation: 0, among: drcInstalled0)
-        else { continue }
-        let tools = drcInstalled0 + [ghost]
-        let plan = drcPlan(.tool(drcA.id), .tool(drcPerfId), layout: drcLayout0, tools: tools)
-        drcPerfCount += 1
-        let key: String
-        switch plan.verdict {
-        case .blocked(let block):
-            switch block {
-            case .noRoute: key = "blocked(noRoute)"
-            case .unconnected: key = "blocked(unconnected)"
-            case .noDestination: key = "blocked(noDestination)"
-            case .invalidEnd: key = "blocked(invalidEnd)"
-            }
-        case .flowsWithNote(.outOfOrder): key = "outOfOrder"
-        default: key = drcVerdictText(plan.verdict)
-        }
-        drcPerfVerdicts[key, default: 0] += 1
-        if !plan.rails.isEmpty {
-            let reevaluated = LinePlanner.evaluateConnection(rails: plan.rails, from: plan.from, to: plan.to,
-                                                             layout: drcLayout0, tools: tools,
-                                                             nodeId: drcNodeId, lithoClass: drcLitho)
-            if reevaluated != plan.verdict || !drcNoNewProblems(plan.rails, layout: drcLayout0, tools: tools) {
-                drcPerfInvariantFailures.append("(\(x),\(y))")
-            }
-        }
-    }
-}
-print("  置ける空き床 \(drcPerfCount) か所  判定: " + drcPerfVerdicts.sorted { $0.key < $1.key }.map { "\($0.key) \($0.value)" }.joined(separator: "・"))
-check(drcPerfCount > 0 && drcPerfInvariantFailures.isEmpty,
-      "DR-S1 性能: 全空き床（\(drcPerfCount) か所）で、問題が増えず、evaluateConnection の呼び直しが同じ判定（該当 \(drzList(drcPerfInvariantFailures))）")
-let drcSorted = drcTimes.sorted()
-let drcMedianMs = drcSorted.isEmpty ? 0 : drcSorted[drcSorted.count / 2] * 1000
-let drcMaxMs = (drcSorted.last ?? 0) * 1000
-print("  planConnection \(drcSorted.count) 回（シナリオ (1)〜(8) を含む）: 中央値 \(num(drcMedianMs, 1)) ms・最大 \(num(drcMaxMs, 1)) ms（目安：中央値 15 ms 以下・最大 88.7 ms 以下。判定は最大 250 ms 以下）")
-check(drcMaxMs <= 250, "DR-S1 性能: planConnection の最大 \(num(drcMaxMs, 1)) ms ≤ 250 ms")
-
-Engine.excursionRandomUnit = drcSavedExcursionRandom
-Engine.eventRandomUnit = drcSavedEventRandom
-
-// MARK: - DR-S2: 手動レールの下書き → 確定（trackDRAG S2、design/connect-drag-plan-2026-12-07.md §3・§4.2）
-
-print("== DR-S2. 手動レールの下書き → 確定（LinePlanner.draftRailCells／Engine.applyRailPlan） ==")
-// 土台はテンプレートの初期状態（s2Tut）。tick は回さないので、異常の抽選・市場イベントの固定は要らない
-let drdBase = s2Tut
-guard let drdLayout = drdBase.fab.layout else { fail("DR-S2: 初期状態にレイアウトが無い") }
-let drdTools = drdBase.fab.placed
-
-/// セルの形（位置・向き・種類）。既存レール由来のセルは占有ロットの欄を比べない
-func drdShape(_ cell: RailCell?) -> String {
-    guard let cell else { return "なし" }
-    return "\(cell.point.x),\(cell.point.y),\(cell.direction.rawValue),\(cell.kind.rawValue)"
-}
-
-/// レールが無く、レールを置ける（購入済み・装置／固定設備と重ならない）セル
-func drdFree(_ p: GridPoint) -> Bool {
-    drdLayout.railIndex[p] == nil && drdLayout.railPlacementError(at: p, among: drdTools) == nil
-}
-
-// 1 本目：東向きに 4 セル（x..x+3, y）。2 本目：1 本目の 2 セル目 (x+1, y) から南へ 1 セル
-var drdOrigin: GridPoint? = nil
-drdRunScan: for y in 1..<(s2Height - 1) {
-    for x in 1..<(s2Width - 4) {
-        let run = (0..<4).map { GridPoint(x: x + $0, y: y) }
-        if run.allSatisfy({ drdFree($0) }) && drdFree(GridPoint(x: x + 1, y: y + 1)) {
-            drdOrigin = GridPoint(x: x, y: y)
-            break drdRunScan
-        }
-    }
-}
-guard let drdO = drdOrigin else { fail("DR-S2: 初期フロアに 4 セルの空きの列が無い") }
-let drdStroke1 = (0..<4).map { GridPoint(x: drdO.x + $0, y: drdO.y) }
-let drdJoint = GridPoint(x: drdO.x + 1, y: drdO.y)
-let drdStroke2 = [drdJoint, GridPoint(x: drdO.x + 1, y: drdO.y + 1)]
-
-// 既存レールから出るストローク：戻りレーン（x=15 を南下する直線）のセルから西へ 2 セル。1・2 本目と行を重ねない
-var drdLaneStart: GridPoint? = nil
-for y in 1..<(s2Height - 1) where y != drdO.y && y != drdO.y + 1 {
-    let start = GridPoint(x: 15, y: y)
-    guard let lane = drdLayout.railIndex[start], lane.kind == .straight, lane.direction == .south,
-          drdFree(GridPoint(x: 14, y: y)), drdFree(GridPoint(x: 13, y: y)) else { continue }
-    drdLaneStart = start
-    break
-}
-guard let drdLane = drdLaneStart else { fail("DR-S2: 戻りレーンの直線で、西に 2 セルの空きがあるセルが無い") }
-let drdLaneStroke = [drdLane, GridPoint(x: 14, y: drdLane.y), GridPoint(x: 13, y: drdLane.y)]
-print("  1 本目 (\(drdO.x),\(drdO.y))→東 4 セル、2 本目 (\(drdJoint.x),\(drdJoint.y))→南、既存レールから (\(drdLane.x),\(drdLane.y))→西")
-
-print("-- DR-S2-1. 1 本のストロークは今の plannedRailCells と同じ")
-let drd1 = LinePlanner.draftRailCells(strokes: [drdStroke1], layout: drdLayout, tools: drdTools)
-check(drd1.cells == LinePlanner.plannedRailCells(stroke: drdStroke1, layout: drdLayout)
-        && drd1.blocked.isEmpty && drd1.newCount == 4,
-      "DR-S2-1: 空き床の 1 本は plannedRailCells と同じセル（新設 4、敷けないセルなし）")
-let drdLaneOnly = LinePlanner.draftRailCells(strokes: [drdLaneStroke], layout: drdLayout, tools: drdTools)
-check(drdLaneOnly.cells == LinePlanner.plannedRailCells(stroke: drdLaneStroke, layout: drdLayout)
-        && drdLaneOnly.newCount == 2
-        && drdShape(drdLaneOnly.cells.first(where: { $0.point == drdLane }))
-            == drdShape(RailCell(point: drdLane, direction: .south, kind: .branch)),
-      "DR-S2-1: 既存レールから出る 1 本も plannedRailCells と同じ（始点は向きを変えず分岐に、新設 2）")
-
-print("-- DR-S2-2. 2 本目が 1 本目の途中から直交に出る")
-let drd2 = LinePlanner.draftRailCells(strokes: [drdStroke1, drdStroke2], layout: drdLayout, tools: drdTools)
-let drd2Joint = drd2.cells.filter { $0.point == drdJoint }
-check(drd2Joint == [RailCell(point: drdJoint, direction: .east, kind: .branch)]
-        && drd2.cells.count == 5 && drd2.newCount == 5,
-      "DR-S2-2: 1 本目のそのセルが分岐になる（向きは東のまま、セルは 1 回だけ。計 5 セル・新設 5）")
-let drd2Alone = LinePlanner.plannedRailCells(stroke: drdStroke2, layout: drdLayout)
-check(drd2Alone.first(where: { $0.point == drdJoint })?.kind == .straight,
-      "DR-S2-2: 対照：2 本目だけを元のレイアウトで変換すると分岐にならない（作業用のレイアウトに順に足している確認）")
-
-print("-- DR-S2-3. 置けないセル")
-var drdBlockedPair: (free: GridPoint, blocked: GridPoint)? = nil
-drdBlockedScan: for tool in drdTools {
-    for cell in drdLayout.cells(of: tool).sorted(by: { ($0.y, $0.x) < ($1.y, $1.x) }) {
-        for d in RailDirection.ordered where drdFree(cell.moved(d)) {
-            drdBlockedPair = (free: cell.moved(d), blocked: cell)
-            break drdBlockedScan
-        }
-    }
-}
-guard let drdPair = drdBlockedPair else { fail("DR-S2-3: 空き床に接する装置のセルが無い") }
-let drd3 = LinePlanner.draftRailCells(strokes: [[drdPair.free, drdPair.blocked]], layout: drdLayout, tools: drdTools)
-check(drd3.blocked == [drdPair.blocked] && drd3.cells.map { $0.point } == [drdPair.free] && drd3.newCount == 1,
-      "DR-S2-3: 装置に重なるセルは blocked に入り、cells と新設セル数に入らない")
-
-print("-- DR-S2-4. 1 セルのタップ")
-let drd4Tap = LinePlanner.draftRailCells(strokes: [[drdStroke1[0]]], layout: drdLayout, tools: drdTools)
-let drd4OnRail = LinePlanner.draftRailCells(strokes: [[drdLane]], layout: drdLayout, tools: drdTools)
-let drd4OnDraft = LinePlanner.draftRailCells(strokes: [drdStroke1, [drdStroke1[2]]], layout: drdLayout, tools: drdTools)
-check(drd4Tap.cells == [RailCell(point: drdStroke1[0], direction: .east, kind: .straight)] && drd4Tap.newCount == 1
-        && drd4OnRail.cells.isEmpty && drd4OnDraft.cells == drd1.cells,
-      "DR-S2-4: 空きセルのタップは東向きの直線 1 セル、既存レール・下書きのセルのタップは何も変えない")
-
-print("-- DR-S2-5. 消しゴムで下書きから外したセル")
-let drdErasedPoint = drdStroke1[3]
-let drd5 = LinePlanner.draftRailCells(strokes: [drdStroke1, drdStroke2], layout: drdLayout, tools: drdTools,
-                                      erased: [[drdErasedPoint], []])
-check(!drd5.cells.contains { $0.point == drdErasedPoint } && drd5.cells.count == 4 && drd5.newCount == 4,
-      "DR-S2-5: erased のセルは下書きから外れ、ほかのセルは残る（4 セル・新設 4）")
-
-print("-- DR-S2-6. 総額が所持金を超える下書きは 1 セルも敷かない")
-let drdAll = LinePlanner.draftRailCells(strokes: [drdLaneStroke, drdStroke1, drdStroke2], layout: drdLayout, tools: drdTools)
-let drdTotal = Double(drdAll.newCount) * Engine.railCellCostYen
-print("  下書き 3 本：\(drdAll.cells.count) セル（新設 \(drdAll.newCount)）総額 \(num(drdTotal, 0)) 円")
-var drdPoor = drdBase
-drdPoor.cashYen = drdTotal - 1
-let drdPoorBefore = drdPoor
-let drdPoorApplied = Engine.applyRailPlan(state: &drdPoor, rails: drdAll.cells)
-check(!drdPoorApplied && drBookDiff(drdPoor, drdPoorBefore).isEmpty
-        && drdPoor.stats.railCellsBuilt == drdPoorBefore.stats.railCellsBuilt,
-      "DR-S2-6: 総額 − 1 円では applyRailPlan が false で、所持金・レール・paidRailPoints・railCellsBuilt が変わらない")
-// 対照：旧 commitStroke の「セルごとに setRail」なら、同じ所持金で一部だけ敷かれていた
-var drdOldWay = drdPoorBefore
-var drdOldLaid = 0
-for cell in drdAll.cells where drdLayout.railIndex[cell.point] == nil {
-    if Engine.setRail(state: &drdOldWay, cell: cell) { drdOldLaid += 1 }
-}
-check(drdOldLaid > 0 && drdOldLaid < drdAll.newCount,
-      "DR-S2-6: 対照：旧方式（セルごとの setRail）なら同じ所持金で \(drdOldLaid)/\(drdAll.newCount) セルだけ敷かれていた")
-
-print("-- DR-S2-7. 確定 → 記録（kind .manualRails）→ 取消")
-var drdRich = drdBase
-drdRich.cashYen = drdTotal + 5_000_000
-let drdBefore = drdRich
-check(Engine.applyRailPlan(state: &drdRich, rails: drdAll.cells), "DR-S2-7: 所持金が足りれば下書き全部を確定できる")
-let drdRecord = Engine.makeBuildRecord(before: drdBefore, after: drdRich, toolId: nil, kind: .manualRails)
-let drdPaid = drdBefore.cashYen - drdRich.cashYen
-check(drdRecord.kind == BuildRecord.Kind.manualRails && drdRecord.tool == nil
-        && drdRecord.newRails.count == drdAll.newCount
-        && abs(drdRecord.railYen - drdTotal) < drYenTolerance && abs(drdPaid - drdTotal) < drYenTolerance,
-      "DR-S2-7: 記録はレールだけの段（kind .manualRails・装置なし）で、新設 \(drdAll.newCount) セル × 200 万円を払った")
-check(drdRecord.rewrittenBefore.map { drdShape($0) } == [drdShape(RailCell(point: drdLane, direction: .south, kind: .straight))]
-        && drdRecord.rewrittenAfter.map { drdShape($0) } == [drdShape(RailCell(point: drdLane, direction: .south, kind: .branch))],
-      "DR-S2-7: 既存レールを分岐に変えたセルは描き替えとして記録される（前：直線・後：分岐）")
-var drdUndone = drdRich
-let drdUndoFailure = Engine.undoBuild(state: &drdUndone, record: drdRecord)
-let drdUndoDiff = drBookDiff(drdUndone, drdBefore)
-check(drdUndoFailure == nil && drdUndoDiff.isEmpty,
-      "DR-S2-7: undoBuild で確定前に戻る（所持金・レール・paidRailPoints が一致。差 \(drdUndoDiff.isEmpty ? "なし" : drdUndoDiff.joined(separator: "・"))）")
-check(drdShape(drdUndone.fab.layout?.railIndex[drdLane]) == drdShape(RailCell(point: drdLane, direction: .south, kind: .straight)),
-      "DR-S2-7: 下書きが分岐に変えた既存セルも、確定前の種類（直線）に戻る")
-
-print("-- DR-S2-8. railCellsBuilt とマイルストーン「初めてのレール敷設」")
-check(drdRich.stats.railCellsBuilt == drdBefore.stats.railCellsBuilt + drdAll.newCount,
-      "DR-S2-8: railCellsBuilt は確定した新設セル数（\(drdAll.newCount)）だけ増える")
-check(drdBase.stats.railCellsBuilt == s2Tut.stats.railCellsBuilt && drRailShapes(drdBase) == drRailShapes(s2Tut)
-        && r2Achieved("first_rail", drdRich)
-        && (drdBefore.stats.railCellsBuilt > 0 || !r2Achieved("first_rail", drdBefore)),
-      "DR-S2-8: 下書きの間は state もレールも変わらず、first_rail は確定で成立する")
+try? fileManager.removeItem(at: tempRoot)
 
 print("HEADLESS CHECK PASSED")
