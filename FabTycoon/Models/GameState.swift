@@ -1,7 +1,7 @@
 import Foundation
 
 struct GameState: Codable, Equatable {
-    static let currentSchemaVersion = 5
+    static let currentSchemaVersion = 6
 
     var schemaVersion: Int
     var cashYen: Double

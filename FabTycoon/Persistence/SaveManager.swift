@@ -84,6 +84,7 @@ struct SaveManager {
 
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
+        decoder.userInfo[.requiresFloorCenters] = originalVersion >= 6
         guard var state = try? decoder.decode(GameState.self, from: data) else { return nil }
 
         lastLoadedOriginalVersion = originalVersion
@@ -106,6 +107,8 @@ struct SaveManager {
                     state.fab.sim = core.snapshot()
                 }
             }
+            // Position decoders convert legacy origins while retaining their grid projection
+            // for v4 rail recovery. v5 links and in-flight reservations are already current.
             state.schemaVersion = GameState.currentSchemaVersion
         }
         return state

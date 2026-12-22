@@ -863,7 +863,7 @@ enum Engine {
             guard let tool = installedById[snapshot.tools[index].id] else { continue }
             knownIds.insert(tool.id)
             snapshot.tools[index].level = tool.level
-            snapshot.tools[index].origin = tool.origin
+            snapshot.tools[index].center = tool.center
             snapshot.tools[index].rotation = tool.rotation
             snapshot.tools[index].mirrored = tool.mirrored
         }
@@ -1195,13 +1195,20 @@ enum Engine {
     /// 設置中の装置を移動する。ポートのロットはストッカーへ手運びし（収まらなければ移動不可）、ポートは空になる
     @discardableResult
     static func movePlacedTool(state: inout GameState, toolId: UUID, origin: GridPoint, rotation: Int) -> Bool {
+        guard let tool = state.fab.placed.first(where: { $0.id == toolId }) else { return false }
+        let center = FloorPoint(origin: origin, size: FloorLayout.footprintSize(modelId: tool.modelId, rotation: rotation))
+        return movePlacedTool(state: &state, toolId: toolId, center: center, rotation: rotation)
+    }
+
+    @discardableResult
+    static func movePlacedTool(state: inout GameState, toolId: UUID, center: FloorPoint, rotation: Int) -> Bool {
         guard let layout = state.fab.layout,
               let index = state.fab.placed.firstIndex(where: { $0.id == toolId })
         else { return false }
         let current = state.fab.placed[index]
-        if current.origin == origin && current.rotation == rotation { return true }
+        if current.center == center && current.rotation == rotation { return true }
         let others = state.fab.placed.filter { $0.id != toolId }
-        guard var moved = layout.placed(current, origin: origin, rotation: rotation, among: others),
+        guard var moved = layout.placed(current, center: center, rotation: rotation, among: others),
               evacuatePortLots(state: &state, toolId: toolId)
         else { return false }
         moved.ports = moved.ports.map { _ in LoadPort(lotId: nil) }
@@ -2872,12 +2879,12 @@ struct BuildRecord: Equatable {
 
 enum BuildToolChange: Equatable {
     /// 購入して置いた。priceYen は実際に払った額（割引後）。memoBefore/After は現場ノート用の記録の前後
-    case purchased(toolId: UUID, priceYen: Double, level: Int, origin: GridPoint, rotation: Int,
+    case purchased(toolId: UUID, priceYen: Double, level: Int, center: FloorPoint, rotation: Int,
                    memoBefore: Double?, memoAfter: Double?)
     /// 倉庫から置いた
-    case fromStorage(toolId: UUID, origin: GridPoint, rotation: Int)
+    case fromStorage(toolId: UUID, center: FloorPoint, rotation: Int)
     /// 設置中の装置を動かした
-    case moved(toolId: UUID, fromOrigin: GridPoint, fromRotation: Int, origin: GridPoint, rotation: Int)
+    case moved(toolId: UUID, fromCenter: FloorPoint, fromRotation: Int, center: FloorPoint, rotation: Int)
 
     var toolId: UUID {
         switch self {
@@ -2888,11 +2895,11 @@ enum BuildToolChange: Equatable {
     }
 
     /// 確定後の位置・回転（照合に使う）
-    var placedAt: (origin: GridPoint, rotation: Int) {
+    var placedAt: (center: FloorPoint, rotation: Int) {
         switch self {
-        case .purchased(_, _, _, let origin, let rotation, _, _): return (origin, rotation)
-        case .fromStorage(_, let origin, let rotation): return (origin, rotation)
-        case .moved(_, _, _, let origin, let rotation): return (origin, rotation)
+        case .purchased(_, _, _, let center, let rotation, _, _): return (center, rotation)
+        case .fromStorage(_, let center, let rotation): return (center, rotation)
+        case .moved(_, _, _, let center, let rotation): return (center, rotation)
         }
     }
 }
@@ -2905,7 +2912,7 @@ struct BuildUndoPlan: Equatable {
         case refundAndRemove(priceYen: Double)
         /// 倉庫へ（代金は戻らない）
         case toStorage
-        case moveBack(origin: GridPoint, rotation: Int)
+        case moveBack(center: FloorPoint, rotation: Int)
     }
     let toolAction: ToolAction
     let linkRefundYen: Double
@@ -2944,18 +2951,18 @@ extension Engine {
         var tool: BuildToolChange?
         if let toolId, let placed = after.fab.placed.first(where: { $0.id == toolId }) {
             if let old = before.fab.placed.first(where: { $0.id == toolId }) {
-                if old.origin != placed.origin
+                if old.center != placed.center
                     || normalizedRotation(old.rotation) != normalizedRotation(placed.rotation) {
-                    tool = .moved(toolId: toolId, fromOrigin: old.origin, fromRotation: old.rotation,
-                                  origin: placed.origin, rotation: placed.rotation)
+                    tool = .moved(toolId: toolId, fromCenter: old.center, fromRotation: old.rotation,
+                                  center: placed.center, rotation: placed.rotation)
                 }
             } else if before.fab.storedEquipment.contains(where: { $0.id == toolId }) {
-                tool = .fromStorage(toolId: toolId, origin: placed.origin, rotation: placed.rotation)
+                tool = .fromStorage(toolId: toolId, center: placed.center, rotation: placed.rotation)
             } else {
                 // buyAndPlace は課金額と同じ額を totalInvestedYen に足す。レールは数えないので、差が装置代の実績
                 tool = .purchased(toolId: toolId,
                                   priceYen: after.subsidy.totalInvestedYen - before.subsidy.totalInvestedYen,
-                                  level: placed.level, origin: placed.origin, rotation: placed.rotation,
+                                  level: placed.level, center: placed.center, rotation: placed.rotation,
                                   memoBefore: before.stats.noteTriggerMemo[notBottleneckMemoKey],
                                   memoAfter: after.stats.noteTriggerMemo[notBottleneckMemoKey])
             }
@@ -2981,7 +2988,7 @@ extension Engine {
                 return .failure(.toolMissing)
             }
             let at = change.placedAt
-            guard placed.origin == at.origin,
+            guard placed.center == at.center,
                   normalizedRotation(placed.rotation) == normalizedRotation(at.rotation)
             else { return .failure(.toolMoved) }
             current = placed
@@ -2991,8 +2998,8 @@ extension Engine {
             let affected = record.linksBefore + record.linksAfter
             let current = layout.links.filter { link in affected.contains { $0.from == link.from && $0.to == link.to } }
             guard Set(current) == Set(record.linksAfter), record.linksBefore.allSatisfy({
-                !layout.footprint(of: $0.from, tools: state.fab.placed).isEmpty &&
-                !layout.footprint(of: $0.to, tools: state.fab.placed).isEmpty
+                layout.center(of: $0.from, tools: state.fab.placed) != nil &&
+                layout.center(of: $0.to, tools: state.fab.placed) != nil
             }) else { return .failure(.linksChanged) }
         }
         // 装置の扱い
@@ -3008,12 +3015,12 @@ extension Engine {
             action = (expired || upgraded || granted) ? .toStorage : .refundAndRemove(priceYen: price)
         case .fromStorage?:
             action = .toStorage
-        case .moved(_, let fromOrigin, let fromRotation, _, _)?:
+        case .moved(_, let fromCenter, let fromRotation, _, _)?:
             guard let tool = current, let layout = state.fab.layout else { return .failure(.toolMoved) }
             let others = state.fab.placed.filter { $0.id != tool.id }
-            guard layout.placed(tool, origin: fromOrigin, rotation: fromRotation, among: others) != nil
+            guard layout.placed(tool, center: fromCenter, rotation: fromRotation, among: others) != nil
             else { return .failure(.toolMoved) }
-            action = .moveBack(origin: fromOrigin, rotation: fromRotation)
+            action = .moveBack(center: fromCenter, rotation: fromRotation)
         }
         return .success(BuildUndoPlan(toolAction: action, linkRefundYen: record.linkYen))
     }
@@ -3047,9 +3054,9 @@ extension Engine {
                 else { return .stockerFull }
             case .toStorage:
                 guard detachEquipment(state: &working, instanceId: change.toolId) else { return .stockerFull }
-            case .moveBack(let origin, let rotation):
+            case .moveBack(let center, let rotation):
                 // 置けることは照合済みなので、失敗はポートのロットをストッカーへ移せない時だけ
-                guard movePlacedTool(state: &working, toolId: change.toolId, origin: origin, rotation: rotation)
+                guard movePlacedTool(state: &working, toolId: change.toolId, center: center, rotation: rotation)
                 else { return .stockerFull }
             }
         }

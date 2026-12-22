@@ -117,8 +117,8 @@ check(state.market.gameTimeMinutes == marketMinutesBeforeOffline, "オフライ�
 check(state.stats.playSeconds == playSecondsBeforeOffline, "オフライン前後でプレイ時間（stats.playSeconds）が変わらない")
 
 // 0.2.0: スキーマ・バランス定数
-print("== 0.2.0. スキーマ・バランス定数（schemaVersion 5） ==")
-check(GameState.initial().schemaVersion == 5, "新規ゲームの schemaVersion は 5")
+print("== 0.2.0. スキーマ・バランス定数（schemaVersion 6） ==")
+check(GameState.initial().schemaVersion == 6, "新規ゲームの schemaVersion は 6")
 check(Catalog.node(id: "n28")?.learnWafers == 6_000, "28nm の learnWafers は 6,000")
 check(Engine.marketCycleMinutes == 90_000, "市況周期は 90,000 ゲーム内分")
 check(Engine.walkStep == 0.02, "ランダムウォーク幅は ±2%")
@@ -221,7 +221,7 @@ writeObject(v1Object, to: v1Dir.appendingPathComponent(SaveManager.fileName))
 var v1Manager = SaveManager(directory: v1Dir)
 let v1Loaded = v1Manager.load()
 check(v1Loaded != nil, "v1 セーブを読み込める")
-check(v1Loaded?.schemaVersion == 5, "v1 セーブは schemaVersion 5 に移行される")
+check(v1Loaded?.schemaVersion == 6, "v1 セーブは schemaVersion 6 に移行される")
 check(v1Manager.lastLoadedOriginalVersion == 1, "v1 セーブの元バージョンは 1")
 
 // schemaVersion キー自体が無いセーブ
@@ -555,7 +555,7 @@ let v2Pending = loadV2Fixture("v2-pending") { subsidy in
     subsidy.removeValue(forKey: "pendingGrantAt")
 }
 guard let v2PendingState = v2Pending else { fail("審査中の v2 セーブを読み込めない") }
-check(v2PendingState.schemaVersion == 5, "v2 セーブは schemaVersion 5 に移行される")
+check(v2PendingState.schemaVersion == 6, "v2 セーブは schemaVersion 6 に移行される")
 let v2PendingOffset = v2PendingState.subsidy.pendingGrantAt.map { $0.timeIntervalSince(beforeV2PendingLoad) }
 print("  交付予定: 読み込みの \(num(v2PendingOffset ?? -1, 1))秒後")
 check(v2PendingOffset.map { abs($0 - 360) <= 10 } == true, "残り60ゲーム時間は実360秒後の交付予定に移る")
@@ -724,7 +724,7 @@ writeObject(v3Object, to: v3Dir.appendingPathComponent(SaveManager.fileName))
 var v3Manager = SaveManager(directory: v3Dir)
 let v3Loaded = v3Manager.load()
 check(v3Loaded != nil, "v3 セーブを読み込める")
-check(v3Loaded?.schemaVersion == 5, "v3 セーブは schemaVersion 5 に移行される")
+check(v3Loaded?.schemaVersion == 6, "v3 セーブは schemaVersion 6 に移行される")
 check(v3Loaded?.fab.currentNodeId == "n28", "v3 セーブの現在ノードは n28")
 
 // 0.6.0: 歩留まり異常の原因究明
@@ -880,7 +880,7 @@ let v3ExcLoaded = v3ExcManager.load()
 check(v3ExcLoaded != nil, "0.5.0 形式のセーブ（異常フィールドなし）を読み込める")
 check(v3ExcLoaded?.activeExcursion == nil, "旧セーブでは異常なし")
 check(v3ExcLoaded?.stats.excursionsResolved == 0, "旧セーブの解決数は 0")
-check(v3ExcLoaded?.schemaVersion == 5, "schemaVersion は 5 に移行される（異常フィールドなしでも読める）")
+check(v3ExcLoaded?.schemaVersion == 6, "schemaVersion は 6 に移行される（異常フィールドなしでも読める）")
 
 try? fileManager.removeItem(at: tempRoot)
 
@@ -1325,7 +1325,7 @@ check(p3RingReport.lineJammed && p3RingReport.extrapolatedNetYen == 0 && p3RingR
 check(p3Ring.cashYen == p3RingCashBefore, "P3: デッドロック時は資金が増えない")
 check(SimCore(state: p3Ring, snapshot: p3Snapshot(p3Ring)).isDeadlocked, "P3: 保存された sim はデッドロック状態のまま")
 
-print("== P3. v3 → v5 移行 ==")
+print("== P3. v3 → v6 移行 ==")
 var p3V3 = GameState.initial()
 p3V3.cashYen = 100_000_000_000
 let p3ThroughputDone = completeResearch(&p3V3, "throughput_1", startAt: t0)
@@ -1358,7 +1358,7 @@ p3MigObject["schemaVersion"] = 3
 writeObject(p3MigObject, to: p3MigDir.appendingPathComponent(SaveManager.fileName))
 var p3MigManager = SaveManager(directory: p3MigDir)
 guard let p3Migrated = p3MigManager.load() else { fail("P3: v3 セーブを読み込めない") }
-check(p3Migrated.schemaVersion == 5, "P3: v3 セーブは schemaVersion 5 に移行される")
+check(p3Migrated.schemaVersion == 6, "P3: v3 セーブは schemaVersion 6 に移行される")
 check(p3MigManager.lastLoadedOriginalVersion == 3, "P3: 移行元のバージョンは 3")
 check(p3Migrated.cashYen == 12_345_678_901, "P3: 資金を保持")
 check(p3Migrated.research.completedIds == p3V3.research.completedIds
@@ -1412,7 +1412,7 @@ print("P3 移行後の定常（直接リンク搬送）: スループット \(nu
 check(p3MigThroughput >= 7.917 * 0.915,
       "P3: 移行後の定常スループット \(num(p3MigThroughput, 3)) WPH が P2 実測 7.917 の 91.5% 以上")
 
-print("== P3. v5 ラウンドトリップ ==")
+print("== P3. v6 ラウンドトリップ ==")
 var p3RtSim = SimCore(state: p3Base, snapshot: p3BaseSnapshot)
 for _ in 0..<(600 * 60) { p3RtSim.step() }
 var p3Rt = p3Base
@@ -1420,12 +1420,12 @@ p3Rt.fab.placed = p3RtSim.tools
 p3Rt.fab.sim = p3RtSim.snapshot()
 let p3RtData = try? JSONEncoder().encode(p3Rt)
 let p3RtDecoded = p3RtData.flatMap { try? JSONDecoder().decode(GameState.self, from: $0) }
-check(p3RtDecoded == p3Rt, "P3: ロットの流れている v5 の GameState がエンコード→デコードで完全一致")
+check(p3RtDecoded == p3Rt, "P3: ロットの流れている v6 の GameState がエンコード→デコードで完全一致")
 let p3RtDir = makeDirectory("p3-v4-roundtrip")
 var p3RtManager = SaveManager(directory: p3RtDir)
 do { try p3RtManager.save(p3Rt) } catch { fail("P3: v4 セーブを保存できない: \(error)") }
 let p3RtLoaded = p3RtManager.load()
-check(p3RtLoaded?.schemaVersion == 5 && p3RtManager.lastLoadedOriginalVersion == 5, "P3: v5 セーブは再移行されない")
+check(p3RtLoaded?.schemaVersion == 6 && p3RtManager.lastLoadedOriginalVersion == 6, "P3: v6 セーブは再移行されない")
 check(p3RtLoaded?.fab.sim?.lots.count == p3Snapshot(p3Rt).lots.count && p3Snapshot(p3Rt).lots.count > 0,
       "P3: SaveManager 経由でも sim のロット（\(p3Snapshot(p3Rt).lots.count) 件）を保持")
 check(p3RtLoaded?.fab.sim?.lots.map { $0.id } == p3Snapshot(p3Rt).lots.map { $0.id }, "P3: ロットの投入順を保持")
@@ -1592,7 +1592,7 @@ check((p4Off.learningWafers["n28"] ?? 0) > p4OffLearnBefore, "P4: オフライ�
 check(p4Off.fab.placed.count == p4OffPlacedCount, "P4: オフライン進行で配置台数は変わらない")
 check(p4Off.fab.sim != nil, "P4: オフライン進行後も fab.sim がある")
 
-print("== P4. 旧フィールド退役と v5 往復 ==")
+print("== P4. 旧フィールド退役と v6 往復 ==")
 var p4Legacy = GameState.initial()
 let p4LegacyEquipment = p4Legacy.fab.equipment
 let p4LegacySlots = p4Legacy.fab.slots
@@ -3442,8 +3442,8 @@ for name in ["fixture-v4", "fixture-v4-starter"] {
     catch { fail("DL-3: fixture copy failed \(error)") }
     var manager = SaveManager(directory: dir)
     guard var migrated = manager.load(), let layout = migrated.fab.layout else { fail("DL-3: migration failed") }
-    check(manager.lastLoadedOriginalVersion == 4 && migrated.schemaVersion == 5 && !layout.links.isEmpty,
-          "DL-3: \(name) を SaveManager で v4 → v5 に移行")
+    check(manager.lastLoadedOriginalVersion == 4 && migrated.schemaVersion == 6 && !layout.links.isEmpty,
+          "DL-3: \(name) を SaveManager で v4 → v6 に移行")
     for window in 1...3 {
         let before = migrated.stats.completedLots
         for _ in 0..<100 { Engine.tick(state: &migrated, dtRealSeconds: 30) }
@@ -3452,8 +3452,8 @@ for name in ["fixture-v4", "fixture-v4-starter"] {
     }
     do { try manager.save(migrated) } catch { fail("DL-3: migrated save failed") }
     let reloaded = manager.load()
-    check(reloaded?.fab.layout?.links == migrated.fab.layout?.links && manager.lastLoadedOriginalVersion == 5,
-          "DL-3: v5 再読込でリンクが増減しない")
+    check(reloaded?.fab.layout?.links == migrated.fab.layout?.links && manager.lastLoadedOriginalVersion == 6,
+          "DL-3: v6 再読込でリンクが増減しない")
 }
 
 print("  DL 節の所要時間: \(num(Date().timeIntervalSince(dlStart), 1)) 秒")
@@ -3700,7 +3700,7 @@ var dr10Placed = dr10Stored
 check(Engine.placeStoredTool(state: &dr10Placed, toolId: drT.id, origin: drT.origin, rotation: drT.rotation),
       "DR-S0-10: 倉庫の装置を元の位置へ置ける")
 let dr10Record = Engine.makeBuildRecord(before: dr10Stored, after: dr10Placed, toolId: drT.id, kind: .placement)
-check(dr10Record.tool == .fromStorage(toolId: drT.id, origin: drT.origin, rotation: drT.rotation)
+check(dr10Record.tool == .fromStorage(toolId: drT.id, center: drT.center, rotation: drT.rotation)
         && dr10Record.linkYen == 0,
       "DR-S0-10: 倉庫から置いた記録は fromStorage（レールなし）")
 check(drPlan(dr10Placed, dr10Record) == BuildUndoPlan(toolAction: .toStorage, linkRefundYen: 0),
@@ -3711,11 +3711,11 @@ check(Engine.undoBuild(state: &dr10Undone, record: dr10Record) == nil && drBookD
 guard let dr10Moved = drMoved(drBase, toolId: drT.id) else { fail("DR-S0-10: \(drT.modelId) を動かせる空きが無い") }
 let dr10MoveRecord = Engine.makeBuildRecord(before: drBase, after: dr10Moved, toolId: drT.id, kind: .placement)
 var dr10MoveIsMoved = false
-if case .moved(_, let fromOrigin, let fromRotation, _, _)? = dr10MoveRecord.tool {
-    dr10MoveIsMoved = fromOrigin == drT.origin && fromRotation == drT.rotation
+if case .moved(_, let fromCenter, let fromRotation, _, _)? = dr10MoveRecord.tool {
+    dr10MoveIsMoved = fromCenter == drT.center && fromRotation == drT.rotation
 }
 check(dr10MoveIsMoved, "DR-S0-10: 移動の記録は moved（元の位置・回転つき）")
-check(drPlan(dr10Moved, dr10MoveRecord)?.toolAction == .moveBack(origin: drT.origin, rotation: drT.rotation),
+check(drPlan(dr10Moved, dr10MoveRecord)?.toolAction == .moveBack(center: drT.center, rotation: drT.rotation),
       "DR-S0-10: 移動の段の取消は元の位置・回転へ（moveBack）")
 var dr10MoveUndone = dr10Moved
 let dr10Back = dr10MoveUndone.fab.placed.first { $0.id == drT.id }
@@ -3804,6 +3804,375 @@ for mode in [TransportMode.manual, .oht] {
         return true
     }, "DL: 全予約が期限までに行き先へ到着 " + mode.title)
 }
+// FREE 段1 の検証。-O の SIL 検証で落ちないよう、意味の単位で関数を分ける。
+// 共有する元データは参照型の FreeStage1Fixture に置き、GameState・FloorLayout の
+// 大きな値を関数間で何度もコピーしない。Optional<FloorLayout> は各関数の入口で
+// 1回だけ取り出し、長く保持しない。
+
+/// v5 fixture の元になる状態。作った後は読むだけ。
+final class FreeStage1Fixture {
+    let source: GameState
+    let layout: FloorLayout
+    let lithoIndex: Int
+    let litho: ToolInstance
+    let d1: ToolInstance
+    let removed: TransportLink
+    let efem: TransportLink
+    let oldSim: SimSnapshot
+    let inFlight: [Lot]
+    let elapsedStates: [Double]
+    let oldGeometry: [LinkNode: (GridPoint, (width: Int, depth: Int))]
+
+    init(source: GameState, layout: FloorLayout, lithoIndex: Int, litho: ToolInstance, d1: ToolInstance,
+         removed: TransportLink, efem: TransportLink, oldSim: SimSnapshot, inFlight: [Lot],
+         elapsedStates: [Double], oldGeometry: [LinkNode: (GridPoint, (width: Int, depth: Int))]) {
+        self.source = source
+        self.layout = layout
+        self.lithoIndex = lithoIndex
+        self.litho = litho
+        self.d1 = d1
+        self.removed = removed
+        self.efem = efem
+        self.oldSim = oldSim
+        self.inFlight = inFlight
+        self.elapsedStates = elapsedStates
+        self.oldGeometry = oldGeometry
+    }
+
+    // v5 の格子中心は旧距離式（占有セルの最初と最後の平均）で計算する。
+    func oldCellCenter(_ node: LinkNode) -> FloorPoint {
+        guard let (origin, size) = oldGeometry[node] else { fail("FREE: v5 fixture の端点がない") }
+        let lastX = origin.x + size.width - 1
+        let lastY = origin.y + size.depth - 1
+        return FloorPoint(x: Double(origin.x + lastX) / 2, y: Double(origin.y + lastY) / 2)
+    }
+}
+
+func freeStage1Legacy(_ record: [String: Any], origin: GridPoint) -> [String: Any] {
+    var record = record
+    record.removeValue(forKey: "center")
+    record["origin"] = ["x": origin.x, "y": origin.y]
+    return record
+}
+
+func freeStage1LegacyTools(_ records: [[String: Any]], tools: [ToolInstance]) -> [[String: Any]] {
+    zip(records, tools).map { freeStage1Legacy($0.0, origin: $0.1.origin) }
+}
+
+/// 1. 元の状態（ミラー装置・EFEM・OHT・凹部の区画・搬送中ロット）を作る。チェックなし。
+func freeStage1MakeFixture() -> FreeStage1Fixture {
+    var source = GameState.initial(now: Date(timeIntervalSince1970: 1_800_000_000))
+    source.cashYen = 2_345_678_901
+    guard var layout = source.fab.layout,
+          let lithoIndex = source.fab.placed.firstIndex(where: { $0.modelId == "L1" }),
+          let d1 = source.fab.placed.first(where: { $0.modelId == "D1" }),
+          let removed = layout.links.first(where: { $0.to == .stocker }),
+          let manualIndex = layout.links.firstIndex(where: { $0.from == .entry && $0.to == .tool(d1.id) })
+    else { fail("FREE: v5 fixture の元になる配置またはリンクがない") }
+    source.fab.placed[lithoIndex].mirrored = true
+    let litho = source.fab.placed[lithoIndex]
+    let efem = TransportLink(from: .tool(d1.id), to: .tool(litho.id), mode: .efem)
+    layout.links[manualIndex].mode = .oht
+    let incoming = layout.links[manualIndex]
+    guard layout.addParcel(ParcelCoord(x: 2, y: 0)) else { fail("FREE: v5 fixture の区画を追加できない") }
+    layout.links.removeAll { $0 == removed || ($0.from == efem.from && $0.to == efem.to) }
+    layout.links.append(efem)
+    source.fab.layout = layout
+    var oldSim = SimCore.warmedInitialSnapshot(state: source, tools: source.fab.placed, layout: layout)
+    let tripMinutes = ceil(layout.travelMinutes(for: incoming, tools: source.fab.placed))
+    let elapsedStates: [Double] = [1, 0]
+    let nodeId = source.fab.currentNodeId
+    let productId = source.currentProductId
+    var inFlight: [Lot] = []
+    for remaining in elapsedStates {
+        let id = SimCore.lotId(serial: oldSim.nextLotSerial)
+        oldSim.nextLotSerial += 1
+        inFlight.append(Lot(id: id, nodeId: nodeId, productId: productId,
+                            lithoClass: .duvDry, location: .inTransit(remainingGameMin: remaining, destinationToolId: d1.id),
+                            destinationToolId: d1.id, releasedAtGameMin: oldSim.currentGameMin - tripMinutes,
+                            learningWafersAtRelease: 0, destination: .tool(d1.id), linkOrigin: incoming.from,
+                            linkTravelMinutes: tripMinutes, linkMode: incoming.mode))
+    }
+    oldSim.lots += inFlight
+    oldSim.wipCap = max(oldSim.wipCap, oldSim.lots.count)
+    source.fab.sim = oldSim
+
+    var oldGeometry: [LinkNode: (GridPoint, (width: Int, depth: Int))] = [
+        .entry: (layout.entry.origin, (1, 2)),
+        .shipping: (layout.shipping.origin, (1, 2)),
+        .stocker: (layout.stocker.origin, (2, 2)),
+    ]
+    for tool in source.fab.placed {
+        guard let size = Catalog.model(id: tool.modelId)?.simFootprint else {
+            fail("FREE: fixture に未知の機種がある")
+        }
+        let rotated = tool.rotation == 90 || tool.rotation == 270
+        oldGeometry[.tool(tool.id)] = (tool.origin, rotated ? (size.depth, size.width) : size)
+    }
+    return FreeStage1Fixture(source: source, layout: layout, lithoIndex: lithoIndex, litho: litho, d1: d1,
+                             removed: removed, efem: efem, oldSim: oldSim, inFlight: inFlight,
+                             elapsedStates: elapsedStates, oldGeometry: oldGeometry)
+}
+
+/// 2. center を origin へ戻した v5 JSON を書く。チェックなし。
+func freeStage1WriteV5(_ f: FreeStage1Fixture, to manager: SaveManager) {
+    var fixture = encodedObject(f.source)
+    fixture["schemaVersion"] = 5
+    var fabJSON = fixture["fab"] as! [String: Any]
+    var layoutJSON = fabJSON["layout"] as! [String: Any]
+    var simJSON = fabJSON["sim"] as! [String: Any]
+    fabJSON["placed"] = freeStage1LegacyTools(fabJSON["placed"] as! [[String: Any]], tools: f.source.fab.placed)
+    simJSON["tools"] = freeStage1LegacyTools(simJSON["tools"] as! [[String: Any]], tools: f.oldSim.tools)
+    simJSON["stocker"] = freeStage1Legacy(simJSON["stocker"] as! [String: Any], origin: f.oldSim.stocker.origin)
+    layoutJSON["entry"] = freeStage1Legacy(layoutJSON["entry"] as! [String: Any], origin: f.layout.entry.origin)
+    layoutJSON["shipping"] = freeStage1Legacy(layoutJSON["shipping"] as! [String: Any], origin: f.layout.shipping.origin)
+    layoutJSON["stocker"] = freeStage1Legacy(layoutJSON["stocker"] as! [String: Any], origin: f.layout.stocker.origin)
+    fabJSON["layout"] = layoutJSON
+    fabJSON["sim"] = simJSON
+    fixture["fab"] = fabJSON
+    writeObject(fixture, to: manager.fileURL)
+}
+
+/// 3. SaveManager の v5 → v6 移行（check 9 件）。移行後の状態を返す。
+func freeStage1CheckMigration(_ f: FreeStage1Fixture, manager: inout SaveManager) -> GameState {
+    guard let migrated = manager.load() else { fail("FREE: v5 fixture を SaveManager で移行できない") }
+    guard let newLayout = migrated.fab.layout, let newSim = migrated.fab.sim else {
+        fail("FREE: v5 fixture を SaveManager で移行できない")
+    }
+    let layout = f.layout
+    check(manager.lastLoadedOriginalVersion == 5 && migrated.schemaVersion == 6,
+          "FREE: SaveManager で v5 → v6")
+    check(migrated.cashYen == f.source.cashYen, "FREE: 資金 ¥\(num(migrated.cashYen, 0)) を保持")
+    check(newLayout.links == layout.links && !newLayout.links.contains(f.removed)
+          && Set(newLayout.links.map(\.mode)) == Set(TransportMode.allCases),
+          "FREE: 3方式の方向付きリンク \(newLayout.links.count) 件と撤去済みリンクを保持")
+    check(migrated.fab.placed.count == f.source.fab.placed.count
+          && zip(migrated.fab.placed, f.source.fab.placed).allSatisfy { tool, old in
+              tool.id == old.id && tool.modelId == old.modelId && tool.rotation == old.rotation
+                  && tool.mirrored == old.mirrored && tool.center == f.oldCellCenter(.tool(old.id))
+                  && tool.origin == old.origin
+          }, "FREE: 全装置の格子位置・連続中心・回転・ミラーを保持")
+    check(f.litho.rotation == 90 && f.litho.mirrored && newLayout.linkError(for: f.efem, tools: migrated.fab.placed) == nil,
+          "FREE: 非正方形の回転・ミラー装置への EFEM は有効")
+    check(newLayout.parcels == layout.parcels && !newLayout.parcels.contains(ParcelCoord(x: 2, y: 1)),
+          "FREE: 凹部をもつ購入済み区画 \(newLayout.parcels.count) 件を保持")
+    check(newLayout.entry.center == f.oldCellCenter(.entry) && newLayout.entryCells() == layout.entryCells()
+          && newLayout.shipping.center == f.oldCellCenter(.shipping) && newLayout.shippingCells() == layout.shippingCells()
+          && newLayout.stocker.center == f.oldCellCenter(.stocker) && newLayout.stockerCells() == layout.stockerCells(),
+          "FREE: 投入口・出荷口・ストッカーの中心と占有セルを保持")
+    let inFlightIds = Set(f.inFlight.map(\.id))
+    let d1Id = f.d1.id
+    let transitTimes = newSim.lots.filter { inFlightIds.contains($0.id) }.compactMap { lot -> Double? in
+        guard case .inTransit(let remaining, let target) = lot.location, target == d1Id else { return nil }
+        return remaining
+    }
+    check(transitTimes == f.elapsedStates, "FREE: 搬送中の残り 1 分と到着待機列の残り 0 分を保持")
+    let oldSim = f.oldSim
+    check(newSim.lots == oldSim.lots && newSim.stats == oldSim.stats
+          && newSim.currentGameMin == oldSim.currentGameMin && newSim.wipCap == oldSim.wipCap
+          && newSim.stocker.center == f.oldCellCenter(.stocker) && newSim.stocker.lotIds == oldSim.stocker.lotIds
+          && newSim.tools.map(\.ports) == oldSim.tools.map(\.ports)
+          && newSim.tools.allSatisfy { $0.center == f.oldCellCenter(.tool($0.id)) },
+          "FREE: sim のロット \(newSim.lots.count) 件、統計、ポート、ストッカー、時刻と WIP 上限を保持")
+    return migrated
+}
+
+/// 4a. 1 本のリンクを 1 つの版で照合する。期待値と違えば fail。差と実測の文を返す。
+func freeStage1MeasureLink(version: String, layout: FloorLayout, tools: [ToolInstance], link: TransportLink,
+                           index: Int, mode: TransportMode, distance: Double,
+                           expected: (minutes: Double, cost: Double))
+    -> (distanceDelta: Double, minutesDelta: Double, costDelta: Double, sample: String) {
+    let actualDistance = layout.distance(for: link, tools: tools)
+    let actualMinutes = layout.travelMinutes(for: link, tools: tools)
+    let actualCost = layout.installCost(for: link, tools: tools)
+    guard actualDistance == distance, actualMinutes == expected.minutes, actualCost == expected.cost else {
+        fail("FREE: \(version) \(mode.title) リンク \(index + 1) の距離 \(distance)→\(actualDistance)・分 \(expected.minutes)→\(actualMinutes)・円 \(expected.cost)→\(actualCost)")
+    }
+    let sample = "距離 \(num(distance, 6))→\(num(actualDistance, 6))、時間 \(num(expected.minutes, 6))→\(num(actualMinutes, 6)) 分、費用 ¥\(num(expected.cost, 0))→¥\(num(actualCost, 0))"
+    return (abs(actualDistance - distance), abs(actualMinutes - expected.minutes), abs(actualCost - expected.cost), sample)
+}
+
+/// 4. 移行直後の v6 の保存・再読込（check 1 件）と、3 方式 × 全リンクの距離・分・円（check 呼び出し 1 か所、方式ごとに 1 回で計 3 回）。
+func freeStage1CheckRoundTripAndCosts(_ f: FreeStage1Fixture, migrated: GameState, manager: inout SaveManager) {
+    do { try manager.save(migrated) } catch { fail("FREE: 移行直後の v6 を保存できない: \(error)") }
+    // 元と同じく、再読込の layout が無ければ check の前に fail する
+    guard let reloaded = manager.load() else { fail("FREE: 移行直後の v6 を読めない") }
+    guard let newLayout = migrated.fab.layout, let roundTripLayout = reloaded.fab.layout else {
+        fail("FREE: 移行直後の v6 を読めない")
+    }
+    check(manager.lastLoadedOriginalVersion == 6 && reloaded == migrated, "FREE: 移行した v6 の保存・再読込で全状態が不変")
+    let newTools = migrated.fab.placed
+    let roundTripTools = reloaded.fab.placed
+    let oldLinks = f.layout.links
+    let efem = f.efem
+    for mode in TransportMode.allCases {
+        var maxDistanceDelta = 0.0
+        var maxMinutesDelta = 0.0
+        var maxCostDelta = 0.0
+        var sample = ""
+        for (index, old) in oldLinks.enumerated() {
+            let link = TransportLink(from: old.from, to: old.to, mode: mode)
+            let a = f.oldCellCenter(link.from)
+            let b = f.oldCellCenter(link.to)
+            let distance = hypot(a.x - b.x, a.y - b.y)
+            let cells = ceil(distance)
+            let expected: (minutes: Double, cost: Double)
+            switch mode {
+            case .manual: expected = (3 + 2.4 * distance, 200_000 + 50_000 * cells)
+            case .efem: expected = (1 + 0.5 * distance, 3_000_000 + 200_000 * cells)
+            case .oht: expected = (4 + 0.8 * distance, 5_000_000 + 500_000 * cells)
+            }
+            // 元と同じ順：v5→v6、v6再読込。実測の文は v5→v6 の EFEM 区間だけ取る。
+            let first = freeStage1MeasureLink(version: "v5→v6", layout: newLayout, tools: newTools, link: link,
+                                              index: index, mode: mode, distance: distance, expected: expected)
+            maxDistanceDelta = max(maxDistanceDelta, first.distanceDelta)
+            maxMinutesDelta = max(maxMinutesDelta, first.minutesDelta)
+            maxCostDelta = max(maxCostDelta, first.costDelta)
+            if old.from == efem.from && old.to == efem.to {
+                sample = first.sample
+            }
+            let second = freeStage1MeasureLink(version: "v6再読込", layout: roundTripLayout, tools: roundTripTools,
+                                               link: link, index: index, mode: mode, distance: distance,
+                                               expected: expected)
+            maxDistanceDelta = max(maxDistanceDelta, second.distanceDelta)
+            maxMinutesDelta = max(maxMinutesDelta, second.minutesDelta)
+            maxCostDelta = max(maxCostDelta, second.costDelta)
+        }
+        check(!sample.isEmpty, "FREE: \(mode.title) 全\(oldLinks.count) 計算の移行・往復最大差 距離 \(maxDistanceDelta) / 分 \(maxMinutesDelta) / 円 \(maxCostDelta)、同一装置間の実測 \(sample)")
+    }
+}
+
+/// 5. 端数座標の v6 の保存・再読込と EFEM 境界（check 3 件）。d1 の添字を返す。
+func freeStage1CheckFractional(_ f: FreeStage1Fixture, migrated: inout GameState, manager: inout SaveManager) -> Int {
+    let fractionalD1 = FloorPoint(x: 1.125, y: 9.25)
+    let fractionalLitho = FloorPoint(x: 4.125, y: 13.25)
+    let d1Id = f.d1.id
+    let lithoId = f.litho.id
+    let lithoIndex = f.lithoIndex
+    let d1Index = migrated.fab.placed.firstIndex { $0.id == d1Id }!
+    migrated.fab.placed[d1Index].center = fractionalD1
+    migrated.fab.placed[lithoIndex].center = fractionalLitho
+    do {
+        // Optional を取り出して編集し、書き戻す（force unwrap 越しの書き込みを避ける）
+        var editLayout = migrated.fab.layout!
+        editLayout.entry.center = FloorPoint(x: 0.125, y: 4.25)
+        editLayout.stocker.center = FloorPoint(x: 4.125, y: 9.75)
+        editLayout.shipping.center = FloorPoint(x: 15, y: 7.25)
+        let stockerCenter = editLayout.stocker.center
+        migrated.fab.layout = editLayout
+        var editSim = migrated.fab.sim!
+        editSim.tools = editSim.tools.map { tool in
+            var updated = tool
+            if tool.id == d1Id { updated.center = fractionalD1 }
+            if tool.id == lithoId { updated.center = fractionalLitho }
+            return updated
+        }
+        editSim.stocker.center = stockerCenter
+        migrated.fab.sim = editSim
+    }
+    do { try manager.save(migrated) } catch { fail("FREE: 端数座標の v6 を保存できない: \(error)") }
+    guard let fractional = manager.load() else { fail("FREE: 端数座標の v6 を読めない") }
+    guard let fractionalLayout = fractional.fab.layout else { fail("FREE: 端数座標の v6 を読めない") }
+    check(fractional == migrated && fractional.fab.placed[d1Index].center == fractionalD1
+          && fractional.fab.placed[lithoIndex].center == fractionalLitho,
+          "FREE: 装置・固定設備・sim の端数付き v6 座標を往復で保持")
+    let efem = f.efem
+    check(fractionalLayout.distance(for: efem, tools: fractional.fab.placed) == 5
+          && fractionalLayout.linkError(for: efem, tools: fractional.fab.placed) == nil,
+          "FREE: 端数付きの 3–4–5 EFEM 境界を保存後も許可")
+    var outsideTools = fractional.fab.placed
+    outsideTools[lithoIndex].center.y += 1.0 / 1024
+    check(fractionalLayout.linkError(for: efem, tools: outsideTools) != nil,
+          "FREE: EFEM 上限を 1/1024 床単位ぶん越える移動を拒否")
+    return d1Index
+}
+
+/// 6. 保存した v6 JSON の形（check 1 件）と、center 欠落の v6 を拒むこと（check 1 件）。
+func freeStage1CheckSavedJSON(_ f: FreeStage1Fixture, manager: SaveManager, d1Index: Int) {
+    guard let data = try? Data(contentsOf: manager.fileURL),
+          let saved = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+          let fab = saved["fab"] as? [String: Any],
+          let floor = fab["layout"] as? [String: Any],
+          let sim = fab["sim"] as? [String: Any],
+          let placed = fab["placed"] as? [[String: Any]],
+          let simTools = sim["tools"] as? [[String: Any]],
+          let stocker = sim["stocker"] as? [String: Any]
+    else { fail("FREE: 保存した v6 JSON の構造を確認できない") }
+    let facilities = ["entry", "stocker", "shipping"].compactMap { floor[$0] as? [String: Any] }
+    check(saved["schemaVersion"] as? Int == 6 && facilities.count == 3
+          && (placed + simTools + facilities + [stocker]).allSatisfy { $0["center"] != nil && $0["origin"] == nil },
+          "FREE: v6 JSON は全装置・固定設備・sim 設備を center で保存")
+    var invalid = saved
+    var invalidFab = fab
+    var invalidPlaced = placed
+    invalidPlaced[d1Index] = freeStage1Legacy(placed[d1Index], origin: f.d1.origin)
+    invalidFab["placed"] = invalidPlaced
+    invalid["fab"] = invalidFab
+    var invalidManager = SaveManager(directory: makeDirectory("free-stage1-invalid-v6"))
+    writeObject(invalid, to: invalidManager.fileURL)
+    check(invalidManager.load() == nil && invalidManager.lastLoadedOriginalVersion == nil,
+          "FREE: center が欠落した v6 を旧 origin で代用しない")
+}
+
+/// 7. 端数座標の装置の移設を取り消すと元の端数座標に戻る（check 1 件）。
+func freeStage1CheckFractionalMoveUndo() {
+    var beforeMove = drBase
+    let toolId = drT.id
+    let moveIndex = beforeMove.fab.placed.firstIndex { $0.id == toolId }!
+    beforeMove.fab.placed[moveIndex].center.y -= 0.125
+    let centerBeforeMove = beforeMove.fab.placed[moveIndex].center
+    guard var afterMove = drMoved(beforeMove, toolId: toolId) else {
+        fail("FREE: 端数座標の装置を動かせない")
+    }
+    let moveRecord = Engine.makeBuildRecord(before: beforeMove, after: afterMove, toolId: toolId, kind: .placement)
+    check(Engine.undoBuild(state: &afterMove, record: moveRecord) == nil
+          && afterMove.fab.placed.first(where: { $0.id == toolId })?.center == centerBeforeMove,
+          "FREE: 移設の取消で元の端数座標に戻る")
+}
+
+/// 8. 購入区画の継ぎ目・凹部・外周の境界（check 7 件）。
+func freeStage1CheckParcels(_ layout: FloorLayout) {
+    var land = layout
+    land.parcels = FloorLayout.initialParcels.subtracting([ParcelCoord(x: 1, y: 1)])
+    func contains(_ x: Double, _ y: Double, width: Int = 2, depth: Int = 2) -> Bool {
+        land.contains(FloorFootprint(center: FloorPoint(x: x, y: y), size: (width, depth)))
+    }
+    check(contains(8.125, 2.25) && contains(2.25, 8.125), "FREE: 購入済み区画の継ぎ目を縦横に横断できる")
+    let seam = FloorPoint(x: 7.625, y: 2.25)
+    let probe = ToolInstance(instance: EquipmentInstance(modelId: "D1"))
+    guard let placed = land.placed(probe, center: seam, rotation: 0, among: []) else {
+        fail("FREE: 区画の継ぎ目をまたぐ端数座標へ装置を配置できない")
+    }
+    check(placed.center == seam, "FREE: 配置 API は継ぎ目をまたぐ端数座標をそのまま採用")
+    let neighbor = ToolInstance(instance: EquipmentInstance(modelId: "D1"))
+    check(land.placed(neighbor, center: FloorPoint(x: 9.625, y: 2.25), rotation: 0, among: [placed]) != nil
+          && land.placed(neighbor, center: FloorPoint(x: 9.5, y: 2.25), rotation: 0, among: [placed]) == nil,
+          "FREE: 端数座標の装置同士は接触可、0.125 床単位の重なりは拒否")
+    check(contains(6.5, 9) && contains(0.5, 0.5) && contains(14.5, 6.5), "FREE: 敷地の凹部・外周ちょうどの境界に置ける")
+    check(!contains(6.501, 9) && !contains(0.499, 0.5) && !contains(14.501, 6.5),
+          "FREE: 凹部・外周から 0.001 床単位でもはみ出せば拒否")
+    check(!contains(8.25, 8.25) && !contains(10, 10), "FREE: L 字の凹みをまたぐ配置と未購入地内の配置を拒否")
+    land.parcels = Set((0...2).flatMap { y in (0...2).map { x in ParcelCoord(x: x, y: y) } })
+    land.parcels.remove(ParcelCoord(x: 1, y: 1))
+    check(!contains(12, 12, width: 18, depth: 18), "FREE: 四隅の内側に未購入区画がある矩形も拒否")
+}
+
+/// FREE 段1 の入口。元と同じ順で 1〜8 を呼ぶ（check 呼び出し 24 か所、実行 26 回）。
+func freeStage1Check() {
+    print("== FREE 段1. 中心座標・v5 移行・搬送・購入区画 ==")
+    let fixture = freeStage1MakeFixture()
+    var manager = SaveManager(directory: makeDirectory("free-stage1-v5"))
+    freeStage1WriteV5(fixture, to: manager)
+    var migrated = freeStage1CheckMigration(fixture, manager: &manager)
+    freeStage1CheckRoundTripAndCosts(fixture, migrated: migrated, manager: &manager)
+    let d1Index = freeStage1CheckFractional(fixture, migrated: &migrated, manager: &manager)
+    freeStage1CheckSavedJSON(fixture, manager: manager, d1Index: d1Index)
+    freeStage1CheckFractionalMoveUndo()
+    freeStage1CheckParcels(fixture.layout)
+}
+
+freeStage1Check()
+
 try? fileManager.removeItem(at: tempRoot)
 
 print("HEADLESS CHECK PASSED")

@@ -53,6 +53,20 @@ struct FloorGridGeometry {
         return CGRect(x: p.x, y: p.y, width: CGFloat(width) * cellSize, height: CGFloat(depth) * cellSize)
     }
 
+    /// 連続中心（v6。セル(0,0)の中心が原点）とフットプリント寸法の矩形（画面座標）。v2free 段2
+    func rect(center: FloorPoint, width: Int, depth: Int) -> CGRect {
+        let u = Self.unitRect(center: center, width: width, depth: depth)
+        return CGRect(x: u.minX * cellSize + offset.width, y: u.minY * cellSize + offset.height,
+                      width: u.width * cellSize, height: u.height * cellSize)
+    }
+
+    /// 同じ矩形をセル単位（セルの左上が整数。point(unit:) の座標系）で返す。FloorPoint とは 0.5 ずれる
+    static func unitRect(center: FloorPoint, width: Int, depth: Int) -> CGRect {
+        CGRect(x: CGFloat(center.x) + 0.5 - CGFloat(width) / 2,
+               y: CGFloat(center.y) + 0.5 - CGFloat(depth) / 2,
+               width: CGFloat(width), height: CGFloat(depth))
+    }
+
     /// 画面座標を含むセル
     func cell(at location: CGPoint) -> GridPoint {
         let x = (location.x - offset.width) / cellSize
@@ -349,10 +363,8 @@ struct FloorDrawData {
         var allNodes: [LinkNode] = [.entry, .stocker, .shipping]
         allNodes += placed.map { .tool($0.id) }
         for node in allNodes {
-            let cells = layout.footprint(of: node, tools: placed)
-            guard let first = cells.first, let last = cells.last else { continue }
-            let rect = CGRect(x: CGFloat(first.x), y: CGFloat(first.y),
-                              width: CGFloat(last.x - first.x + 1), height: CGFloat(last.y - first.y + 1))
+            // 占有面は連続中心＋寸法から（v2free 段2。格子セルの先頭・末尾からは作らない）
+            guard let rect = MapScene.nodeUnitRect(node, layout: layout, tools: placed) else { continue }
             nodeRects.append((node, rect.insetBy(dx: 0.12, dy: 0.12)))
         }
         var crossings: [LinkEnds: [ClosedRange<CGFloat>]] = [:]
@@ -413,10 +425,12 @@ struct FloorEditOverlay {
     var ghostProcess: ProcessType?
     var ghostStepRank: Int?
     var ghostUnconnected = false
+    /// 購入確認を出している売地（タップした区画。確認中だけ縁を強める。v2free 段2）
+    var pendingParcel: ParcelCoord?
     // つなぐドラッグ（trackDRAG S1、design/connect-drag-plan-2026-12-07.md §2.1・§2.3）
 
     var connectTone: ConnectTone = .ok
-    var connectEndRect: (origin: GridPoint, width: Int, depth: Int)?
+    var connectEndRect: (center: FloorPoint, width: Int, depth: Int)?
     var connectEndTone: ConnectTone?
     /// 終点の脇の札（判定のアイコンと総額）
     var connectTag: ConnectTag?
@@ -540,7 +554,8 @@ struct MapScene: View {
     var topChromeFrame: CGRect
 
     @State private var zoom: CGFloat = 1
-    @State private var zoomAtGestureStart: CGFloat?
+    /// ピンチを始めた時の倍率とパン（中点固定の投影の基準。v2free 段2 後半）
+    @State private var pinchStart: (zoom: CGFloat, pan: CGSize)?
     @State private var panOffset: CGSize = .zero
     @State private var panAtDragStart: CGSize?
     @State private var linkChoices: [TransportLink] = []
@@ -894,21 +909,42 @@ struct MapScene: View {
 
     // MARK: ジェスチャ
 
+    /// ピンチ：始めた位置（2 本指の中点）にある床の点を、倍率が変わっても同じ画面位置に留める（v2free 段2 後半）。
+    /// 段2の関門「拡大しても、指の下に置いたロードポートが逃げないか」への答え。可動域の端ではパンの制限が勝つ
     private var magnifyGesture: some Gesture {
         MagnifyGesture()
             .onChanged { value in
-                if touch?.mode == .undecided {
+                // 1 本指のパンが先に始まっていても、2 本目が来たらピンチに切り替える（パンとピンチが panOffset を取り合わない）
+                if touch?.mode == .undecided || touch?.mode == .pan {
                     touch?.mode = .pinch
                 }
-                let base = zoomAtGestureStart ?? zoom
-                if zoomAtGestureStart == nil {
-                    zoomAtGestureStart = zoom
+                let start: (zoom: CGFloat, pan: CGSize)
+                if let s = pinchStart {
+                    start = s
+                } else {
+                    start = (zoom: zoom, pan: panOffset)
+                    pinchStart = start
                 }
-                zoom = min(max(base * value.magnification, Self.zoomRange.lowerBound), Self.zoomRange.upperBound)
+                let next = min(max(start.zoom * value.magnification, Self.zoomRange.lowerBound),
+                               Self.zoomRange.upperBound)
+                let pan = Self.anchoredPan(anchor: value.startLocation, fromZoom: start.zoom, fromPan: start.pan,
+                                           toZoom: next)
+                zoom = next
+                panOffset = clampedPan(pan, zoom: next)
             }
             .onEnded { _ in
-                zoomAtGestureStart = nil
+                pinchStart = nil
             }
+    }
+
+    /// 画面上の anchor にある床の点を、倍率 fromZoom → toZoom の後も anchor に置くパン。
+    /// 床の点 u（セル単位）＝ (anchor − margin − pan) ÷ (base × zoom) が前後で等しい、を pan について解いた式
+    static func anchoredPan(anchor: CGPoint, fromZoom: CGFloat, fromPan: CGSize, toZoom: CGFloat) -> CGSize {
+        guard fromZoom > 0 else { return fromPan }
+        let m = FloorGridGeometry.margin
+        let ratio = toZoom / fromZoom
+        return CGSize(width: anchor.x - m - (anchor.x - m - fromPan.width) * ratio,
+                      height: anchor.y - m - (anchor.y - m - fromPan.height) * ratio)
     }
 
     /// それ以外は「未定」→ 動けばパン／0.35 秒動かず装置の上なら持ち上げ（§2.1）。
@@ -931,8 +967,8 @@ struct MapScene: View {
                     if panAtDragStart == nil {
                         panAtDragStart = panOffset
                     }
-                    panOffset = CGSize(width: start.width + value.translation.width,
-                                       height: start.height + value.translation.height)
+                    panOffset = clampedPan(CGSize(width: start.width + value.translation.width,
+                                                  height: start.height + value.translation.height), zoom: zoom)
                 case .pinch:
                     break
                 case .ghost(let grab):
@@ -1063,7 +1099,11 @@ struct MapScene: View {
             pendingParcel = coord
             return
         }
-        if let hitTool = store.state.fab.placed.first(where: { layout.cells(of: $0).contains(cell) }) {
+        // 装置の当たりは描画と同じ連続中心の占有面で取る（v2free 段2。半セル位置でも見た目と当たりがずれない）
+        if let hitTool = store.state.fab.placed.first(where: {
+            geometry.rect(center: $0.center, width: $0.footprintSize.width, depth: $0.footprintSize.depth)
+                .contains(location)
+        }) {
             selectedToolId = hitTool.id
             return
         }
@@ -1078,21 +1118,21 @@ struct MapScene: View {
             return
         }
         // 投入口・出荷口・ストッカー：小さく見えるズームでも押せるよう、中心から最低 44pt 四方で判定する
-        let entryRect = geometry.rect(origin: layout.entry.origin, width: FloorLayout.entrySize.width,
+        let entryRect = geometry.rect(center: layout.entry.center, width: FloorLayout.entrySize.width,
                                       depth: FloorLayout.entrySize.depth)
         if Self.expandedHitRect(entryRect).contains(location) {
             onOpenEntry()
             return
         }
-        let shippingRect = geometry.rect(origin: layout.shipping.origin, width: FloorLayout.shippingSize.width,
+        let shippingRect = geometry.rect(center: layout.shipping.center, width: FloorLayout.shippingSize.width,
                                          depth: FloorLayout.shippingSize.depth)
         if Self.expandedHitRect(shippingRect).contains(location) {
             onOpenShipping()
             return
         }
-        let stockerRect = geometry.rect(origin: layout.stocker.origin, width: FloorLayout.stockerSize.width,
+        let stockerRect = geometry.rect(center: layout.stocker.center, width: FloorLayout.stockerSize.width,
                                         depth: FloorLayout.stockerSize.depth)
-        if layout.stockerCells().contains(cell) || Self.expandedHitRect(stockerRect).contains(location) {
+        if stockerRect.contains(location) || Self.expandedHitRect(stockerRect).contains(location) {
             selectedToolId = nil
             onOpenStockerCard()
             return
@@ -1296,6 +1336,7 @@ struct MapScene: View {
     private func editOverlay(layout: FloorLayout, data: FloorDrawData) -> FloorEditOverlay {
         var overlay = FloorEditOverlay()
         overlay.addableParcels = Self.addableParcels(layout: layout)
+        overlay.pendingParcel = pendingParcel
         if let ghost = ghostStatus(layout: layout) {
             overlay.ghostUnconnected = placement != nil
             overlay.ghostModelId = ghost.tool.modelId
@@ -1326,11 +1367,12 @@ struct MapScene: View {
 
     /// 装置のつまみの位置（セル単位）：フットプリントの東辺の中央から半セル外。そのセルが未購入なら南・西・北の順
     private func connectKnobUnit(tool: ToolInstance, layout: FloorLayout) -> CGPoint? {
-        let size = FloorLayout.footprintSize(modelId: tool.modelId, rotation: tool.rotation)
-        let x0 = CGFloat(tool.origin.x)
-        let y0 = CGFloat(tool.origin.y)
-        let w = CGFloat(size.width)
-        let d = CGFloat(size.depth)
+        let size = tool.footprintSize
+        let body = FloorGridGeometry.unitRect(center: tool.center, width: size.width, depth: size.depth)
+        let x0 = body.minX
+        let y0 = body.minY
+        let w = body.width
+        let d = body.height
         let candidates = [
             CGPoint(x: x0 + w + 0.5, y: y0 + d / 2),
             CGPoint(x: x0 + w / 2, y: y0 + d + 0.5),
@@ -1348,9 +1390,9 @@ struct MapScene: View {
             guard let tool = store.state.fab.placed.first(where: { $0.id == id }) else { return nil }
             return connectKnobUnit(tool: tool, layout: layout)
         default:
-            guard let rect = connectEndRect(end, layout: layout) else { return nil }
-            return CGPoint(x: CGFloat(rect.origin.x) + CGFloat(rect.width) / 2,
-                           y: CGFloat(rect.origin.y) + CGFloat(rect.depth) + 0.3)
+            guard let end = connectEndRect(end, layout: layout) else { return nil }
+            let rect = FloorGridGeometry.unitRect(center: end.center, width: end.width, depth: end.depth)
+            return CGPoint(x: rect.midX, y: rect.maxY + 0.3)
         }
     }
 
@@ -1394,16 +1436,8 @@ struct MapScene: View {
     }
 
     private func connectEndRect(_ end: LinePlanner.ConnectEnd, layout: FloorLayout)
-        -> (origin: GridPoint, width: Int, depth: Int)? {
-        switch end {
-        case .tool(let id):
-            guard let tool = store.state.fab.placed.first(where: { $0.id == id }) else { return nil }
-            let size = FloorLayout.footprintSize(modelId: tool.modelId, rotation: tool.rotation)
-            return (tool.origin, size.width, size.depth)
-        case .entry: return (layout.entry.origin, FloorLayout.entrySize.width, FloorLayout.entrySize.depth)
-        case .shipping: return (layout.shipping.origin, FloorLayout.shippingSize.width, FloorLayout.shippingSize.depth)
-        case .stocker: return (layout.stocker.origin, FloorLayout.stockerSize.width, FloorLayout.stockerSize.depth)
-        }
+        -> (center: FloorPoint, width: Int, depth: Int)? {
+        Self.nodeFootprint(end, layout: layout, tools: store.state.fab.placed)
     }
 
     /// タッチの始点がつまみ（下書き中は終点の印）の当たり判定に入っていれば、つなぐドラッグの始点
@@ -1411,7 +1445,7 @@ struct MapScene: View {
                              layout: FloorLayout) -> LinePlanner.ConnectEnd? {
         if let draft = connectDraft {
             guard let end = connectEndRect(draft.plan.to, layout: layout) else { return nil }
-            let rect = geometry.rect(origin: end.origin, width: end.width, depth: end.depth)
+            let rect = geometry.rect(center: end.center, width: end.width, depth: end.depth)
             return Self.expandedHitRect(rect).contains(location) ? draft.plan.from : nil
         }
         if let knob = connectKnob(layout: layout) {
@@ -1621,8 +1655,16 @@ struct MapScene: View {
 
     // MARK: カメラ
 
-    /// 初期ズームの範囲（map-declutter §3.5）。下限は区画を買い足して外接矩形が広がった時、上限は大画面用
-    static let initialZoomRange: ClosedRange<CGFloat> = 0.8...1.2
+    /// 初期倍率（v2free 段2 後半。overhaul 検討書「初期1.5倍で搬送一区間に寄せ、空地はパンで発見」）。
+    /// 旧来は購入区画の外接幅に合わせて [0.8, 1.2]。いまは搬送一区間（隣り合う機械と間を渡る荷）を基準にする
+    static let initialZoom: CGFloat = 1.5
+    /// 一区間が 1.5 倍で見える範囲に入らない時だけ下げる。下限 1.0 未満には下げない（区画全体を収める旧画角に戻さない）
+    static let initialZoomRange: ClosedRange<CGFloat> = 1.0...1.5
+    /// 一区間の矩形の周りに残す余白（セル）。両端の機械の外側に荷の待ち列とポートが見える程度
+    static let initialSegmentPadding: CGFloat = 0.75
+    /// パンの可動域：購入地＋施設帯の矩形が、見える範囲の幅・高さのこの割合以上は画面に残る（v2free 段2 後半）。
+    /// 残りの最大 65% は区画の外（買える売地）を見られる。工場が見える範囲より小さい時は全体が画面内に留まる
+    static let panKeepFraction: CGFloat = 0.35
     /// 見える範囲の下端：ドックの上端からクイックチップ 1 段分（44pt＋間隔 8pt）上（§3.5）
     static let quickChipRowReserve: CGFloat = 44 + 8
     /// 下部カード（ToolCard の畳んだ高さ）とドックの間の間隔（ContentView の .padding(.bottom, 8)）
@@ -1642,9 +1684,9 @@ struct MapScene: View {
             : bottomBarFrame.minY - canvasOrigin.y
     }
 
-    /// 初回表示（map-declutter §3.5・U1）：購入区画の外接矩形の列数で画面幅に合わせ（zoom0 を [0.8, 1.2] に収める）、
-    /// 横は購入区画の中心、縦は施設帯の上端と購入区画の下端の中点を「見える範囲」（目標ストリップの下端〜
-    /// ドックの上端からチップ 1 段分上）の縦中央に置く。施設帯〜床の下端が収まらない時は本線の重心を縦中央に置く
+    /// 初回表示（v2free 段2 後半。旧 map-declutter §3.5・U1 の「購入区画の外接幅に合わせる」を置き換え）：
+    /// 搬送一区間（`initialSegmentRect`）を「見える範囲」（目標ストリップの下端〜ドックの上端からチップ 1 段分上）の
+    /// 中央に置き、倍率は 1.5（一区間が入らない時だけ 1.0 まで下げる）。区画全体は収めず、空地はパンで見つける
     private func fitIfNeeded(layout: FloorLayout) {
         guard !didFit, canvasSize.width > 0, canvasSize.height > 0 else { return }
         didFit = true
@@ -1652,18 +1694,20 @@ struct MapScene: View {
     }
 
     private func applyInitialFit(layout: FloorLayout) {
-        let size = FloorLayout.parcelSize
-        let xs = layout.parcels.map { $0.x }
-        let ys = layout.parcels.map { $0.y }
-        let minX = (xs.min() ?? 0) * size
-        let maxX = ((xs.max() ?? 0) + 1) * size
-        let maxY = ((ys.max() ?? 0) + 1) * size
-        let bandTop = Self.facilityBand(layout: layout).origin.y
-        let columns = CGFloat(max(maxX - minX, 1))
         let margin = FloorGridGeometry.margin
         let base = FloorGridGeometry.baseCellSize
-        let widthFit = (canvasSize.width - margin * 2) / (columns * base)
-        let initial = min(max(widthFit, Self.initialZoomRange.lowerBound), Self.initialZoomRange.upperBound)
+        let top = visibleTopEdge
+        let bottom = max(dockTopEdge - Self.quickChipRowReserve, top + 1)
+        let visibleWidth = max(canvasSize.width - margin * 2, 1)
+        let visibleHeight = bottom - top
+
+        // 主役の矩形（セル単位）。一区間が無ければ購入地の中心に 1.5 倍で寄せる
+        let focusUnit = Self.initialSegmentRect(state: store.state, layout: layout)
+            ?? Self.landUnitRect(layout: layout, includeBand: false)
+        let padded = focusUnit.insetBy(dx: -Self.initialSegmentPadding, dy: -Self.initialSegmentPadding)
+        let segmentFit = min(visibleWidth / (padded.width * base), visibleHeight / (padded.height * base))
+        let initial = min(max(min(Self.initialZoom, segmentFit), Self.initialZoomRange.lowerBound),
+                          Self.initialZoomRange.upperBound)
         let fitted = min(max(initial, Self.zoomRange.lowerBound), Self.zoomRange.upperBound)
         // ミッション段 1 に数えない扱いは今のまま。決め直しで zoom が変わらない時に、
         // 前回の fit で立てた印を onChange(of: zoom) が消す前に上書きしないよう、立てるだけにする
@@ -1671,18 +1715,9 @@ struct MapScene: View {
         zoom = fitted
         let cs = base * fitted
 
-        let top = visibleTopEdge
-        let bottom = max(dockTopEdge - Self.quickChipRowReserve, top + 1)
-        let visibleCenterY = (top + bottom) / 2
-        let centerX = CGFloat(minX + maxX) / 2
-        let centerY: CGFloat
-        if CGFloat(maxY - bandTop) * cs <= bottom - top {
-            centerY = CGFloat(bandTop + maxY) / 2
-        } else {
-            centerY = CGFloat(bandTop + maxY) / 2
-        }
-        let pan = CGSize(width: canvasSize.width / 2 - margin - centerX * cs,
-                         height: visibleCenterY - margin - centerY * cs)
+        let pan = clampedPan(CGSize(width: canvasSize.width / 2 - margin - focusUnit.midX * cs,
+                                    height: (top + bottom) / 2 - margin - focusUnit.midY * cs),
+                             zoom: fitted)
         panOffset = pan
         // 上下の UI の枠が未計測なら代替値で決めたので、測れた時に決め直せるよう覚えておく
         if topChromeFrame == .zero || bottomBarFrame == .zero {
@@ -1703,14 +1738,125 @@ struct MapScene: View {
         applyInitialFit(layout: layout)
     }
 
+    /// 初期画角の主役にする搬送一区間：リンク両端の占有面の和（セル単位）。v2free 段2 後半。
+    /// 選び方：装置→装置のリンクを優先（無ければ投入口・出荷口と装置の間。ストッカー往復は主役にしない）。
+    /// その中で、いま荷が渡っているリンクを先に、次に投入口から辿った工程順の早いリンクを選ぶ。
+    /// 稼働状況で毎回ジャンプしないよう、決めるのは初期画角（と枠が測れた時の 1 回の決め直し）だけ
+    static func initialSegmentRect(state: GameState, layout: FloorLayout) -> CGRect? {
+        let tools = state.fab.placed
+        func isTool(_ n: LinkNode) -> Bool {
+            if case .tool = n { return true }
+            return false
+        }
+        // 投入口から辿った工程順（幅優先。届かないノードは最後）
+        var order: [LinkNode: Int] = [.entry: 0]
+        var frontier: [LinkNode] = [.entry]
+        while !frontier.isEmpty {
+            var next: [LinkNode] = []
+            for node in frontier {
+                for link in layout.links where link.from == node && order[link.to] == nil {
+                    order[link.to] = (order[node] ?? 0) + 1
+                    next.append(link.to)
+                }
+            }
+            frontier = next
+        }
+        // いま渡っている荷の数（transportPosition と同じ対応：linkOrigin → destination）
+        var inTransit: [TransportLink: Int] = [:]
+        for lot in state.fab.sim?.lots ?? [] {
+            guard case .inTransit = lot.location, let origin = lot.linkOrigin else { continue }
+            let end: LinkNode
+            switch lot.destination {
+            case .tool(let id)?: end = .tool(id)
+            case .stocker?: end = .stocker
+            case .shipping?: end = .shipping
+            case nil: continue
+            }
+            // mode もハッシュに入るので、方式を .manual に揃えた鍵で数える
+            inTransit[TransportLink(from: origin, to: end, mode: .manual), default: 0] += 1
+        }
+        func lotsOn(_ link: TransportLink) -> Int {
+            inTransit[TransportLink(from: link.from, to: link.to, mode: .manual), default: 0]
+        }
+        let toolToTool = layout.links.filter { isTool($0.from) && isTool($0.to) }
+        let withEnds = layout.links.filter {
+            (isTool($0.from) || isTool($0.to)) && $0.from != .stocker && $0.to != .stocker
+        }
+        let candidates = toolToTool.isEmpty ? withEnds : toolToTool
+        let best = candidates.min { a, b in
+            let la = lotsOn(a) > 0, lb = lotsOn(b) > 0
+            if la != lb { return la }
+            let fa = order[a.from] ?? Int.max, fb = order[b.from] ?? Int.max
+            if fa != fb { return fa < fb }
+            return (order[a.to] ?? Int.max) < (order[b.to] ?? Int.max)
+        }
+        guard let link = best,
+              let a = nodeUnitRect(link.from, layout: layout, tools: tools),
+              let b = nodeUnitRect(link.to, layout: layout, tools: tools) else { return nil }
+        return a.union(b)
+    }
+
+    /// 購入地の外接矩形（セル単位）。includeBand なら北側の施設帯まで含める
+    static func landUnitRect(layout: FloorLayout, includeBand: Bool) -> CGRect {
+        let size = FloorLayout.parcelSize
+        let xs = layout.parcels.map { $0.x }
+        let ys = layout.parcels.map { $0.y }
+        let minX = (xs.min() ?? 0) * size
+        let maxX = ((xs.max() ?? 0) + 1) * size
+        let minY = (ys.min() ?? 0) * size
+        let maxY = ((ys.max() ?? 0) + 1) * size
+        let top = includeBand ? minY - facilityBandRows : minY
+        return CGRect(x: CGFloat(minX), y: CGFloat(top), width: CGFloat(maxX - minX), height: CGFloat(maxY - top))
+    }
+
+    /// パンの可動域（v2free 段2 後半）。購入地＋施設帯の矩形が、見える範囲（横はキャンバス全幅、縦は目標ストリップの
+    /// 下端〜ドックの上端）に幅・高さの panKeepFraction 以上は重なるようにパンを詰める。
+    /// 矩形が見える範囲より小さい時は、その寸法がそのまま必要な重なりになる（＝全体が画面内に留まる）
+    private func clampedPan(_ pan: CGSize, zoom: CGFloat) -> CGSize {
+        guard canvasSize.width > 0, canvasSize.height > 0, let layout = store.state.fab.layout else { return pan }
+        let content = Self.landUnitRect(layout: layout, includeBand: true)
+        let cs = FloorGridGeometry.baseCellSize * zoom
+        let m = FloorGridGeometry.margin
+        let top = visibleTopEdge
+        let bottom = max(dockTopEdge, top + 1)
+        func clamp(_ value: CGFloat, lo v0: CGFloat, hi v1: CGFloat, minUnit: CGFloat, maxUnit: CGFloat) -> CGFloat {
+            let extent = (maxUnit - minUnit) * cs
+            let keep = min(extent, (v1 - v0) * Self.panKeepFraction)
+            // 右（下）端が v0 + keep 以上、左（上）端が v1 − keep 以下
+            let lower = v0 + keep - m - maxUnit * cs
+            let upper = v1 - keep - m - minUnit * cs
+            guard lower <= upper else { return (lower + upper) / 2 }
+            return min(max(value, lower), upper)
+        }
+        return CGSize(width: clamp(pan.width, lo: 0, hi: canvasSize.width, minUnit: content.minX, maxUnit: content.maxX),
+                      height: clamp(pan.height, lo: top, hi: bottom, minUnit: content.minY, maxUnit: content.maxY))
+    }
+
+    /// ノードの連続中心とフットプリント寸法（装置は回転後）。描画・当たり・リンク端点の共通の元（v2free 段2）
+    static func nodeFootprint(_ node: LinkNode, layout: FloorLayout, tools: [ToolInstance])
+        -> (center: FloorPoint, width: Int, depth: Int)? {
+        switch node {
+        case .tool(let id):
+            guard let tool = tools.first(where: { $0.id == id }) else { return nil }
+            let size = tool.footprintSize
+            return (tool.center, size.width, size.depth)
+        case .entry: return (layout.entry.center, FloorLayout.entrySize.width, FloorLayout.entrySize.depth)
+        case .shipping: return (layout.shipping.center, FloorLayout.shippingSize.width, FloorLayout.shippingSize.depth)
+        case .stocker: return (layout.stocker.center, FloorLayout.stockerSize.width, FloorLayout.stockerSize.depth)
+        }
+    }
+
+    /// ノードの占有面（セル単位。セルの左上が整数）
+    fileprivate static func nodeUnitRect(_ node: LinkNode, layout: FloorLayout, tools: [ToolInstance]) -> CGRect? {
+        guard let f = nodeFootprint(node, layout: layout, tools: tools) else { return nil }
+        return FloorGridGeometry.unitRect(center: f.center, width: f.width, depth: f.depth)
+    }
+
     /// Offset the directed line to the right, separating opposing handoffs.
     fileprivate static func segment(_ link: TransportLink, layout: FloorLayout, tools: [ToolInstance]) -> (CGPoint, CGPoint)? {
-        func bounds(_ node: LinkNode) -> CGRect? {
-            let cells = layout.footprint(of: node, tools: tools)
-            guard let a = cells.first, let b = cells.last else { return nil }
-            return CGRect(x: CGFloat(a.x), y: CGFloat(a.y), width: CGFloat(b.x-a.x+1), height: CGFloat(b.y-a.y+1))
-        }
-        guard let a = bounds(link.from), let b = bounds(link.to) else { return nil }
+        // 端点の矩形は連続中心＋寸法（v2free 段2）。中心は段1の搬送距離と同じ値を読む
+        guard let a = nodeUnitRect(link.from, layout: layout, tools: tools),
+              let b = nodeUnitRect(link.to, layout: layout, tools: tools) else { return nil }
         let dx = b.midX - a.midX, dy = b.midY - a.midY
         let length = max(hypot(dx,dy), 0.001)
         func port(_ rect: CGRect, sign: CGFloat) -> CGPoint {
@@ -1754,22 +1900,30 @@ struct MapScene: View {
     /// 装置が「見える範囲」（目標ストリップの下端〜ToolCard の上端）の外なら、その範囲の中央へパンする（map-declutter §3.3・U4）
     private func focus(on toolId: UUID) {
         guard let tool = store.state.fab.placed.first(where: { $0.id == toolId }) else { return }
-        let size = FloorLayout.footprintSize(modelId: tool.modelId, rotation: tool.rotation)
+        let size = tool.footprintSize
         guard canvasSize.width > 0 else { return }
         let top = visibleTopEdge
         let cardTop = dockTopEdge - Self.bottomCardGap - ToolCard.compactHeight
         let visible = CGRect(x: 0, y: top, width: canvasSize.width, height: max(cardTop - top, 1))
-        focus(origin: tool.origin, width: size.width, depth: size.depth, within: visible)
+        let rect = FloorGridGeometry(zoom: zoom, pan: panOffset)
+            .rect(center: tool.center, width: size.width, depth: size.depth)
+        focus(rect: rect, within: visible)
     }
 
     private func focus(origin: GridPoint, width: Int, depth: Int, within area: CGRect? = nil) {
         guard canvasSize.width > 0 else { return }
         let geometry = FloorGridGeometry(zoom: zoom, pan: panOffset)
-        let rect = geometry.rect(origin: origin, width: width, depth: depth)
+        focus(rect: geometry.rect(origin: origin, width: width, depth: depth), within: area)
+    }
+
+    /// 画面座標の矩形が見える範囲の外なら、その範囲の中央へパンする
+    private func focus(rect: CGRect, within area: CGRect? = nil) {
+        guard canvasSize.width > 0 else { return }
         let bounds = area ?? CGRect(origin: .zero, size: canvasSize)
         guard !bounds.contains(rect) else { return }
-        panOffset = CGSize(width: panOffset.width + bounds.midX - rect.midX,
-                           height: panOffset.height + bounds.midY - rect.midY)
+        // 可動域の端では寄り切らない（対象は購入地か施設帯の中なので、詰めても見える範囲に残る）
+        panOffset = clampedPan(CGSize(width: panOffset.width + bounds.midX - rect.midX,
+                                      height: panOffset.height + bounds.midY - rect.midY), zoom: zoom)
     }
 
     /// セルを画面中央に置く（ダブルタップズーム用）
@@ -1777,8 +1931,9 @@ struct MapScene: View {
         guard canvasSize.width > 0 else { return }
         let cs = FloorGridGeometry.baseCellSize * zoom
         let margin = FloorGridGeometry.margin
-        panOffset = CGSize(width: canvasSize.width / 2 - margin - (CGFloat(cell.x) + 0.5) * cs,
-                           height: canvasSize.height / 2 - margin - (CGFloat(cell.y) + 0.5) * cs)
+        panOffset = clampedPan(CGSize(width: canvasSize.width / 2 - margin - (CGFloat(cell.x) + 0.5) * cs,
+                                      height: canvasSize.height / 2 - margin - (CGFloat(cell.y) + 0.5) * cs),
+                               zoom: zoom)
     }
 
     // MARK: 追跡中 FOUP の方向矢印（§4.5）
@@ -1874,7 +2029,8 @@ struct MapScene: View {
 
     private func endCenter(_ node: LinkNode, layout: FloorLayout) -> CGPoint? {
         guard let r = connectEndRect(node, layout: layout) else { return nil }
-        return CGPoint(x: CGFloat(r.origin.x) + CGFloat(r.width)/2, y: CGFloat(r.origin.y) + CGFloat(r.depth)/2)
+        // セル単位の中心＝FloorPoint＋0.5（unitRect と同じずれ）
+        return CGPoint(x: CGFloat(r.center.x) + 0.5, y: CGFloat(r.center.y) + 0.5)
     }
 
     @ViewBuilder private func connectNotice(_ draft: ConnectDraft) -> some View {
@@ -2077,80 +2233,127 @@ struct MapScene: View {
         let band = Self.facilityBand(layout: layout)
         let bandRect = g.rect(origin: band.origin, width: band.width, depth: Self.facilityBandRows)
         if bandRect.intersects(bounds) {
-            context.fill(Path(bandRect.insetBy(dx: 1, dy: 1)),
-                         with: .color(Color(red: 0.24, green: 0.33, blue: 0.36)))
+            // v2free 段2 後半：#3d545c（青緑の暗地）→ 床と同じ色相の中間調 #8d9a98。数値は design/v2free-stage2-log.md
+            context.fill(Path(bandRect.insetBy(dx: 1, dy: 1)), with: .color(Self.facilityGroundColor))
         }
 
-        // 床のパネル割りと、建設・拡大時のセル境界を別々に描く。
-        let showsPerfDots = ctx.isCloseup
+        // 床（v2free 段2・B案「白磁のクリーンベイ」。数値は design/v2free-stage2-log.md）。
+        // 購入地は区画をまたいで一枚の明るい床。2×2の保守パネル（市松）と換気スリットは廃止した。
+        // 目地は購入済み区画どうしの内部境界だけに細く引き、購入地の外周は暗い継ぎ目＋内側の明るい縁で一周させる。
+        // 建設中・拡大時だけセル境界を薄く出す（置ける位置の精度は運転中の静けさと引き換えにしない）
         let showsGridLines = ctx.isBuilding || ctx.isCloseup
+        let addable = Set(overlay.addableParcels)
+        var floorFill = Path()
+        var unsoldFill = Path()
+        var addableFill = Path()
         var gridLines = Path()
-        var parcelBorders = Path()
-        var cellTints = Path()
-        var perfDots = Path()
+        var joints = Path()
+        var perimeter = Path()
+        var perimeterLip = Path()
+        let seam = max(1.5, cs * Self.floorPerimeterWidth)
+        let lipWidth = max(1, cs * Self.floorLipWidth)
+        let lipOffset = seam / 2 + lipWidth / 2
+        func floorSeg(_ path: inout Path, _ a: CGPoint, _ b: CGPoint) {
+            path.move(to: a)
+            path.addLine(to: b)
+        }
         for py in 0...FloorLayout.maxParcel {
             for px in 0...FloorLayout.maxParcel {
                 let coord = ParcelCoord(x: px, y: py)
                 let rect = g.rect(origin: GridPoint(x: px * parcelSize, y: py * parcelSize), width: parcelSize, depth: parcelSize)
-                guard rect.intersects(bounds) else { continue }
-                if layout.parcels.contains(coord) {
-                    context.fill(Path(rect), with: .color(Color(red: 0.77, green: 0.84, blue: 0.83)))
-                    // 2×2セルの保守パネル。拡大時だけ右下の換気スリットが見える。
-                    let lip = max(1, cs * 0.055)
-                    for cy in stride(from: 0, to: parcelSize, by: 2) {
-                        for cx in stride(from: 0, to: parcelSize, by: 2) {
-                            let panel = CGRect(x: rect.minX + CGFloat(cx) * cs + lip,
-                                               y: rect.minY + CGFloat(cy) * cs + lip,
-                                               width: 2 * cs - 2 * lip, height: 2 * cs - 2 * lip)
-                            guard panel.intersects(bounds) else { continue }
-                            cellTints.addRect(panel)
-                            if showsPerfDots {
-                                let d = max(cs * 0.06, 1)
-                                for row in 0..<2 {
-                                    perfDots.addRect(CGRect(x: panel.maxX - 7 * d,
-                                                            y: panel.maxY - CGFloat(2 + row * 2) * d,
-                                                            width: 5 * d, height: d))
-                                }
-                            }
-                        }
+                guard rect.intersects(bounds.insetBy(dx: -seam, dy: -seam)) else { continue }
+                guard layout.parcels.contains(coord) else {
+                    if addable.contains(coord) {
+                        addableFill.addRect(rect.insetBy(dx: 1, dy: 1))
+                    } else {
+                        unsoldFill.addRect(rect.insetBy(dx: 1, dy: 1))
                     }
-                    if showsGridLines {
-                        for i in 1..<parcelSize {
-                            let x = rect.minX + CGFloat(i) * cs
-                            gridLines.move(to: CGPoint(x: x, y: rect.minY))
-                            gridLines.addLine(to: CGPoint(x: x, y: rect.maxY))
-                            let y = rect.minY + CGFloat(i) * cs
-                            gridLines.move(to: CGPoint(x: rect.minX, y: y))
-                            gridLines.addLine(to: CGPoint(x: rect.maxX, y: y))
-                        }
+                    continue
+                }
+                floorFill.addRect(rect)
+                if showsGridLines {
+                    for i in 1..<parcelSize {
+                        let x = rect.minX + CGFloat(i) * cs
+                        floorSeg(&gridLines, CGPoint(x: x, y: rect.minY), CGPoint(x: x, y: rect.maxY))
+                        let y = rect.minY + CGFloat(i) * cs
+                        floorSeg(&gridLines, CGPoint(x: rect.minX, y: y), CGPoint(x: rect.maxX, y: y))
                     }
-                    parcelBorders.addRect(rect)
+                }
+                let tl = CGPoint(x: rect.minX, y: rect.minY), tr = CGPoint(x: rect.maxX, y: rect.minY)
+                let bl = CGPoint(x: rect.minX, y: rect.maxY), br = CGPoint(x: rect.maxX, y: rect.maxY)
+                // 隣が購入済みなら内部の目地（西・北の辺だけ描いて二重線を避ける）、未購入なら外周
+                if layout.parcels.contains(ParcelCoord(x: px - 1, y: py)) {
+                    floorSeg(&joints, tl, bl)
                 } else {
-                    context.fill(Path(rect.insetBy(dx: 1, dy: 1)), with: .color(Color(red: 0.20, green: 0.28, blue: 0.31)))
+                    floorSeg(&perimeter, tl, bl)
+                    floorSeg(&perimeterLip, CGPoint(x: tl.x + lipOffset, y: tl.y), CGPoint(x: bl.x + lipOffset, y: bl.y))
+                }
+                if layout.parcels.contains(ParcelCoord(x: px, y: py - 1)) {
+                    floorSeg(&joints, tl, tr)
+                } else {
+                    floorSeg(&perimeter, tl, tr)
+                    floorSeg(&perimeterLip, CGPoint(x: tl.x, y: tl.y + lipOffset), CGPoint(x: tr.x, y: tr.y + lipOffset))
+                }
+                if !layout.parcels.contains(ParcelCoord(x: px + 1, y: py)) {
+                    floorSeg(&perimeter, tr, br)
+                    floorSeg(&perimeterLip, CGPoint(x: tr.x - lipOffset, y: tr.y), CGPoint(x: br.x - lipOffset, y: br.y))
+                }
+                if !layout.parcels.contains(ParcelCoord(x: px, y: py + 1)) {
+                    floorSeg(&perimeter, bl, br)
+                    floorSeg(&perimeterLip, CGPoint(x: bl.x, y: bl.y - lipOffset), CGPoint(x: br.x, y: br.y - lipOffset))
                 }
             }
         }
-        // Pooled panel faces, ventilation slots and survey lines.
-        context.fill(cellTints, with: .color(Color(red: 0.84, green: 0.89, blue: 0.87)))
-        if showsPerfDots {
-            context.fill(perfDots, with: .color(Color.gray.opacity(0.35)))
-        }
+        // 未購入地：買えない区画は外より少し明るい暗灰、買える区画（購入地に辺で接する）はもう一段明るくして床と区別する
+        context.fill(unsoldFill, with: .color(Self.unsoldGroundColor))
+        context.fill(addableFill, with: .color(Self.addableGroundColor))
+        context.fill(floorFill, with: .color(Self.floorColor))
         if showsGridLines {
-            context.stroke(gridLines, with: .color(Color.gray.opacity(0.22)), lineWidth: 0.5)
+            context.stroke(gridLines, with: .color(Self.floorGridColor), lineWidth: 0.5)
         }
-        context.stroke(parcelBorders, with: .color(Color.gray.opacity(0.5)), lineWidth: 1)
-        // 売地（A10、map-declutter §3.2）：全景は今の看板（価格つき）、標準・拡大は購入済み区画と接する辺の中点に「売地」の小札。
-        // 点線枠はどちらも今のまま。価格と不足額はタップ時のアラートで出る
+        context.stroke(joints, with: .color(Self.floorJointColor), lineWidth: max(1, cs * Self.floorJointWidth))
+        context.stroke(perimeterLip, with: .color(Self.floorLipColor), lineWidth: lipWidth)
+        context.stroke(perimeter, with: .color(Self.floorPerimeterColor),
+                       style: StrokeStyle(lineWidth: seam, lineCap: .square))
+        // 売地（v2free 段2：常時の大型価格看板は切った。overhaul「2.0から切るもの」）。
+        // 買える区画は地面の明るさ＋控えめな点線枠で示し、標準・拡大の時だけ接する辺に「売地」の小札を出す。
+        // 価格と不足額はタップ時の購入確認（alert）で出し、確認中の区画は縁を強めて「どこを買うか」を示す
         for coord in overlay.addableParcels {
             let rect = g.rect(origin: GridPoint(x: coord.x * parcelSize, y: coord.y * parcelSize), width: parcelSize, depth: parcelSize)
             guard rect.intersects(bounds) else { continue }
-            if ctx.isOverview {
-                drawForSaleSign(context, parcelRect: rect, cost: decor.parcelCostYen, cash: decor.cashYen, cellSize: cs)
-            } else {
+            if coord == overlay.pendingParcel {
+                context.fill(Path(rect.insetBy(dx: 1, dy: 1)), with: .color(Self.floorColor.opacity(0.28)))
+                context.stroke(Path(rect.insetBy(dx: 2, dy: 2)), with: .color(Self.floorLipColor), lineWidth: 2)
+                continue
+            }
+            context.stroke(Path(rect.insetBy(dx: 4, dy: 4)), with: .color(Color.white.opacity(0.16)),
+                           style: StrokeStyle(lineWidth: 1, dash: [4, 4]))
+            if !ctx.isOverview {
                 drawForSaleTag(context, coord: coord, parcelRect: rect, layout: layout,
                                affordable: decor.cashYen >= decor.parcelCostYen, cellSize: cs)
             }
         }
+        // 3.5 占有面（v2free 段2）：機種別のフットプリントを連続中心から床に敷く。床より一段沈んだ基礎板と、
+        // 手前（南）辺の細い影で「ここまでがこの機械の場所」を示す。リンク・筐体はこの上に描く
+        var pads = Path()
+        var padShadows = Path()
+        func addPad(_ rect: CGRect) {
+            guard rect.intersects(bounds) else { return }
+            let pad = rect.insetBy(dx: cs * Self.footprintPadInset, dy: cs * Self.footprintPadInset)
+            pads.addRect(pad)
+            let shadow = max(1, cs * Self.footprintShadowDepth)
+            padShadows.addRect(CGRect(x: pad.minX, y: pad.maxY - shadow, width: pad.width, height: shadow))
+        }
+        for item in data.tools {
+            let size = item.tool.footprintSize
+            addPad(g.rect(center: item.tool.center, width: size.width, depth: size.depth))
+        }
+        addPad(g.rect(center: layout.stocker.center, width: FloorLayout.stockerSize.width, depth: FloorLayout.stockerSize.depth))
+        addPad(g.rect(center: layout.entry.center, width: FloorLayout.entrySize.width, depth: FloorLayout.entrySize.depth))
+        addPad(g.rect(center: layout.shipping.center, width: FloorLayout.shippingSize.width, depth: FloorLayout.shippingSize.depth))
+        context.fill(pads, with: .color(Self.footprintPadColor))
+        context.fill(padShadows, with: .color(Self.floorPerimeterColor.opacity(0.35)))
+
         for segment in data.segments {
             let link = segment.link
             let a = g.point(unit: segment.start), b = g.point(unit: segment.end)
@@ -2226,7 +2429,7 @@ struct MapScene: View {
 
         // 4. 固定設備（ストッカー・投入口・出荷口）
         let labelSize = max(cs * 0.42, 8)
-        let stockerRect = g.rect(origin: layout.stocker.origin, width: FloorLayout.stockerSize.width,
+        let stockerRect = g.rect(center: layout.stocker.center, width: FloorLayout.stockerSize.width,
                                  depth: FloorLayout.stockerSize.depth).insetBy(dx: cs * 0.06, dy: cs * 0.06)
         // ストッカー（P5環境・第2ゲート）: ラック棚＋収納FOUPのスロットで見せる（手続き描画）
         // 外枠・内枠とも直角＋輪郭色の縁（外枠の上端に 1 段のハイライト）
@@ -2285,7 +2488,7 @@ struct MapScene: View {
                 context.fill(Path(bar), with: .color(barColor))
             }
         }
-        let entryRect = g.rect(origin: layout.entry.origin, width: FloorLayout.entrySize.width,
+        let entryRect = g.rect(center: layout.entry.center, width: FloorLayout.entrySize.width,
                                depth: FloorLayout.entrySize.depth).insetBy(dx: cs * 0.06, dy: cs * 0.06)
         // ストッカー満杯の間は投入が止まるので灰色に落とす（§3.1）
         drawPortPlate(context, entryRect, fill: stockerFull ? Color(white: 0.55) : Color.green.opacity(0.75), cellSize: cs)
@@ -2299,7 +2502,7 @@ struct MapScene: View {
                           color: .orange, fontSize: labelSize)
             }
         }
-        let shippingRect = g.rect(origin: layout.shipping.origin, width: FloorLayout.shippingSize.width,
+        let shippingRect = g.rect(center: layout.shipping.center, width: FloorLayout.shippingSize.width,
                                   depth: FloorLayout.shippingSize.depth).insetBy(dx: cs * 0.06, dy: cs * 0.06)
         drawPortPlate(context, shippingRect, fill: Color.blue.opacity(0.7), cellSize: cs)
         // 板の中の「OUT」（C11）は削除（map-declutter §3.4：上の OUT ラベルと重複）
@@ -2374,8 +2577,9 @@ struct MapScene: View {
         var toolRects: [UUID: CGRect] = [:]
         for item in data.tools {
             let tool = item.tool
-            let footprint = FloorLayout.footprintSize(modelId: tool.modelId, rotation: tool.rotation)
-            let rect = g.rect(origin: tool.origin, width: footprint.width, depth: footprint.depth)
+            // 筐体の矩形は連続中心＋回転後の寸法（v2free 段2。格子への丸め origin は使わない）
+            let footprint = tool.footprintSize
+            let rect = g.rect(center: tool.center, width: footprint.width, depth: footprint.depth)
                 .insetBy(dx: cs * 0.06, dy: cs * 0.06)
             toolRects[tool.id] = rect
             guard rect.intersects(bounds) else { continue }
@@ -2623,7 +2827,7 @@ struct MapScene: View {
     private func drawConnectOverlay(_ context: GraphicsContext, overlay: FloorEditOverlay, geometry g: FloorGridGeometry) {
         let cs = g.cellSize
         if let end = overlay.connectEndRect {
-            let rect = g.rect(origin: end.origin, width: end.width, depth: end.depth).insetBy(dx: -2, dy: -2)
+            let rect = g.rect(center: end.center, width: end.width, depth: end.depth).insetBy(dx: -2, dy: -2)
             let color = overlay.connectEndTone.map { Self.connectColor($0) } ?? Color.accentColor
             context.stroke(Path(roundedRect: rect, cornerRadius: cs * 0.2), with: .color(color), lineWidth: 2.5)
             if let tag = overlay.connectTag {
@@ -2718,6 +2922,34 @@ struct MapScene: View {
 
     /// 環境ドット絵の輪郭色（装置スプライトの #222636 相当）
     private static let pixelOutline = Color(red: 0.13, green: 0.15, blue: 0.21)
+
+    // B案の床（v2free 段2。値と判断は design/v2free-stage2-log.md）
+    /// 購入地の床 #bdc8c6（freelayout 検討書の B案床）
+    private static let floorColor = Color(red: 0xBD / 255, green: 0xC8 / 255, blue: 0xC6 / 255)
+    /// 購入済み区画どうしの内部目地 #aebbb8
+    private static let floorJointColor = Color(red: 0xAE / 255, green: 0xBB / 255, blue: 0xB8 / 255)
+    /// 目地の太さ（セル比。最低 1pt）
+    private static let floorJointWidth: CGFloat = 0.04
+    /// 建設中・拡大時のセル境界
+    private static let floorGridColor = Color(red: 0x78 / 255, green: 0x88 / 255, blue: 0x87 / 255).opacity(0.22)
+    /// 購入地の外周の継ぎ目（B案の側面色 #788887）と太さ（セル比。最低 1.5pt）
+    private static let floorPerimeterColor = Color(red: 0x78 / 255, green: 0x88 / 255, blue: 0x87 / 255)
+    private static let floorPerimeterWidth: CGFloat = 0.12
+    /// 外周の内側に沿う明るい縁（B案の天板色 #f4f3eb）と太さ（セル比。最低 1pt）
+    private static let floorLipColor = Color(red: 0xF4 / 255, green: 0xF3 / 255, blue: 0xEB / 255).opacity(0.75)
+    private static let floorLipWidth: CGFloat = 0.06
+    /// 買えない未購入地 #2e383b・買える未購入地 #46524f（外 pixelOutline #212636 より明るく、床よりずっと暗い）
+    private static let unsoldGroundColor = Color(red: 0x2E / 255, green: 0x38 / 255, blue: 0x3B / 255)
+    private static let addableGroundColor = Color(red: 0x46 / 255, green: 0x52 / 255, blue: 0x4F / 255)
+    /// 占有面の基礎板 #b0bcb9（床より一段沈む）、内寄せ（セル比）、手前の影の厚み（セル比）
+    private static let footprintPadColor = Color(red: 0xB0 / 255, green: 0xBC / 255, blue: 0xB9 / 255)
+    private static let footprintPadInset: CGFloat = 0.02
+    private static let footprintShadowDepth: CGFloat = 0.08
+    /// 施設帯の地面 #8d9a98（段2 後半）。床 #bdc8c6 と同じ灰緑の色相で一段暗い屋外の舗装。
+    /// 買える売地 #46524f よりずっと明るく、床の外周の継ぎ目 #788887 よりは少し明るい（北辺の継ぎ目が地面に溶けない）
+    private static let facilityGroundColor = Color(red: 0x8D / 255, green: 0x9A / 255, blue: 0x98 / 255)
+    /// 施設の建物の下のプレート #5b6866（旧 暗いオリーブ #455442）。地面より一段暗く、白い建物の輪郭を立てる
+    private static let facilityPlateColor = Color(red: 0x5B / 255, green: 0x68 / 255, blue: 0x66 / 255)
 
     /// 角を 1 段（notch 分）欠いた矩形の外形（ピクセル絵の角落とし。階段状の 1 本の多角形）
     private static func notchedRect(_ r: CGRect, notch n: CGFloat) -> Path {
@@ -2924,54 +3156,13 @@ struct MapScene: View {
                      at: CGPoint(x: rect.midX, y: rect.midY))
     }
 
-    /// 売地看板（板＋支柱＋価格。資金不足なら灰色で不足額も出す）。区画の枠は控えめな点線
-    private func drawForSaleSign(_ context: GraphicsContext, parcelRect rect: CGRect, cost: Double, cash: Double,
-                                 cellSize cs: CGFloat) {
-        let affordable = cash >= cost
-        let stakes = Self.selectionCorners(rect.insetBy(dx: 4, dy: 4), arm: cs * 0.5)
-        context.stroke(stakes, with: .color(Color.white.opacity(affordable ? 0.38 : 0.20)), lineWidth: 2)
-        let w = min(rect.width * 0.72, max(cs * 4.2, 64))
-        let h = w * (affordable ? 0.5 : 0.62)
-        let board = CGRect(x: rect.midX - w / 2, y: rect.midY - h * 0.75, width: w, height: h)
-        // 支柱（輪郭色の縁つきの矩形）
-        let postWidth = max(w * 0.05, 3)
-        for fx: CGFloat in [0.28, 0.72] {
-            let x = board.minX + w * fx
-            drawPixelBox(context, CGRect(x: x - postWidth / 2, y: board.maxY - 1, width: postWidth, height: h * 0.45 + 1),
-                         fill: Color(white: 0.55), edge: 1)
-        }
-        // 看板（直角＋輪郭色の縁。内側に旧来の縁色で 1 本の線）
-        let edge = max(w * 0.03, 1.2)
-        drawPixelBox(context, board, fill: affordable ? Color(red: 0.99, green: 0.86, blue: 0.36) : Color(white: 0.6),
-                     edge: edge)
-        context.stroke(Path(board.insetBy(dx: edge * 2, dy: edge * 2)),
-                       with: .color(affordable ? Color(red: 0.6, green: 0.42, blue: 0.1) : Color(white: 0.4)),
-                       lineWidth: 1)
-        let ink = affordable ? Color(red: 0.35, green: 0.2, blue: 0.0) : Color(white: 0.22)
-        if affordable {
-            context.draw(Text(Copy.forSale).font(.system(size: h * 0.34, weight: .heavy)).foregroundColor(ink),
-                         at: CGPoint(x: board.midX, y: board.minY + h * 0.36))
-            context.draw(Text(MoneyFormat.yen(cost)).font(.system(size: h * 0.22, weight: .bold)).foregroundColor(ink),
-                         at: CGPoint(x: board.midX, y: board.minY + h * 0.74))
-        } else {
-            context.draw(Text(Copy.forSale).font(.system(size: h * 0.27, weight: .heavy)).foregroundColor(ink),
-                         at: CGPoint(x: board.midX, y: board.minY + h * 0.26))
-            context.draw(Text(MoneyFormat.yen(cost)).font(.system(size: h * 0.17, weight: .bold)).foregroundColor(ink),
-                         at: CGPoint(x: board.midX, y: board.minY + h * 0.55))
-            context.draw(Text("あと\(MoneyFormat.yen(cost - cash))").font(.system(size: h * 0.15, weight: .bold))
-                            .foregroundColor(Color(red: 0.55, green: 0.1, blue: 0.1)),
-                         at: CGPoint(x: board.midX, y: board.minY + h * 0.80))
-        }
-    }
-
     /// 売地の小札（map-declutter §3.2・A10。標準・拡大の時）：購入済み区画と接する辺の中点に、「売地」だけの小さな札を
-    /// 未購入区画の内側へ寄せて出す。字は max(cs×0.42, 9)pt、資金が足りれば黄、足りなければ灰。区画の点線枠は看板と同じ。
-    /// 接する辺が複数ある時は 北 → 西 → 東 → 南 の順で最初の 1 辺に付ける（1 区画に 1 枚）
+    /// 未購入区画の内側へ寄せて出す。字は max(cs×0.36, 8)pt、資金が足りれば黄、足りなければ灰。
+    /// 接する辺が複数ある時は 北 → 西 → 東 → 南 の順で最初の 1 辺に付ける（1 区画に 1 枚）。
+    /// v2free 段2：全景の価格つき大型看板（drawForSaleSign）と四隅の杭は廃止。価格はタップ時の購入確認で出す
     private func drawForSaleTag(_ context: GraphicsContext, coord: ParcelCoord, parcelRect rect: CGRect,
                                 layout: FloorLayout, affordable: Bool, cellSize cs: CGFloat) {
-        let stakes = Self.selectionCorners(rect.insetBy(dx: 4, dy: 4), arm: cs * 0.5)
-        context.stroke(stakes, with: .color(Color.white.opacity(affordable ? 0.38 : 0.20)), lineWidth: 2)
-        let fontSize = max(cs * 0.42, 9)
+        let fontSize = max(cs * 0.36, 8)
         let width = Self.estimatedTextWidth(Copy.forSale, fontSize: fontSize) + fontSize * 0.9
         let height = fontSize * 1.5
         let inset: CGFloat = 4
@@ -3044,7 +3235,7 @@ struct MapScene: View {
 
         // 施設帯の地面になじむ暗めの無地プレート（影は矩形で落とす）
         context.fill(Path(plate.offsetBy(dx: 0, dy: cs * 0.08)), with: .color(Color.black.opacity(0.25)))
-        context.fill(Path(plate), with: .color(Color(red: 0.27, green: 0.33, blue: 0.26)))
+        context.fill(Path(plate), with: .color(Self.facilityPlateColor))
 
         // 研究棟の煙突（煙の起点にも使う）
         var chimney = CGRect.null

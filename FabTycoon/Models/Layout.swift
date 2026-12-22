@@ -103,6 +103,46 @@ struct TransportLink: Codable, Equatable, Hashable {
     var mode: TransportMode
 }
 
+/// Continuous floor coordinates in cells. The centre of grid cell (0, 0) is (0, 0).
+struct FloorPoint: Codable, Equatable {
+    var x: Double
+    var y: Double
+
+    init(x: Double, y: Double) {
+        self.x = x
+        self.y = y
+    }
+
+    init(origin: GridPoint, size: (width: Int, depth: Int)) {
+        self.init(x: Double(origin.x) + Double(size.width - 1) / 2,
+                  y: Double(origin.y) + Double(size.depth - 1) / 2)
+    }
+
+    /// Grid projection for the existing UI, planner and legacy rail graph.
+    func snappedOrigin(size: (width: Int, depth: Int)) -> GridPoint {
+        GridPoint(x: Int((x - Double(size.width - 1) / 2).rounded()),
+                  y: Int((y - Double(size.depth - 1) / 2).rounded()))
+    }
+}
+
+struct FloorFootprint {
+    let left: Double
+    let right: Double
+    let top: Double
+    let bottom: Double
+
+    init(center: FloorPoint, size: (width: Int, depth: Int)) {
+        left = center.x - Double(size.width) / 2
+        right = center.x + Double(size.width) / 2
+        top = center.y - Double(size.depth) / 2
+        bottom = center.y + Double(size.depth) / 2
+    }
+
+    func overlaps(_ other: FloorFootprint) -> Bool {
+        left < other.right && other.left < right && top < other.bottom && other.top < bottom
+    }
+}
+
 struct FloorLayout: Codable, Equatable {
     /// 1区画の一辺（セル）
     static let parcelSize = 8
@@ -149,6 +189,26 @@ struct FloorLayout: Codable, Equatable {
 
     func isPurchased(cell: GridPoint) -> Bool {
         parcels.contains(parcel(of: cell))
+    }
+
+    /// A footprint may touch a parcel edge. Every parcel it overlaps with positive area must be purchased.
+    func contains(_ footprint: FloorFootprint) -> Bool {
+        let size = Double(Self.parcelSize)
+        let edge = Double(Self.maxParcel + 1) * size - 0.5
+        guard footprint.left >= -0.5, footprint.top >= -0.5,
+              footprint.right <= edge, footprint.bottom <= edge,
+              footprint.left < footprint.right, footprint.top < footprint.bottom else { return false }
+
+        for y in 0...Self.maxParcel {
+            let top = Double(y) * size - 0.5
+            guard footprint.top < top + size, top < footprint.bottom else { continue }
+            for x in 0...Self.maxParcel {
+                let left = Double(x) * size - 0.5
+                if footprint.left < left + size, left < footprint.right,
+                   !parcels.contains(ParcelCoord(x: x, y: y)) { return false }
+            }
+        }
+        return true
     }
 
     /// 範囲内・未購入・既存区画と辺で接する区画だけ追加できる（§2.5）
@@ -215,20 +275,27 @@ struct FloorLayout: Codable, Equatable {
 
     /// 装置を origin・rotation に置けない理由（置けるなら nil）。tools のうち同じ id の装置は自分として除外する
     func toolPlacementError(_ tool: ToolInstance, origin: GridPoint, rotation: Int, among tools: [ToolInstance]) -> String? {
+        let center = FloorPoint(origin: origin, size: Self.footprintSize(modelId: tool.modelId, rotation: rotation))
+        return toolPlacementError(tool, center: center, rotation: rotation, among: tools)
+    }
+
+    func toolPlacementError(_ tool: ToolInstance, center: FloorPoint, rotation: Int, among tools: [ToolInstance]) -> String? {
         guard Self.validRotations.contains(rotation) else { return "回転は 0・90・180・270 のいずれかです" }
-        let footprint = Self.cells(origin: origin, size: Self.footprintSize(modelId: tool.modelId, rotation: rotation))
-        if footprint.contains(where: { !isPurchased(cell: $0) }) { return "購入済みの区画の外です" }
-        var toolCells = Set<GridPoint>()
-        for other in tools where other.id != tool.id {
-            toolCells.formUnion(cells(of: other))
+        let footprint = FloorFootprint(center: center, size: Self.footprintSize(modelId: tool.modelId, rotation: rotation))
+        guard contains(footprint) else { return "購入済みの区画の外です" }
+        if tools.contains(where: { $0.id != tool.id && footprint.overlaps($0.footprint) }) {
+            return "他の装置と重なっています"
         }
-        if footprint.contains(where: { toolCells.contains($0) }) { return "他の装置と重なっています" }
-        let facilities = facilityCells()
-        if footprint.contains(where: { facilities.contains($0) }) { return "固定設備と重なっています" }
+        let facilities = [
+            FloorFootprint(center: stocker.center, size: Self.stockerSize),
+            FloorFootprint(center: entry.center, size: Self.entrySize),
+            FloorFootprint(center: shipping.center, size: Self.shippingSize),
+        ]
+        if facilities.contains(where: { footprint.overlaps($0) }) { return "固定設備と重なっています" }
         let attached = links.filter { $0.mode == .efem && ($0.from == .tool(tool.id) || $0.to == .tool(tool.id)) }
         if !attached.isEmpty {
             var moving = tool
-            moving.origin = origin
+            moving.center = center
             moving.rotation = rotation
             let moved = tools.filter { $0.id != tool.id } + [moving]
             if attached.contains(where: { linkError(for: $0, tools: moved) != nil }) {
@@ -241,9 +308,15 @@ struct FloorLayout: Codable, Equatable {
     /// 検証を通れば origin・rotation・mirrored を設定したコピーを返す。mirrored が nil なら元の値を保つ
     func placed(_ tool: ToolInstance, origin: GridPoint, rotation: Int, among tools: [ToolInstance],
                 mirrored: Bool? = nil) -> ToolInstance? {
-        guard toolPlacementError(tool, origin: origin, rotation: rotation, among: tools) == nil else { return nil }
+        let center = FloorPoint(origin: origin, size: Self.footprintSize(modelId: tool.modelId, rotation: rotation))
+        return placed(tool, center: center, rotation: rotation, among: tools, mirrored: mirrored)
+    }
+
+    func placed(_ tool: ToolInstance, center: FloorPoint, rotation: Int, among tools: [ToolInstance],
+                mirrored: Bool? = nil) -> ToolInstance? {
+        guard toolPlacementError(tool, center: center, rotation: rotation, among: tools) == nil else { return nil }
         var result = tool
-        result.origin = origin
+        result.center = center
         result.rotation = rotation
         result.mirrored = mirrored ?? tool.mirrored
         return result
@@ -305,13 +378,18 @@ extension FloorLayout {
 
     /// Centre-to-centre Euclidean distance, in floor cells.
     func distance(for link: TransportLink, tools: [ToolInstance]) -> Double {
-        func centre(_ node: LinkNode) -> (Double, Double)? {
-            let cells = footprint(of: node, tools: tools)
-            guard let a = cells.first, let b = cells.last else { return nil }
-            return (Double(a.x + b.x) / 2, Double(a.y + b.y) / 2)
+        guard let a = center(of: link.from, tools: tools),
+              let b = center(of: link.to, tools: tools) else { return .infinity }
+        return hypot(a.x - b.x, a.y - b.y)
+    }
+
+    func center(of node: LinkNode, tools: [ToolInstance]) -> FloorPoint? {
+        switch node {
+        case .entry: return entry.center
+        case .shipping: return shipping.center
+        case .stocker: return stocker.center
+        case .tool(let id): return tools.first { $0.id == id }?.center
         }
-        guard let a = centre(link.from), let b = centre(link.to) else { return .infinity }
-        return hypot(a.0 - b.0, a.1 - b.1)
     }
 
     func travelMinutes(for link: TransportLink, tools: [ToolInstance]) -> Double {

@@ -13,6 +13,28 @@ struct GridPoint: Codable, Equatable, Hashable {
     var y: Int
 }
 
+extension CodingUserInfoKey {
+    static let requiresFloorCenters = CodingUserInfoKey(rawValue: "requiresFloorCenters")!
+}
+
+private extension KeyedDecodingContainer {
+    func decodeCenter(centerKey: Key, originKey: Key, size: (width: Int, depth: Int),
+                      decoder: Decoder) throws -> FloorPoint {
+        let center: FloorPoint
+        if contains(centerKey) || decoder.userInfo[.requiresFloorCenters] as? Bool == true {
+            center = try decode(FloorPoint.self, forKey: centerKey)
+        } else {
+            center = FloorPoint(origin: try decode(GridPoint.self, forKey: originKey), size: size)
+        }
+        // Keep coordinates finite and leave room for the legacy grid projection and its offsets.
+        let limit = Double(Int.max) / 2
+        guard abs(center.x) < limit, abs(center.y) < limit else {
+            throw DecodingError.dataCorruptedError(forKey: centerKey, in: self, debugDescription: "Invalid floor center")
+        }
+        return center
+    }
+}
+
 enum LoadPortState: String, Codable, Equatable {
     case empty
     case waiting
@@ -33,7 +55,15 @@ struct ToolInstance: Codable, Equatable, Identifiable {
     var modelId: String
     var level: Int
     var purchasedAt: Date
-    var origin: GridPoint
+    var center: FloorPoint
+    var origin: GridPoint {
+        get { center.snappedOrigin(size: footprintSize) }
+        set { center = FloorPoint(origin: newValue, size: footprintSize) }
+    }
+    var footprintSize: (width: Int, depth: Int) {
+        FloorLayout.footprintSize(modelId: modelId, rotation: rotation)
+    }
+    var footprint: FloorFootprint { FloorFootprint(center: center, size: footprintSize) }
     /// 0 / 90 / 180 / 270
     var rotation: Int
     var mirrored: Bool
@@ -50,11 +80,35 @@ struct ToolInstance: Codable, Equatable, Identifiable {
         modelId = instance.modelId
         level = instance.level
         purchasedAt = instance.purchasedAt
-        origin = GridPoint(x: 0, y: 0)
+        center = FloorPoint(origin: GridPoint(x: 0, y: 0),
+                            size: FloorLayout.footprintSize(modelId: instance.modelId, rotation: 0))
         rotation = 0
         mirrored = false
         let portCount = Catalog.model(id: instance.modelId)?.simLoadPortCount ?? 2
         ports = Array(repeating: LoadPort(lotId: nil), count: portCount)
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, modelId, level, purchasedAt, center, rotation, mirrored, ports
+        case busyEMA, downUntilGameMin, processingRemainderGameMin
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        modelId = try c.decode(String.self, forKey: .modelId)
+        level = try c.decode(Int.self, forKey: .level)
+        purchasedAt = try c.decode(Date.self, forKey: .purchasedAt)
+        rotation = try c.decode(Int.self, forKey: .rotation)
+        mirrored = try c.decode(Bool.self, forKey: .mirrored)
+        ports = try c.decode([LoadPort].self, forKey: .ports)
+        busyEMA = try c.decode(Double.self, forKey: .busyEMA)
+        downUntilGameMin = try c.decodeIfPresent(Double.self, forKey: .downUntilGameMin)
+        processingRemainderGameMin = try c.decode(Double.self, forKey: .processingRemainderGameMin)
+        let position = try decoder.container(keyedBy: FloorPositionKeys.self)
+        center = try position.decodeCenter(centerKey: .center, originKey: .origin,
+                                           size: FloorLayout.footprintSize(modelId: modelId, rotation: rotation),
+                                           decoder: decoder)
     }
 }
 
@@ -169,19 +223,68 @@ struct RailCell: Codable, Equatable {
     var crossOccupantLotId: UUID? = nil
 }
 
+private enum FloorPositionKeys: String, CodingKey {
+    case center, origin
+}
+
 struct Stocker: Codable, Equatable {
-    var origin: GridPoint = GridPoint(x: 0, y: 0)
-    var capacity: Int = 40
-    var lotIds: [UUID] = []
-    var handlingGameMin: Double = 10
+    var center: FloorPoint
+    var origin: GridPoint { center.snappedOrigin(size: FloorLayout.stockerSize) }
+    var capacity: Int
+    var lotIds: [UUID]
+    var handlingGameMin: Double
+
+    init(origin: GridPoint = GridPoint(x: 0, y: 0), capacity: Int = 40, lotIds: [UUID] = [],
+         handlingGameMin: Double = 10) {
+        center = FloorPoint(origin: origin, size: FloorLayout.stockerSize)
+        self.capacity = capacity
+        self.lotIds = lotIds
+        self.handlingGameMin = handlingGameMin
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case center, capacity, lotIds, handlingGameMin
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        capacity = try c.decode(Int.self, forKey: .capacity)
+        lotIds = try c.decode([UUID].self, forKey: .lotIds)
+        handlingGameMin = try c.decode(Double.self, forKey: .handlingGameMin)
+        let position = try decoder.container(keyedBy: FloorPositionKeys.self)
+        center = try position.decodeCenter(centerKey: .center, originKey: .origin,
+                                           size: FloorLayout.stockerSize, decoder: decoder)
+    }
 }
 
 struct EntryPort: Codable, Equatable {
-    var origin: GridPoint = GridPoint(x: 0, y: 0)
+    var center: FloorPoint
+    var origin: GridPoint { center.snappedOrigin(size: FloorLayout.entrySize) }
+
+    init(origin: GridPoint = GridPoint(x: 0, y: 0)) {
+        center = FloorPoint(origin: origin, size: FloorLayout.entrySize)
+    }
+
+    init(from decoder: Decoder) throws {
+        let position = try decoder.container(keyedBy: FloorPositionKeys.self)
+        center = try position.decodeCenter(centerKey: .center, originKey: .origin,
+                                           size: FloorLayout.entrySize, decoder: decoder)
+    }
 }
 
 struct ShippingPort: Codable, Equatable {
-    var origin: GridPoint = GridPoint(x: 0, y: 0)
+    var center: FloorPoint
+    var origin: GridPoint { center.snappedOrigin(size: FloorLayout.shippingSize) }
+
+    init(origin: GridPoint = GridPoint(x: 0, y: 0)) {
+        center = FloorPoint(origin: origin, size: FloorLayout.shippingSize)
+    }
+
+    init(from decoder: Decoder) throws {
+        let position = try decoder.container(keyedBy: FloorPositionKeys.self)
+        center = try position.decodeCenter(centerKey: .center, originKey: .origin,
+                                           size: FloorLayout.shippingSize, decoder: decoder)
+    }
 }
 
 // MARK: - 装置のフットプリント・ロードポート（§2.2）
@@ -457,7 +560,7 @@ struct SimCore {
         settlementPriceYen = knownPriceYen ?? Engine.derived(state: state).currentPriceYen
         self.layout = layout
         if let layout = layout {
-            stocker.origin = layout.stocker.origin
+            stocker.center = layout.stocker.center
             stocker.capacity = layout.stocker.capacity
             for (index, tool) in tools.enumerated() { toolIndices[tool.id] = index }
             for link in layout.links {
