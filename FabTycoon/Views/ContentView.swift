@@ -27,6 +27,8 @@ struct ContentView: View {
     @State private var dockFrame: CGRect = .zero
     /// 目標ストリップの枠（グローバル座標）。MapScene の初期画角と装置フォーカスの「見える範囲」の上端に使う（map-declutter §3.5）
     @State private var goalStripFrame: CGRect = .zero
+    /// RealityKit 段1スパイク：新画（RealityFabView）と旧 MapScene の切替（デバッグ用、UserDefaults のみ・セーブには入れない）
+    @AppStorage("debugRealityFabView") private var useRealityFab = true
 
     var body: some View {
         let state = store.state
@@ -35,21 +37,27 @@ struct ContentView: View {
         // 隠している間は評価しない（律速の増設候補は派生状態を作り直すので重い）
         let quickActions = chipsVisible ? store.quickActions : []
         ZStack {
-            MapScene(selectedToolId: $store.selectedToolId,
-                     placement: $placement,
-                     focusRequest: $focusRequest,
-                     moveRequest: $moveRequest, showNumbers: showNumbers,
-                     onOpenFacility: { kind in openFacilityFromMap(kind) },
-                     onOpenEntry: { open(.entry) },
-                     onOpenShipping: { open(.shipping) },
-                     onTrackLot: { lotId in store.trackLot(lotId) },
-                     onOpenStockerCard: { open(.stocker) },
-                     onTrackedLotDirection: { direction in
-                         trackedLotDirection = direction
-                     },
-                     bottomBarFrame: dockFrame,
-                     topChromeFrame: goalStripFrame)
-                .ignoresSafeArea()
+            Group {
+                if #available(iOS 18.0, *), useRealityFab {
+                    RealityFabView()
+                } else {
+                    MapScene(selectedToolId: $store.selectedToolId,
+                             placement: $placement,
+                             focusRequest: $focusRequest,
+                             moveRequest: $moveRequest, showNumbers: showNumbers,
+                             onOpenFacility: { kind in openFacilityFromMap(kind) },
+                             onOpenEntry: { open(.entry) },
+                             onOpenShipping: { open(.shipping) },
+                             onTrackLot: { lotId in store.trackLot(lotId) },
+                             onOpenStockerCard: { open(.stocker) },
+                             onTrackedLotDirection: { direction in
+                                 trackedLotDirection = direction
+                             },
+                             bottomBarFrame: dockFrame,
+                             topChromeFrame: goalStripFrame)
+                }
+            }
+            .ignoresSafeArea()
 
             VStack(spacing: 0) {
                 HUDView(state: state, derived: derived, problems: problems,
@@ -119,6 +127,10 @@ struct ContentView: View {
                 )
             }
             .animation(.easeOut(duration: 0.2), value: store.banner)
+
+            if #available(iOS 18.0, *) {
+                renderToggle
+            }
         }
         .onChange(of: store.selectedToolId) { _, toolId in
             advanceTutorialOnSelect(toolId)
@@ -166,6 +178,29 @@ struct ContentView: View {
             // オフライン報告と同時には出せないので、報告がある場合は閉じたあとに出す
             if store.offlineReport == nil { presentWelcomeIfNeeded() }
         }
+    }
+
+    // MARK: 描画切替（RealityKit 段1スパイク）
+
+    /// 目標ストリップの下、右端の小さいボタン。3D＝RealityFabView／2D＝旧 MapScene
+    private var renderToggle: some View {
+        Button {
+            useRealityFab.toggle()
+        } label: {
+            Text(useRealityFab ? "3D" : "2D")
+                .font(.caption2.weight(.heavy))
+                .foregroundStyle(.white)
+                .frame(width: 36, height: 26)
+                .background(Capsule().fill(Color.black.opacity(0.72)))
+                .padding(6)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(Text("描画切替"))
+        .padding(.top, goalStripFrame.maxY)
+        .padding(.trailing, 4)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+        .ignoresSafeArea()
     }
 
     // MARK: 下部カード
